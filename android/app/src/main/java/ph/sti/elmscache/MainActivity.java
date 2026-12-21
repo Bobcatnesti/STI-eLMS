@@ -632,7 +632,11 @@ public class MainActivity extends Activity {
                 boolean value = !prefs.getBoolean("auto_crawl", true);
                 prefs.edit().putBoolean("auto_crawl", value).apply();
                 item.setChecked(value);
-                Toast.makeText(this, value ? "Auto-crawl on Wi-Fi enabled" : "Auto-crawl disabled", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, value ? "Auto-crawl enabled" : "Auto-crawl disabled", Toast.LENGTH_SHORT).show();
+                if (value && (crawler == null || !crawler.isRunning())) {
+                    // Turning it on means "start caching now", not "next launch".
+                    startCrawl(false);
+                }
                 return true;
             }
             case 11:
