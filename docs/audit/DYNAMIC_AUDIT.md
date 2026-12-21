@@ -67,8 +67,18 @@ it starts normally. `linux/tests/gui_smoke.sh` repeats the GUI check.
 Still unverified on Linux: real login, crawling and offline-fallback
 rendering (need credentials/network in a real desktop session).
 
+## Final cycle-2 verification (primary agent, after all fix batches)
+
+| ID | Test | Expected | Actual | Result |
+| --- | --- | --- | --- | --- |
+| X1 | Windows Release build + launch | Builds, runs | 0 errors; running, title `STI eLMS - Caching: 0 cached, 1339 queued` | PASS |
+| X2 | Linux `make` + `make check-deps` on `wyse-muse` | Compiles clean | 0 warnings, `sti-elms` 84,168 B, dependency check passes | PASS |
+| X3 | Android `assembleDebug` | Builds | `BUILD SUCCESSFUL`, `app-debug.apk` 124,007 B | PASS |
+| X4 | MSI with real version (agent) | Versioned, upgradeable | `ProductVersion=0.1.42`; 0.1.43 upgrades 0.1.42; downgrade refused; install/uninstall exit 0 | PASS |
+| X5 | Linux store stress + threaded test (agent) | No crashes | Plain and ASan/UBSan seeds all ok; TSan not usable with GLib mutexes (documented) | PASS |
+
 ## Pending
 
-- Cycle-2 fix batches: Apple, Windows and Linux agents running.
-- Remaining Mac-only verification for the Apple apps.
+- Mac-only verification of the Apple apps (no Mac available).
+
 
