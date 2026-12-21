@@ -105,29 +105,41 @@ jobs:
         continue-on-error: true
         with:
           path: artifacts
-      - name: Bundle artifacts per platform
+      - name: Collect and rename assets
         run: |
-          if [ -d artifacts ]; then
-            cd artifacts
-            for dir in */; do
-              name="${dir%/}"
-              zip -r "$name.zip" "$dir"
-            done
+          mkdir -p dist
+          V="${RELEASE_TAG}"
+          if [ -f artifacts/android/debug/app-debug.apk ]; then
+            cp artifacts/android/debug/app-debug.apk "dist/STIeLMSCache-${V}-android-debug.apk"
           fi
-          ls -la artifacts || true
+          if [ -f artifacts/android/release/app-release.apk ]; then
+            cp artifacts/android/release/app-release.apk "dist/STIeLMSCache-${V}-android-release.apk"
+          fi
+          if [ -d artifacts/windows ]; then
+            (cd artifacts/windows && zip -qr "../../dist/STIeLMSCache-${V}-windows-x64.zip" .)
+          fi
+          if [ -f artifacts/linux/sti-elms-cache ]; then
+            cp artifacts/linux/sti-elms-cache "dist/STIeLMSCache-${V}-linux-x86_64"
+          fi
+          if [ -f artifacts/ios/STIeLMSCache-ios-simulator.zip ]; then
+            cp artifacts/ios/STIeLMSCache-ios-simulator.zip "dist/STIeLMSCache-${V}-ios-simulator.zip"
+          fi
+          ls -la dist
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          name: Build ${{ github.run_number }} (${{ github.sha }})
+          name: STI eLMS Cache ${{ env.RELEASE_TAG }}
           body: |
             Automatic build of `${{ github.sha }}` on `${{ github.ref_name }}`.
 
-            | Platform | Artifact |
-            | --- | --- |
-            | Android | `android.zip` (debug + release APK) |
-            | Windows | `windows.zip` (.NET 8 WebView2 app) |
-            | Linux | `linux.zip` (GTK3/WebKitGTK binary) |
-            | iOS | `ios.zip` (unsigned simulator build, best effort) |
-          files: artifacts/*.zip
+            ### Downloads
+            | Platform | File | Notes |
+            | --- | --- | --- |
+            | Android | `STIeLMSCache-${{ env.RELEASE_TAG }}-android-release.apk` | Install on the phone (allow "install unknown apps") |
+            | Android (debug) | `STIeLMSCache-${{ env.RELEASE_TAG }}-android-debug.apk` | Debuggable build |
+            | Windows | `STIeLMSCache-${{ env.RELEASE_TAG }}-windows-x64.zip` | Needs WebView2 runtime (preinstalled on Windows 10/11) |
+            | Linux | `STIeLMSCache-${{ env.RELEASE_TAG }}-linux-x86_64` | `chmod +x`; needs GTK3 + WebKitGTK 4.1 |
+            | iOS | `STIeLMSCache-${{ env.RELEASE_TAG }}-ios-simulator.zip` | Unsigned simulator build (best effort) |
+          files: dist/*
           fail_on_unmatched_files: false
           prerelease: false
