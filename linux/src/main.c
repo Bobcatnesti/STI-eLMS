@@ -170,7 +170,7 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(web_view, "load-failed", G_CALLBACK(on_load_failed), NULL);
 
     GtkWidget *window = gtk_application_window_new(app);
-    gtk_window_set_title(GTK_WINDOW(window), "STI eLMS Cache");
+    gtk_window_set_title(GTK_WINDOW(window), "STI eLMS");
     gtk_window_set_default_size(GTK_WINDOW(window), 900, 800);
 
     GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);

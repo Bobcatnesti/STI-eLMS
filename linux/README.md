@@ -14,7 +14,7 @@ Windows without a cross toolchain and GTK sysroot).
 ```bash
 cd linux
 make
-./sti-elms-cache
+./sti-elms
 ```
 
 Install (binary + desktop entry):

@@ -1,4 +1,4 @@
-# STI eLMS Cache
+# STI eLMS
 
 Multi-platform wrapper for **https://elms.sti.edu/** that keeps the HTTP cache and the
 login session so repeat visits download as little data as possible.

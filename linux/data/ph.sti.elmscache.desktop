@@ -1,8 +1,8 @@
 [Desktop Entry]
-Name=STI eLMS Cache
+Name=STI eLMS
 Comment=Cached wrapper for elms.sti.edu
-Exec=sti-elms-cache
-Icon=web-browser
+Exec=sti-elms
+Icon=sti-elms
 Type=Application
 Categories=Network;WebBrowser;
 Terminal=false

@@ -32,7 +32,7 @@ public sealed class MainForm : Form
 
     public MainForm()
     {
-        Text = "STI eLMS Cache";
+        Text = "STI eLMS";
         MinimumSize = new Size(420, 640);
         Size = new Size(900, 800);
         StartPosition = FormStartPosition.CenterScreen;
