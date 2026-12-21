@@ -53,19 +53,52 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "MSI written to $msi"
 
 $exe = Join-Path $root "out\STIeLMS-setup.exe"
-Write-Host "Building EXE bundle..."
-Push-Location $PSScriptRoot
-try
-{
-    & wix build "bundle.wxs" -arch x64 `
-        -ext WixToolset.BootstrapperApplications.wixext -o $exe
-}
-finally
-{
-    Pop-Location
-}
-if ($LASTEXITCODE -ne 0) {
-    throw "wix bundle build failed with exit code $LASTEXITCODE"
+Write-Host "Building EXE installer (IExpress)..."
+$stage = Join-Path $root "out\iexpress"
+if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+New-Item -ItemType Directory -Force $stage | Out-Null
+Copy-Item $msi $stage
+Set-Content (Join-Path $stage "install.cmd") @"
+@echo off
+msiexec /i "%~dp0STIeLMS-1.0.0.msi" /qn /norestart
+"@ -Encoding Ascii
+$sed = @"
+[Version]
+Class=IEXPRESS
+SEDVersion=3
+[Options]
+PackagePurpose=InstallApp
+ShowInstallProgramWindow=0
+HideExtractAnimation=1
+UseLongFileName=1
+InsideCompressed=0
+CAB_FixedSize=0
+CAB_ResvCodeSigning=0
+RebootMode=N
+InstallPrompt=
+DisplayLicense=
+FinishMessage=
+TargetName=$exe
+FriendlyName=STI eLMS Setup
+AppLaunched=install.cmd
+PostInstallCmd=<None>
+AdminQuietInstCmd=install.cmd
+UserQuietInstCmd=install.cmd
+SourceFiles=SourceFiles
+[Strings]
+FILE0="STIeLMS-1.0.0.msi"
+FILE1="install.cmd"
+[SourceFiles]
+SourceFiles0=$stage
+[SourceFiles0]
+%FILE0%=
+%FILE1%=
+"@
+$sedPath = Join-Path $stage "sti-elms.sed"
+Set-Content $sedPath $sed -Encoding Ascii
+& iexpress /N $sedPath
+if (-not (Test-Path $exe)) {
+    throw "IExpress did not produce $exe"
 }
 
 Write-Host "EXE written to $exe"
