@@ -48,6 +48,7 @@ import android.widget.Toast;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.util.Locale;
 
 /**
  * Thin WebView wrapper around https://elms.sti.edu/ that keeps the HTTP cache
