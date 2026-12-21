@@ -538,13 +538,15 @@ public class MainActivity extends Activity {
         menu.add(Menu.NONE, 14, 10, "Wi-Fi Cache only").setCheckable(true);
         menu.add(Menu.NONE, 11, 10, "Hide menu button");
         SubMenu cacheMenu = menu.addSubMenu(Menu.NONE, 12, 11, "What to cache");
-        cacheMenu.add(Menu.NONE, 20, 0, "Pages").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 21, 1, "Images").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 22, 2, "Styles").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 25, 3, "Scripts").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 23, 4, "Documents").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 24, 5, "Video").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 26, 6, "Audio").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 20, 0, "Course content").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 27, 1, "Files and uploads").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 28, 2, "Other pages").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 21, 3, "Images").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 22, 4, "Styles").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 25, 5, "Scripts").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 23, 6, "Documents").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 24, 7, "Video").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 26, 8, "Audio").setCheckable(true);
         menu.add(Menu.NONE, 15, 13, "Debug log");
         return true;
     }
@@ -633,6 +635,8 @@ public class MainActivity extends Activity {
                         Toast.LENGTH_SHORT).show();
                 return true;
             case 20:
+            case 27:
+            case 28:
             case 21:
             case 22:
             case 25:
@@ -704,11 +708,13 @@ public class MainActivity extends Activity {
         Toast.makeText(this, "Caching site", Toast.LENGTH_SHORT).show();
     }
 
-    private static final int[] CACHE_IDS = {20, 21, 22, 25, 23, 24, 26};
+    private static final int[] CACHE_IDS = {20, 27, 28, 21, 22, 25, 23, 24, 26};
 
     private static String cacheKey(int id) {
         switch (id) {
-            case 20: return "cache_pages";
+            case 20: return "cache_course_pages";
+            case 27: return "cache_files";
+            case 28: return "cache_other_pages";
             case 21: return "cache_images";
             case 22: return "cache_styles";
             case 25: return "cache_scripts";
@@ -721,7 +727,9 @@ public class MainActivity extends Activity {
 
     private SiteCrawler.Config crawlConfig() {
         SiteCrawler.Config config = new SiteCrawler.Config();
-        config.pages = prefs.getBoolean("cache_pages", true);
+        config.coursePages = prefs.getBoolean("cache_course_pages", true);
+        config.files = prefs.getBoolean("cache_files", true);
+        config.otherPages = prefs.getBoolean("cache_other_pages", true);
         config.images = prefs.getBoolean("cache_images", true);
         config.styles = prefs.getBoolean("cache_styles", true);
         config.scripts = prefs.getBoolean("cache_scripts", true);
@@ -814,6 +822,7 @@ public class MainActivity extends Activity {
         sb.append("\n--- state ---\n")
                 .append("offline entries: ").append(offlineStore.count()).append('\n')
                 .append("offline bytes: ").append(offlineStore.bytes()).append('\n')
+                .append("offline limit: ").append(OfflineStore.MAX_TOTAL_BYTES / (1024 * 1024)).append(" MB\n")
                 .append("crawler running: ").append(crawler != null && crawler.isRunning()).append('\n')
                 .append("wifi-only pref: ").append(prefs.getBoolean("wifi_only", true)).append('\n');
 
@@ -880,11 +889,11 @@ public class MainActivity extends Activity {
         super.onTrimMemory(level);
         if (level >= TRIM_MEMORY_RUNNING_LOW) {
             webView.freeMemory();
-            // Weak hardware: give up caching rather than fight the system for RAM.
-            if (crawler != null && crawler.isRunning()) {
-                crawler.stop();
-                Toast.makeText(this, "Caching stopped (low memory)", Toast.LENGTH_SHORT).show();
-            }
+        }
+        // Weak hardware: pause caching under memory pressure instead of
+        // abandoning it; it resumes when the system is less constrained.
+        if (crawler != null && crawler.isRunning()) {
+            crawler.setMemoryPaused(level >= TRIM_MEMORY_RUNNING_LOW);
         }
     }
 

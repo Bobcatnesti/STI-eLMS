@@ -21,6 +21,7 @@ import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -29,7 +30,7 @@ import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -49,7 +50,9 @@ class SiteCrawler {
 
     /** Which kinds of content the crawler is allowed to store. */
     static final class Config {
-        boolean pages = true;
+        boolean coursePages = true;
+        boolean files = true;
+        boolean otherPages = true;
         boolean images = true;
         boolean styles = true;
         boolean scripts = true;
@@ -58,8 +61,8 @@ class SiteCrawler {
         boolean audio = true;
     }
 
-    private static final long DELAY_NORMAL_MS = 250;
-    private static final long DELAY_WEAK_MS = 750;
+    private static final long DELAY_NORMAL_MS = 750;
+    private static final long DELAY_WEAK_MS = 1500;
     private static final int MAX_PAGES_NORMAL = 20000;
     private static final int MAX_PAGES_WEAK = 4000;
     private static final int MAX_SEEN = 100000;
@@ -86,6 +89,7 @@ class SiteCrawler {
     private final boolean weak;
 
     private volatile boolean running = true;
+    private volatile boolean memoryPaused;
 
     SiteCrawler(Context context, OfflineStore store, String startUrl,
                  String userAgent, Config config, boolean requireWifi, Listener listener) {
@@ -162,13 +166,25 @@ class SiteCrawler {
         running = false;
     }
 
+    /** Pause while the system reports memory pressure; resumes when cleared. */
+    void setMemoryPaused(boolean paused) {
+        if (memoryPaused != paused) {
+            DebugLog.d(paused ? "crawl paused: memory pressure" : "crawl resumed: memory ok");
+        }
+        memoryPaused = paused;
+    }
+
     void start() {
         Thread worker = new Thread(this::run, "site-crawler");
         worker.start();
     }
 
     private void run() {
-        final BlockingQueue<String> queue = new LinkedBlockingQueue<>();
+        // Priority queue: enrolled-course content first, then files/uploads,
+        // then the rest of the website.
+        final BlockingQueue<String> queue = new PriorityBlockingQueue<>(64,
+                Comparator.comparingInt(SiteCrawler::priorityOf)
+                        .thenComparing(Comparator.naturalOrder()));
         final Set<String> seen = Collections.synchronizedSet(new HashSet<>());
         final AtomicInteger cached = new AtomicInteger();
         final AtomicInteger inFlight = new AtomicInteger();
@@ -178,11 +194,13 @@ class SiteCrawler {
         seen.add(first);
         queue.add(first);
 
-        // Parallel downloads: 4 workers normally, 2 on weak hardware.
-        int workers = weak ? 2 : 4;
+        // Parallel downloads: 2 workers normally, 1 on weak hardware.
+        // The server rate-limits, so we stay deliberately gentle.
+        int workers = weak ? 1 : 2;
         DebugLog.d("crawl start seed=" + first + " workers=" + workers
                 + (requireWifi ? " wifi-only" : "")
-                + " types=" + (config.pages ? "pages " : "") + (config.images ? "images " : "")
+                + " types=" + (config.coursePages ? "course " : "") + (config.files ? "files " : "")
+                + (config.otherPages ? "other " : "") + (config.images ? "images " : "")
                 + (config.styles ? "styles " : "") + (config.scripts ? "scripts " : "")
                 + (config.docs ? "docs " : "") + (config.video ? "video " : "")
                 + (config.audio ? "audio" : ""));
@@ -238,6 +256,12 @@ class SiteCrawler {
                 if (cached.get() >= maxPages) {
                     return;
                 }
+                if (memoryPaused) {
+                    queue.add(url);
+                    report(cached.get(), queue.size(), true, "Paused - low memory");
+                    sleep(2000);
+                    continue;
+                }
                 // Already cached: still walk its links so a resumed crawl does
                 // not miss pages reachable only through cached pages.
                 if (store.has(url)) {
@@ -276,6 +300,12 @@ class SiteCrawler {
                     running = false;
                     return;
                 }
+                if (fetch.rateLimited) {
+                    queue.add(url);
+                    DebugLog.w("backing off 30s after rate limit");
+                    sleep(30000);
+                    continue;
+                }
                 if (fetch.data != null && store.put(url, fetch.mime, fetch.data)) {
                     cached.incrementAndGet();
                     String text = new String(fetch.data, StandardCharsets.UTF_8);
@@ -296,6 +326,7 @@ class SiteCrawler {
         String mime;
         byte[] data;
         String stopReason;
+        boolean rateLimited;
     }
 
     private Fetch fetch(String url) {
@@ -331,6 +362,12 @@ class SiteCrawler {
                 return result;
             }
             if (code != HttpURLConnection.HTTP_OK) {
+                if (code == 429 || code == 503) {
+                    // Rate limited: back off and retry this URL later.
+                    DebugLog.w("rate limited (" + code + ") " + url);
+                    result.rateLimited = true;
+                    return result;
+                }
                 DebugLog.d(code + " " + url);
                 return result;
             }
@@ -341,7 +378,7 @@ class SiteCrawler {
             if (mime.isEmpty()) {
                 mime = guessMime(url);
             }
-            if (!shouldCache(mime)) {
+            if (!shouldCache(url, mime)) {
                 DebugLog.d("skip type " + mime + " " + url);
                 return result;
             }
@@ -363,9 +400,16 @@ class SiteCrawler {
         return result;
     }
 
-    private boolean shouldCache(String mime) {
+    private boolean shouldCache(String url, String mime) {
         if (mime.contains("html") || mime.contains("xml") || mime.contains("json")) {
-            return config.pages;
+            switch (priorityOf(url)) {
+                case 0:
+                    return config.coursePages;
+                case 1:
+                    return config.files;
+                default:
+                    return config.otherPages;
+            }
         }
         if (mime.startsWith("image/")) {
             return config.images;
@@ -393,6 +437,31 @@ class SiteCrawler {
             out.write(buffer, 0, read);
         }
         return out.toByteArray();
+    }
+
+    /**
+     * Crawl order: 0 = enrolled course content, 1 = files/uploads,
+     * 2 = the rest of the website.
+     */
+    private static int priorityOf(String url) {
+        String lower = url.toLowerCase(Locale.US);
+        String path = lower;
+        try {
+            String parsed = URI.create(lower).getPath();
+            if (parsed != null) {
+                path = parsed;
+            }
+        } catch (Exception ignored) {
+        }
+        if (path.contains("/student_") || path.contains("/course")
+                || path.contains("dashboard")) {
+            return 0;
+        }
+        if (path.contains("/files/") || path.contains("/uploads/")
+                || path.contains("/download") || path.contains("/documents/")) {
+            return 1;
+        }
+        return 2;
     }
 
     private void extract(Pattern pattern, String text, String base,
