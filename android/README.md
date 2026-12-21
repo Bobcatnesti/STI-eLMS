@@ -46,5 +46,5 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 - Cached copies are served back to the WebView when offline or in cache-first
   mode, so previously crawled parts of the site stay browsable.
 - Weak hardware aware: low-RAM devices get a slower crawl (750 ms delay,
-  5 MB file cap, 800 pages instead of 2000); the crawl stops when Android
-  signals memory pressure; auto-crawl waits unless charging or battery ≥ 15%.
+  800 pages instead of 2000); the crawl stops when Android signals memory
+  pressure; auto-crawl waits unless charging or battery ≥ 15%.

@@ -51,8 +51,6 @@ class SiteCrawler {
 
     private static final long DELAY_NORMAL_MS = 250;
     private static final long DELAY_WEAK_MS = 750;
-    private static final long MAX_BYTES_NORMAL = 15L * 1024 * 1024;
-    private static final long MAX_BYTES_WEAK = 5L * 1024 * 1024;
     private static final int MAX_PAGES_NORMAL = 2000;
     private static final int MAX_PAGES_WEAK = 800;
     private static final int MAX_SEEN = 20000;
@@ -73,7 +71,6 @@ class SiteCrawler {
     private final Listener listener;
 
     private final long delayMs;
-    private final long maxBytes;
     private final int maxPages;
     private final Config config;
     private final boolean requireWifi;
@@ -95,7 +92,6 @@ class SiteCrawler {
         ActivityManager am = (ActivityManager) this.context.getSystemService(Context.ACTIVITY_SERVICE);
         boolean weak = am != null && (am.isLowRamDevice() || am.getMemoryClass() <= 192);
         delayMs = weak ? DELAY_WEAK_MS : DELAY_NORMAL_MS;
-        maxBytes = weak ? MAX_BYTES_WEAK : MAX_BYTES_NORMAL;
         maxPages = weak ? MAX_PAGES_WEAK : MAX_PAGES_NORMAL;
     }
 
@@ -247,8 +243,7 @@ class SiteCrawler {
             if (mime.isEmpty()) {
                 mime = guessMime(url);
             }
-            long length = connection.getContentLength();
-            if (length > maxBytes || !shouldCache(mime)) {
+            if (!shouldCache(mime)) {
                 return result;
             }
             try (InputStream in = connection.getInputStream()) {
@@ -293,13 +288,8 @@ class SiteCrawler {
     private byte[] readAll(InputStream in) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buffer = new byte[16 * 1024];
-        long total = 0;
         int read;
         while ((read = in.read(buffer)) != -1) {
-            total += read;
-            if (total > maxBytes) {
-                return null;
-            }
             out.write(buffer, 0, read);
         }
         return out.toByteArray();
