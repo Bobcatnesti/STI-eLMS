@@ -70,6 +70,23 @@ internal static class AppSettings
         }
     }
 
+    public static string GetString(string key, string fallback)
+    {
+        lock (Lock)
+        {
+            return Values.TryGetValue(key, out string? v) ? v : fallback;
+        }
+    }
+
+    public static void SetString(string key, string value)
+    {
+        lock (Lock)
+        {
+            Values[key] = value;
+        }
+        Save();
+    }
+
     public static void SetInt(string key, int value)
     {
         lock (Lock)

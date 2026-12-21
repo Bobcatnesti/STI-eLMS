@@ -282,6 +282,26 @@ public class MainActivity extends Activity {
             public void onPageFinished(WebView view, String url) {
                 progress.setVisibility(View.GONE);
                 flushCookiesIfDue();
+                if (url != null && url.contains("user_dashboard")) {
+                    // Another account on this install? Wipe the offline cache so
+                    // one user's cached pages are never readable by the next.
+                    view.evaluateJavascript(
+                            "(function(){var m=document.documentElement.innerHTML.match(/\\/user\\/(?:show|information|enrolled|completed)\\/(\\d+)/);return m?m[1]:''})()",
+                            value -> {
+                                String id = value == null ? "" : value.replace("\"", "");
+                                if (id.isEmpty()) {
+                                    return;
+                                }
+                                String last = prefs.getString("last_user_id", "");
+                                if (!last.isEmpty() && !last.equals(id)) {
+                                    offlineStore.clear();
+                                    Toast.makeText(MainActivity.this,
+                                            "Different account - offline cache cleared",
+                                            Toast.LENGTH_LONG).show();
+                                }
+                                prefs.edit().putString("last_user_id", id).apply();
+                            });
+                }
                 // Logged out by the user: the session is gone, so caching makes no sense.
                 if (url != null) {
                     String path = Uri.parse(url).getPath();

@@ -417,6 +417,25 @@ public sealed class MainForm : Form
             }
         }
 
+        if (url != null && url.Contains("user_dashboard"))
+        {
+            // Another account on this install? Wipe the offline cache so one
+            // user's cached pages are never readable by the next.
+            string result = await _webView.CoreWebView2.ExecuteScriptAsync(
+                "(function(){var m=document.documentElement.innerHTML.match(/\\/user\\/(?:show|information|enrolled|completed)\\/(\\d+)/);return m?m[1]:''})()");
+            string id = (result ?? "").Trim('"');
+            if (id.Length > 0)
+            {
+                string last = AppSettings.GetString("last_user_id", "");
+                if (last.Length > 0 && last != id)
+                {
+                    OfflineStore.Instance.Clear();
+                    DebugLog.W("different account - offline cache cleared");
+                }
+                AppSettings.SetString("last_user_id", id);
+            }
+        }
+
         if (!_autoCrawlStarted && url != null && url.Contains("user_dashboard")
             && AppSettings.AutoCrawl && HasBatteryForCrawl())
         {
