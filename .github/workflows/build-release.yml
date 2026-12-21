@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_TAG: v0.1.${{ github.run_number }}.${{ github.run_attempt }}
+  RELEASE_TAG: v0.1.${{ github.run_number }}${{ github.run_attempt != '1' && format('.{0}', github.run_attempt) || '' }}
 
 jobs:
   android:
@@ -25,8 +25,6 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      - name: Accept Android SDK licenses
-        run: yes | sdkmanager --licenses > /dev/null || true
       - uses: gradle/actions/setup-gradle@v4
       - name: Build debug + release APKs
         working-directory: android
@@ -40,7 +38,7 @@ jobs:
           if-no-files-found: error
 
   windows:
-    name: Windows app
+    name: Windows app + MSI
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -51,30 +49,52 @@ jobs:
           cache-dependency-path: windows/STIeLMSCache.Win/packages.lock.json
       - name: Publish
         run: dotnet publish windows/STIeLMSCache.Win -c Release -o out/windows
+      - name: Build MSI installer
+        shell: pwsh
+        run: |
+          if (Test-Path packaging/windows/build-msi.ps1) {
+            ./packaging/windows/build-msi.ps1
+            New-Item -ItemType Directory -Force out/windows-msi | Out-Null
+            $msi = Get-ChildItem -Recurse -Filter *.msi |
+              Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($msi) { Copy-Item $msi.FullName out/windows-msi/STIeLMS.msi -Force }
+            else { Write-Error 'No MSI produced' }
+          } else {
+            Write-Warning 'packaging/windows/build-msi.ps1 not found - skipping MSI'
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: windows
           path: out/windows
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-msi
+          path: out/windows-msi
+          if-no-files-found: warn
 
   linux:
-    name: Linux binary
+    name: Linux binary + DEB
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install GTK + WebKitGTK
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libgtk-3-dev libwebkit2gtk-4.1-dev
+          sudo apt-get install -y build-essential libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev
       - run: make -C linux
+      - name: Build .deb installer
+        run: bash packaging/linux/build-deb.sh "1.0.${{ github.run_number }}" linux/sti-elms
       - uses: actions/upload-artifact@v4
         with:
           name: linux
-          path: linux/sti-elms
+          path: |
+            linux/sti-elms
+            sti-elms_*.deb
           if-no-files-found: error
 
   ios:
-    name: iOS app (unsigned, best effort)
+    name: iOS app (unsigned)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -85,22 +105,65 @@ jobs:
           cd ios
           xcodebuild -project STIeLMSCache.xcodeproj -scheme STIeLMSCache \
             -configuration Release -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO
-      - name: Zip app bundle
+      - name: Zip simulator app bundle
         run: |
           cd ios
           ditto -c -k --sequesterRsrc --keepParent \
             build/Build/Products/Release-iphonesimulator/STIeLMSCache.app \
             STIeLMS-ios-simulator.zip
+      - name: Build unsigned device app
+        run: |
+          cd ios
+          xcodebuild -project STIeLMSCache.xcodeproj -scheme STIeLMSCache \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build-device \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+      - name: Package unsigned .ipa (sideload with AltStore/Sideloadly)
+        run: |
+          cd ios
+          mkdir -p Payload
+          cp -R build-device/Build/Products/Release-iphoneos/STIeLMSCache.app Payload/
+          zip -qry STIeLMS-unsigned.ipa Payload
+          rm -rf Payload
       - uses: actions/upload-artifact@v4
         with:
           name: ios
-          path: ios/STIeLMS-ios-simulator.zip
+          path: |
+            ios/STIeLMS-ios-simulator.zip
+            ios/STIeLMS-unsigned.ipa
+          if-no-files-found: error
+
+  macos:
+    name: macOS app + DMG
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen || (sleep 10 && brew install xcodegen)
+      - run: cd macos && xcodegen generate
+      - name: Build
+        run: |
+          cd macos
+          xcodebuild -project STIeLMSCache.xcodeproj -scheme STIeLMSCache \
+            -configuration Release -destination 'platform=macOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+      - name: Package DMG
+        run: |
+          cd macos
+          APP=$(find build/Build/Products/Release -maxdepth 1 -name "*.app" | head -n 1)
+          hdiutil create -volname "STI eLMS" -srcfolder "$APP" -ov -format UDZO STIeLMS.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: macos/STIeLMS.dmg
           if-no-files-found: error
 
   release:
     name: Release
-    needs: [android, windows, linux, ios]
+    needs: [android, windows, linux, ios, macos]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     steps:
@@ -121,11 +184,23 @@ jobs:
           if [ -d artifacts/windows ]; then
             (cd artifacts/windows && zip -qr "../../dist/STIeLMS-${V}-windows-x64.zip" .)
           fi
+          if [ -f artifacts/windows-msi/STIeLMS.msi ]; then
+            cp artifacts/windows-msi/STIeLMS.msi "dist/STIeLMS-${V}-windows-x64.msi"
+          fi
           if [ -f artifacts/linux/sti-elms ]; then
             cp artifacts/linux/sti-elms "dist/STIeLMS-${V}-linux-x86_64"
           fi
+          if ls artifacts/linux/*.deb >/dev/null 2>&1; then
+            cp artifacts/linux/*.deb "dist/STIeLMS-${V}-linux-amd64.deb"
+          fi
           if [ -f artifacts/ios/STIeLMS-ios-simulator.zip ]; then
             cp artifacts/ios/STIeLMS-ios-simulator.zip "dist/STIeLMS-${V}-ios-simulator.zip"
+          fi
+          if [ -f artifacts/ios/STIeLMS-unsigned.ipa ]; then
+            cp artifacts/ios/STIeLMS-unsigned.ipa "dist/STIeLMS-${V}-ios-unsigned.ipa"
+          fi
+          if [ -f artifacts/macos/STIeLMS.dmg ]; then
+            cp artifacts/macos/STIeLMS.dmg "dist/STIeLMS-${V}-macos.dmg"
           fi
           ls -la dist
       - uses: softprops/action-gh-release@v2
@@ -137,15 +212,17 @@ jobs:
 
             | Architecture | Windows | Linux | Android | iOS |
             | --- | --- | --- | --- | --- |
-            | x86-64 (64-bit) | [Download](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64.zip) | [Download](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-x86_64) | [Universal](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) · [Debug](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-debug.apk) | [Simulator](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-simulator.zip) |
-            | ARM64 (ARM64) | - | - | [Universal](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) | - |
-            | ARMv7 (32-bit) | - | - | [Universal](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) | - |
+            | x86-64 (64-bit) | [Installer](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64.msi) · [ZIP](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64.zip) | [Installer](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-amd64.deb) · [Binary](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-x86_64) | [Installer](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) · [Debug](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-debug.apk) | [Installer](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-unsigned.ipa) · [Simulator](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-simulator.zip) |
+            | ARM64 (ARM64) | - | - | [Installer](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) | - |
+            | ARMv7 (32-bit) | - | - | [Installer](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) | - |
+            | macOS (Apple Silicon) | - | - | - | [DMG](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-macos.dmg) |
 
             **Notes**
-            - **Android**: runs on Android 5.0+ (2014-era devices). The APK has no native code, so one universal APK covers ARMv7 (32-bit), ARM64 and x86. Allow "install unknown apps" when prompted.
-            - **Windows**: Windows 10/11; WebView2 runtime is preinstalled on Windows 10/11.
-            - **Linux**: `chmod +x` the binary; needs GTK3 + WebKitGTK 4.1.
-            - **iOS**: unsigned simulator build (best effort), architecture follows the CI runner.
+            - **Android**: Android 5.0+; the APK has no native code, so one universal APK covers ARMv7/ARM64/x86. Allow "install unknown apps".
+            - **Windows**: Windows 10/11. The MSI installs to Program Files with a Start-menu shortcut; WebView2 runtime is preinstalled on 10/11.
+            - **Linux**: install the `.deb` (Debian/Ubuntu) or `chmod +x` the raw binary; needs GTK3 + WebKitGTK 4.1.
+            - **iOS**: the `.ipa` is unsigned - sideload with AltStore/Sideloadly; the simulator zip needs Xcode.
+            - **macOS**: DMG, unsigned - right-click → Open the first time.
           files: dist/*
           fail_on_unmatched_files: false
           prerelease: false
