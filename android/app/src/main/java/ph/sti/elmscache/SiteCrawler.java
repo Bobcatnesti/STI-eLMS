@@ -63,6 +63,7 @@ class SiteCrawler {
         boolean docs = true;
         boolean video = true;
         boolean audio = true;
+        boolean largeFiles = true;
     }
 
     // Content categories, in crawl order: what the user sees first is fetched
@@ -83,6 +84,7 @@ class SiteCrawler {
     private static final int MAX_SEEN = 100000;
     private static final long PAUSE_POLL_MS = 5000;
     private static final int MIN_BATTERY = 15;
+    private static final long LARGE_FILE_BYTES = 10L * 1024 * 1024;
 
     private static final Pattern LINK = Pattern.compile(
             "(?:href|src|action|data-src)\\s*=\\s*[\"']([^\"'#][^\"']*)[\"']",
@@ -460,8 +462,13 @@ class SiteCrawler {
                 DebugLog.d("skip type " + mime + " " + url);
                 return result;
             }
+            long length = connection.getContentLength();
+            if (!config.largeFiles && length > LARGE_FILE_BYTES) {
+                DebugLog.d("skip large (" + length + "B) " + url);
+                return result;
+            }
             try (InputStream in = connection.getInputStream()) {
-                byte[] data = readAll(in);
+                byte[] data = readAll(in, config.largeFiles ? Long.MAX_VALUE : LARGE_FILE_BYTES);
                 if (data != null) {
                     result.mime = mime;
                     result.data = data;
@@ -517,11 +524,16 @@ class SiteCrawler {
         return config.docs;
     }
 
-    private byte[] readAll(InputStream in) throws IOException {
+    private byte[] readAll(InputStream in, long limit) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buffer = new byte[16 * 1024];
+        long total = 0;
         int read;
         while ((read = in.read(buffer)) != -1) {
+            total += read;
+            if (total > limit) {
+                return null;
+            }
             out.write(buffer, 0, read);
         }
         return out.toByteArray();

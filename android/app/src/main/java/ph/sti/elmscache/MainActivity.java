@@ -554,6 +554,7 @@ public class MainActivity extends Activity {
         cacheMenu.add(Menu.NONE, 23, 11, "Documents").setCheckable(true);
         cacheMenu.add(Menu.NONE, 24, 12, "Video").setCheckable(true);
         cacheMenu.add(Menu.NONE, 26, 13, "Audio").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 34, 14, "Large files (over 10 MB)").setCheckable(true);
         menu.add(Menu.NONE, 16, 8, "Cache limit");
         menu.add(Menu.NONE, 5, 9, "Clear cache");
         menu.add(Menu.NONE, 11, 10, "Hide menu button");
@@ -661,7 +662,8 @@ public class MainActivity extends Activity {
             case 25:
             case 23:
             case 24:
-            case 26: {
+            case 26:
+            case 34: {
                 String key = cacheKey(item.getItemId());
                 boolean value = !prefs.getBoolean(key, true);
                 prefs.edit().putBoolean(key, value).apply();
@@ -738,7 +740,7 @@ public class MainActivity extends Activity {
         Toast.makeText(this, "Caching site", Toast.LENGTH_SHORT).show();
     }
 
-    private static final int[] CACHE_IDS = {20, 27, 28, 29, 30, 31, 32, 33, 21, 22, 25, 23, 24, 26};
+    private static final int[] CACHE_IDS = {20, 27, 28, 29, 30, 31, 32, 33, 21, 22, 25, 23, 24, 26, 34};
 
     private static String cacheKey(int id) {
         switch (id) {
@@ -756,6 +758,7 @@ public class MainActivity extends Activity {
             case 23: return "cache_docs";
             case 24: return "cache_video";
             case 26: return "cache_audio";
+            case 34: return "cache_large_files";
             default: return null;
         }
     }
@@ -776,6 +779,7 @@ public class MainActivity extends Activity {
         config.docs = prefs.getBoolean("cache_docs", true);
         config.video = prefs.getBoolean("cache_video", true);
         config.audio = prefs.getBoolean("cache_audio", true);
+        config.largeFiles = prefs.getBoolean("cache_large_files", true);
         return config;
     }
 
