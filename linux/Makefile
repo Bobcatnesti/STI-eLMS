@@ -1,6 +1,6 @@
 CC      ?= cc
 PKGS    := gtk+-3.0 webkit2gtk-4.1
-CFLAGS  += $(shell pkg-config --cflags $(PKGS)) -O3 -flto -DNDEBUG -Wall -Wextra -fdata-sections -ffunction-sections
+CFLAGS  += $(shell pkg-config --cflags $(PKGS)) -O3 -flto -DNDEBUG -Wall -Wextra -Wno-unused-parameter -fdata-sections -ffunction-sections
 LDFLAGS += -flto -Wl,--gc-sections -Wl,-O1 -Wl,--as-needed -Wl,-s
 LDLIBS  += $(shell pkg-config --libs $(PKGS))
 PREFIX  ?= /usr/local
