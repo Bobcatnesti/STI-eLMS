@@ -1,16 +1,30 @@
 # Publishes the single-file Windows exe and builds the MSI installer.
 #
 # Usage (from anywhere):
-#   .\packaging\windows\build-msi.ps1
+#   .\packaging\windows\build-msi.ps1 [-Version 0.1.42]
 #
 # Output:
 #   out\win-single\STIeLMS.exe
-#   out\STIeLMS-1.0.0.msi
+#   out\STIeLMS-<Version>.msi
+#   out\setup-payload\STIeLMS.msi   (fixed path embedded by the setup exe)
+#   out\STIeLMS-setup.exe
 #
 # Requires the .NET 8 SDK (user-local install supported) and the WiX tool:
 #   dotnet tool install --global wix --version 5.0.2
 
+param(
+    # MSI ProductVersion. CI passes 0.1.<run_number> so every release is
+    # newer than the previous one (the MSI refuses downgrades).
+    [string]$Version = "0.1.0"
+)
+
 $ErrorActionPreference = "Stop"
+
+# MSI ProductVersion: major.minor.build, the first two fields max 255 and
+# the build field max 65535. Fail early instead of producing a broken MSI.
+if ($Version -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,5}$') {
+    throw "Version '$Version' is not a valid MSI ProductVersion (expected major.minor.build, e.g. 0.1.42)."
+}
 
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 # Prefer the user-local SDK; CI runners have dotnet on PATH instead.
@@ -22,10 +36,16 @@ $env:PATH = (Join-Path $env:USERPROFILE ".dotnet\tools") + ";" + $env:PATH
 
 $project = Join-Path $root "windows\STIeLMSCache.Win"
 $publishDir = Join-Path $root "out\win-single"
-$msi = Join-Path $root "out\STIeLMS-1.0.0.msi"
+$msi = Join-Path $root "out\STIeLMS-$Version.msi"
+$payloadDir = Join-Path $root "out\setup-payload"
+$payloadMsi = Join-Path $payloadDir "STIeLMS.msi"
 
 # The exe cannot be overwritten while it is running.
-Stop-Process -Name STIeLMS -Force -ErrorAction SilentlyContinue
+$running = Get-Process -Name STIeLMS -ErrorAction SilentlyContinue
+if ($running) {
+    Write-Host "STIeLMS is running - stopping it so the exe can be rebuilt..."
+    $running | Stop-Process -Force
+}
 
 Write-Host "Publishing single-file exe..."
 & $dotnet publish $project -c Release -r win-x64 --self-contained false `
@@ -35,12 +55,12 @@ if ($LASTEXITCODE -ne 0) {
     throw "dotnet publish failed with exit code $LASTEXITCODE"
 }
 
-Write-Host "Building MSI..."
+Write-Host "Building MSI (version $Version)..."
 # SourceFile paths in the .wxs are relative to the .wxs location.
 Push-Location $PSScriptRoot
 try
 {
-    & wix build "STIeLMS.wxs" -arch x64 -o $msi
+    & wix build "STIeLMS.wxs" -arch x64 -d "Version=$Version" -o $msi
 }
 finally
 {
@@ -50,13 +70,18 @@ if ($LASTEXITCODE -ne 0) {
     throw "wix build failed with exit code $LASTEXITCODE"
 }
 
+# The setup exe embeds the MSI from a fixed path, so the version only
+# appears in the file name of the real MSI.
+New-Item -ItemType Directory -Force $payloadDir | Out-Null
+Copy-Item $msi $payloadMsi -Force
+
 Write-Host "MSI written to $msi"
 
 $exe = Join-Path $root "out\STIeLMS-setup.exe"
 Write-Host "Building EXE setup..."
 $setupOut = Join-Path $root "out\setup"
 & $dotnet publish (Join-Path $PSScriptRoot "Setup\Setup.csproj") -c Release -o $setupOut `
-    -p:PublishSingleFile=true -p:SelfContained=false
+    -p:PublishSingleFile=true -p:SelfContained=false -p:Version=$Version
 if ($LASTEXITCODE -ne 0) {
     throw "setup publish failed with exit code $LASTEXITCODE"
 }

@@ -68,14 +68,17 @@ typedef struct {
     GtkCheckMenuItem *check_debug;
     GtkCheckMenuItem *check_cache_items[CACHE_ITEM_COUNT];
     WebKitWebView *web_view;
+    WebKitWebView *popup;
     WebKitWebContext *context;
     WebKitWebsiteDataManager *data_manager;
     OfflineStore *store;
     SiteCrawler *crawler;
     gboolean auto_crawl_started;
     gboolean syncing_menu;
+    gboolean popup_folding;
     gchar *offline_fallback_uri;
     gchar *offline_render_dir;
+    gchar *last_sti_uri;
     gchar *cookie_header;
     GMutex cookie_lock;
     gint pending_crawl_starts;
@@ -109,11 +112,14 @@ static gchar *format_mb(gint mb) {
 
 static gboolean is_internal_uri(const gchar *uri_text) {
     if (uri_text == NULL) {
-        return TRUE;
+        return TRUE; /* nothing to hand to an external handler */
+    }
+    if (g_strcmp0(uri_text, "about:blank") == 0) {
+        return TRUE; /* popup host page: keep it in the web view */
     }
     GUri *uri = g_uri_parse(uri_text, G_URI_FLAGS_NONE, NULL);
     if (uri == NULL) {
-        return TRUE;
+        return FALSE; /* unparseable: treat as external, do not load it */
     }
     const gchar *scheme = g_uri_get_scheme(uri);
     gboolean internal;
@@ -228,7 +234,14 @@ static void on_cookies_fetched(GObject *source, GAsyncResult *result,
         app.pending_crawl_starts--;
         if (app.pending_crawl_starts == 0 && app.window != NULL && app.web_view != NULL
             && app.context != NULL) {
-            start_crawl_now(app.pending_crawl_wifi);
+            g_mutex_lock(&app.cookie_lock);
+            gboolean have_cookies = app.cookie_header != NULL && app.cookie_header[0] != '\0';
+            g_mutex_unlock(&app.cookie_lock);
+            if (have_cookies) {
+                start_crawl_now(app.pending_crawl_wifi);
+            } else {
+                set_status("No session cookies - log in to eLMS first");
+            }
         }
     }
 }
@@ -243,25 +256,68 @@ typedef struct {
     gboolean require_wifi;
 } LoginGate;
 
+/* TRUE for an eLMS/NeoLMS page that is not a login page. */
+static gboolean uri_is_logged_in_elms(const gchar *uri_text) {
+    if (uri_text == NULL) {
+        return FALSE;
+    }
+    GUri *uri = g_uri_parse(uri_text, G_URI_FLAGS_PARSE_RELAXED, NULL);
+    if (uri == NULL) {
+        return FALSE;
+    }
+    const gchar *host = g_uri_get_host(uri);
+    const gchar *path = g_uri_get_path(uri);
+    gboolean ok = FALSE;
+    if (host != NULL) {
+        gchar *down = g_ascii_strdown(host, -1);
+        gboolean elms = g_strcmp0(down, "sti.edu") == 0
+                        || g_str_has_suffix(down, ".sti.edu")
+                        || g_strcmp0(down, "neolms.com") == 0
+                        || g_str_has_suffix(down, ".neolms.com");
+        gboolean login = strstr(down, "login") != NULL
+                         || strstr(down, "microsoftonline") != NULL;
+        if (path != NULL && (strstr(path, "/log_in") != NULL
+                             || strstr(path, "/login") != NULL)) {
+            login = TRUE;
+        }
+        ok = elms && !login;
+        g_free(down);
+    }
+    g_uri_unref(uri);
+    return ok;
+}
+
 static void on_login_checked(GObject *source, GAsyncResult *result, gpointer user_data) {
     LoginGate *gate = user_data;
     GError *error = NULL;
     JSCValue *value = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(source),
                                                                  result, &error);
-    gboolean logged_out = FALSE;
-    if (value != NULL) {
-        gchar *answer = jsc_value_to_string(value);
-        logged_out = answer != NULL && strstr(answer, "loggedout") != NULL;
-        g_free(answer);
-        g_object_unref(value);
-    }
+    /* Fail closed: only start when the check succeeded, said "logged in" and
+     * the page in the view is actually an eLMS page (not a login page). */
+    gboolean start = FALSE;
     if (error != NULL) {
         debug_log_w("login check failed: %s", error->message);
         g_error_free(error);
+        set_status("Login check failed - not caching");
+    } else if (value == NULL) {
+        set_status("Login check failed - not caching");
+    } else {
+        gchar *answer = jsc_value_to_string(value);
+        gboolean logged_out = answer != NULL && strstr(answer, "loggedout") != NULL;
+        g_free(answer);
+        const gchar *uri = app.web_view != NULL ? webkit_web_view_get_uri(app.web_view) : NULL;
+        if (logged_out) {
+            set_status("Log in to eLMS first - caching only runs while logged in");
+        } else if (!uri_is_logged_in_elms(uri)) {
+            set_status("Open an eLMS page first - caching only runs there");
+        } else {
+            start = TRUE;
+        }
     }
-    if (logged_out) {
-        set_status("Log in to eLMS first - caching only runs while logged in");
-    } else if (app.web_view != NULL && app.context != NULL) {
+    if (value != NULL) {
+        g_object_unref(value);
+    }
+    if (start && app.web_view != NULL && app.context != NULL) {
         app.pending_crawl_starts++;
         app.pending_crawl_wifi = gate->require_wifi;
         refresh_cookies(HOME_URL);
@@ -351,14 +407,22 @@ static void start_crawl_now(gboolean require_wifi) {
         site_crawler_unref(app.crawler);
         app.crawler = NULL;
     }
-    const gchar *start_url = webkit_web_view_get_uri(app.web_view);
-    if (start_url == NULL) {
-        start_url = HOME_URL;
+    /* The crawler rejects non-STI seeds: on an external page fall back to the
+     * last STI page (or the home page) instead of silently crawling nothing. */
+    const gchar *current = app.web_view != NULL ? webkit_web_view_get_uri(app.web_view) : NULL;
+    gchar *start_url;
+    if (site_crawler_url_allowed(current)) {
+        start_url = g_strdup(current);
+    } else if (site_crawler_url_allowed(app.last_sti_uri)) {
+        start_url = g_strdup(app.last_sti_uri);
+    } else {
+        start_url = g_strdup(HOME_URL);
     }
     WebKitSettings *web_settings = webkit_web_view_get_settings(app.web_view);
     const gchar *user_agent = webkit_settings_get_user_agent(web_settings);
 
-    debug_log_d("begin crawl seed=%s requireWifi=%d", start_url, require_wifi);
+    debug_log_d("begin crawl seed=%s (current %s) requireWifi=%d", start_url,
+                current != NULL ? current : "(none)", require_wifi);
     debug_log_d("settings: cache-first=%d data-saver=%d wifi-only=%d auto-crawl=%d limit=%dMB",
                 settings_get_bool("cache_first", FALSE),
                 settings_get_bool("block_images", FALSE),
@@ -376,6 +440,7 @@ static void start_crawl_now(gboolean require_wifi) {
     };
     app.crawler = site_crawler_new(app.store, start_url, user_agent != NULL ? user_agent : "",
                                    crawler_cookie_provider, NULL, require_wifi, &listener);
+    g_free(start_url);
     site_crawler_start(app.crawler);
     set_status("Caching site...");
 }
@@ -695,15 +760,97 @@ static gboolean on_decide_policy(WebKitWebView *view, WebKitPolicyDecision *deci
 }
 
 /* target="_blank" / window.open(): keep the flow in the same view so the
- * session stays in one cookie jar. */
+ * session stays in one cookie jar. WebKit wants a real WebKitWebView for the
+ * popup (about:blank included), so a hidden related view is returned and
+ * folded into the main view as soon as it navigates. */
+static void destroy_popup(void) {
+    if (app.popup == NULL) {
+        return;
+    }
+    WebKitWebView *popup = app.popup;
+    app.popup = NULL;
+    GtkWidget *toplevel = gtk_widget_get_toplevel(GTK_WIDGET(popup));
+    if (toplevel != NULL && GTK_IS_WINDOW(toplevel)) {
+        gtk_widget_destroy(toplevel);
+    } else {
+        gtk_widget_destroy(GTK_WIDGET(popup));
+    }
+}
+
+static gboolean destroy_popup_idle(gpointer data) {
+    destroy_popup();
+    return G_SOURCE_REMOVE;
+}
+
+static void fold_popup_uri(const gchar *uri) {
+    if (app.popup == NULL || uri == NULL || g_strcmp0(uri, "about:blank") == 0) {
+        return;
+    }
+    app.popup_folding = TRUE;
+    if (app.web_view != NULL) {
+        if (is_internal_uri(uri)) {
+            webkit_web_view_load_uri(app.web_view, uri);
+        } else {
+            open_external(uri);
+        }
+    }
+    g_idle_add(destroy_popup_idle, NULL);
+}
+
+static gboolean on_popup_decide_policy(WebKitWebView *popup, WebKitPolicyDecision *decision,
+                                       WebKitPolicyDecisionType type, gpointer user_data) {
+    if (type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION
+        && type != WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+        return FALSE;
+    }
+    WebKitNavigationPolicyDecision *nav = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
+    WebKitNavigationAction *action =
+        webkit_navigation_policy_decision_get_navigation_action(nav);
+    const gchar *uri = webkit_uri_request_get_uri(
+        webkit_navigation_action_get_request(action));
+    if (uri == NULL || g_strcmp0(uri, "about:blank") == 0) {
+        return FALSE;
+    }
+    fold_popup_uri(uri);
+    webkit_policy_decision_ignore(decision);
+    return TRUE;
+}
+
+static void on_popup_load_changed(WebKitWebView *popup, WebKitLoadEvent event,
+                                  gpointer user_data) {
+    if (app.popup_folding) {
+        return;
+    }
+    if (event == WEBKIT_LOAD_COMMITTED || event == WEBKIT_LOAD_FINISHED) {
+        fold_popup_uri(webkit_web_view_get_uri(popup));
+    }
+}
+
+static void on_popup_map(GtkWidget *widget, gpointer user_data) {
+    /* The popup only exists to keep window.open() alive; never show it. */
+    GtkWidget *toplevel = gtk_widget_get_toplevel(widget);
+    if (toplevel != NULL && GTK_IS_WINDOW(toplevel)) {
+        gtk_widget_hide(toplevel);
+    }
+}
+
+static void on_popup_destroy(GtkWidget *widget, gpointer user_data) {
+    if (app.popup == WEBKIT_WEB_VIEW(widget)) {
+        app.popup = NULL;
+    }
+}
+
 static GtkWidget *on_create(WebKitWebView *view, WebKitNavigationAction *action,
                             gpointer user_data) {
-    WebKitURIRequest *request = webkit_navigation_action_get_request(action);
-    const gchar *uri = webkit_uri_request_get_uri(request);
-    if (uri != NULL && g_strcmp0(uri, "about:blank") != 0) {
-        webkit_web_view_load_uri(view, uri);
-    }
-    return NULL;
+    destroy_popup();
+    app.popup_folding = FALSE;
+    WebKitWebView *popup = WEBKIT_WEB_VIEW(webkit_web_view_new_with_related_view(view));
+    app.popup = popup;
+    g_signal_connect(popup, "decide-policy", G_CALLBACK(on_popup_decide_policy), NULL);
+    g_signal_connect(popup, "load-changed", G_CALLBACK(on_popup_load_changed), NULL);
+    g_signal_connect(popup, "map", G_CALLBACK(on_popup_map), NULL);
+    g_signal_connect(popup, "destroy", G_CALLBACK(on_popup_destroy), NULL);
+    return GTK_WIDGET(popup);
 }
 
 /* Best-effort offline serving: WebKitGTK 4.1 cannot intercept arbitrary
@@ -761,15 +908,34 @@ static gboolean try_offline_fallback(const gchar *failing_uri) {
     return TRUE;
 }
 
+static gboolean is_cancelled_error(const GError *error) {
+    if (error == NULL) {
+        return FALSE;
+    }
+    if (error->domain == WEBKIT_NETWORK_ERROR
+        && error->code == WEBKIT_NETWORK_ERROR_CANCELLED) {
+        return TRUE;
+    }
+    return g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+}
+
 static gboolean on_load_failed(WebKitWebView *view, WebKitLoadEvent load_event,
                                gchar *failing_uri, GError *error, gpointer user_data) {
     debug_log_w("load failed: %s (%s)", failing_uri != NULL ? failing_uri : "",
                 error != NULL ? error->message : "?");
+    if (is_cancelled_error(error)) {
+        /* A cancelled load is not an offline situation: no fallback, no bar. */
+        return FALSE;
+    }
     if (try_offline_fallback(failing_uri)) {
-        gtk_widget_hide(app.offline_bar);
+        if (app.offline_bar != NULL) {
+            gtk_widget_hide(app.offline_bar);
+        }
         return TRUE;
     }
-    gtk_widget_show_all(app.offline_bar);
+    if (app.offline_bar != NULL) {
+        gtk_widget_show_all(app.offline_bar);
+    }
     return TRUE; /* suppress the default error page */
 }
 
@@ -778,9 +944,15 @@ static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event,
     if (event != WEBKIT_LOAD_FINISHED) {
         return;
     }
-    gtk_widget_hide(app.offline_bar);
+    if (app.offline_bar != NULL) {
+        gtk_widget_hide(app.offline_bar);
+    }
     g_clear_pointer(&app.offline_fallback_uri, g_free);
     const gchar *uri = webkit_web_view_get_uri(view);
+    if (site_crawler_url_allowed(uri)) {
+        g_free(app.last_sti_uri);
+        app.last_sti_uri = g_strdup(uri);
+    }
 
     if (uri != NULL && (strstr(uri, "/log_in") != NULL
                         || strstr(uri, "login.microsoftonline") != NULL)) {
@@ -813,22 +985,64 @@ static void on_bar_response(GtkInfoBar *bar, gint response_id, gpointer user_dat
 
 /* -------------------------------------------------------------- downloads */
 
+/* Never overwrite an existing file: "name.ext" -> "name (1).ext". */
+static gchar *unique_download_path(const gchar *dir, const gchar *filename) {
+    gchar *safe = filename != NULL ? g_path_get_basename(filename) : g_strdup("download");
+    if (*safe == '\0' || g_strcmp0(safe, ".") == 0 || g_strcmp0(safe, "..") == 0) {
+        g_free(safe);
+        safe = g_strdup("download");
+    }
+    gchar *path = g_build_filename(dir, safe, NULL);
+    if (!g_file_test(path, G_FILE_TEST_EXISTS)) {
+        g_free(safe);
+        return path;
+    }
+    const gchar *dot = strrchr(safe, '.');
+    gboolean has_ext = dot != NULL && dot != safe;
+    gchar *stem = has_ext ? g_strndup(safe, (gsize)(dot - safe)) : g_strdup(safe);
+    const gchar *ext = has_ext ? dot : "";
+    for (guint n = 1; n < 10000; n++) {
+        g_free(path);
+        gchar *candidate = g_strdup_printf("%s (%u)%s", stem, n, ext);
+        path = g_build_filename(dir, candidate, NULL);
+        g_free(candidate);
+        if (!g_file_test(path, G_FILE_TEST_EXISTS)) {
+            break;
+        }
+    }
+    g_free(stem);
+    g_free(safe);
+    return path;
+}
+
 static gboolean on_decide_destination(WebKitDownload *download,
                                       const gchar *suggested_filename,
                                       gpointer user_data) {
     const gchar *downloads = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
-    gchar *dest = g_build_filename(downloads != NULL ? downloads : g_get_home_dir(),
-                                  suggested_filename, NULL);
+    gchar *dest = unique_download_path(downloads != NULL ? downloads : g_get_home_dir(),
+                                       suggested_filename);
     webkit_download_set_destination(download, dest);
     g_free(dest);
     return TRUE;
 }
 
+static void on_download_finished(WebKitDownload *download, gpointer user_data) {
+    const gchar *dest = webkit_download_get_destination(download);
+    set_status("Downloaded: %s", dest != NULL ? dest : "(unknown)");
+}
+
+static void on_download_failed(WebKitDownload *download, GError *error,
+                               gpointer user_data) {
+    set_status("Download failed: %s", error != NULL ? error->message : "unknown error");
+}
+
 static void on_download_started(WebKitWebContext *context, WebKitDownload *download,
                                 gpointer user_data) {
-    webkit_download_set_allow_overwrite(download, TRUE);
+    webkit_download_set_allow_overwrite(download, FALSE);
     g_signal_connect(download, "decide-destination",
                      G_CALLBACK(on_decide_destination), NULL);
+    g_signal_connect(download, "finished", G_CALLBACK(on_download_finished), NULL);
+    g_signal_connect(download, "failed", G_CALLBACK(on_download_failed), NULL);
 }
 
 /* --------------------------------------------------------------- activate */
@@ -836,6 +1050,7 @@ static void on_download_started(WebKitWebContext *context, WebKitDownload *downl
 static void on_window_destroy(GtkWidget *widget, gpointer data) {
     /* Widgets are gone: drop the pointers so pending idle callbacks and
      * async cookie fetches do not touch freed objects. */
+    destroy_popup();
     app.window = NULL;
     app.web_view = NULL;
     app.status_label = NULL;
@@ -855,6 +1070,18 @@ static void on_window_destroy(GtkWidget *widget, gpointer data) {
         site_crawler_unref(app.crawler);
         app.crawler = NULL;
     }
+    /* The crawl workers hold their own store reference, so this only drops
+     * the UI's reference; the store dies with the last worker. */
+    if (app.store != NULL) {
+        offline_store_free(app.store);
+        app.store = NULL;
+    }
+    g_clear_pointer(&app.offline_render_dir, g_free);
+    g_clear_pointer(&app.offline_fallback_uri, g_free);
+    g_clear_pointer(&app.last_sti_uri, g_free);
+    g_mutex_lock(&app.cookie_lock);
+    g_clear_pointer(&app.cookie_header, g_free);
+    g_mutex_unlock(&app.cookie_lock);
     g_clear_object(&app.context);
     g_clear_object(&app.data_manager);
 }

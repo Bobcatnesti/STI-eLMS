@@ -11,6 +11,17 @@ WebKitGTK development packages.
 - Fedora: `sudo dnf install gcc make pkgconf gtk3-devel webkit2gtk4.1-devel libsoup3-devel`
 - Arch: `sudo pacman -S base-devel pkgconf gtk3 webkit2gtk-4.1 libsoup3`
 
+Minimum versions (checked by `make check-deps` and declared in the .deb):
+
+- GLib >= 2.74 (`G_APPLICATION_DEFAULT_FLAGS`)
+- WebKitGTK 4.1 >= 2.40 (`webkit_web_view_evaluate_javascript`)
+- libsoup 3 >= 3.0 (cookie scoping also uses `SoupMessage::restarted` when
+  libsoup >= 3.4 provides it)
+- GTK 3 >= 3.24
+
+For the test scripts: `sudo apt install xvfb x11-utils dbus procps` (plus a
+compiler and `pkg-config`).
+
 ## Build, run, install
 
 ```bash
@@ -49,9 +60,16 @@ sudo make install   # binary, .desktop entry and icon (PREFIX=/usr/local)
   off with `auto_crawl=false` in `settings.conf`). It uses a priority queue
   ordered by content category, dedupes via canonical URL hashes, waits 750 ms
   between requests, backs off 30 s on HTTP 429/503, skips logout/delete URLs,
-  stops when the session expires, and caps at 20000 pages / 100000 seen URLs.
-  One or two worker threads depending on CPU count.
-- Downloads go to the user's Downloads folder.
+  and caps at 20000 pages / 100000 seen URLs. Session expiry is detected with
+  a URL heuristic: a fetch whose final URL is a Microsoft login page or
+  contains `/log_in` stops the crawl. Responses that end up on a host outside
+  `*.sti.edu` are never stored. One or two worker threads depending on CPU
+  count.
+- Session cookies are only attached to requests for `*.sti.edu` hosts, also
+  after a cross-host redirect.
+- Downloads go to the user's Downloads folder with a unique name (existing
+  files are never overwritten); the status line reports finished/failed
+  downloads.
 - Status line at the bottom for crawl progress and cache messages.
 
 ## Offline serving (limitation)
@@ -95,9 +113,27 @@ cc -O1 -g -I src tests/store_stress.c src/offline_store.c \
 Add `-fsanitize=address,undefined` for an ASan/UBSan build.
 
 `tests/run_stress.sh <binary> <first-seed> <last-seed> <ops> <rounds> <log>`
-runs the stress test over a seed range (invoke it as `bash tests/run_stress.sh`
-if the executable bit was lost, e.g. on a Windows checkout).
+runs the stress test over a seed range and exits non-zero if any seed failed
+(invoke it as `bash tests/run_stress.sh` if the executable bit was lost, e.g.
+on a Windows checkout).
+
+`tests/store_threads.c` is the threaded variant: several threads put, read,
+has, set_limit and clear concurrently while a barrier periodically checks
+count/bytes and every entry's content against a per-thread model. Note that
+ThreadSanitizer cannot see GLib's futex-based `GMutex` and reports false
+races even for correctly locked code, so use ASan/UBSan (TSan is only useful
+with a TSan-instrumented GLib):
+
+```bash
+cc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I src \
+    tests/store_threads.c src/offline_store.c \
+    $(pkg-config --cflags --libs glib-2.0) -o store_threads_asan
+./store_threads_asan <threads> <ops> <seed>
+```
 
 `tests/gui_smoke.sh` starts the app for 10 s on a private Xvfb display inside
-a private D-Bus session, prints the window tree and stderr, and cleans up
-afterwards (needs `xvfb-run` and `dbus-run-session`; build the app first).
+a private D-Bus session, asserts the main window appeared and the app survived
+the full 10 s, prints stderr, checks for leftover processes (killing only the
+current user's), and always cleans up its temporary files and HOME
+(needs `xvfb-run`, `dbus-run-session`, `xwininfo` and `pgrep`/`pkill`; build
+the app first). It exits non-zero on failure.

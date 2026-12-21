@@ -6,6 +6,7 @@ set -euo pipefail
 VERSION="${1:?usage: build-deb.sh <version> <binary>}"
 BIN="${2:?usage: build-deb.sh <version> <binary>}"
 HERE="$(cd "$(dirname "$0")/../.." && pwd)" # repo root
+ARCH="$(dpkg --print-architecture)"
 
 ROOT="$(mktemp -d)"
 trap 'rm -rf "$ROOT"' EXIT
@@ -28,14 +29,16 @@ Package: sti-elms
 Version: $VERSION
 Section: web
 Priority: optional
-Architecture: amd64
+Architecture: $ARCH
 Installed-Size: $INSTALLED_SIZE
-Depends: libgtk-3-0, libwebkit2gtk-4.1-0, libsoup-3.0-0
+Depends: libglib2.0-0 (>= 2.74), libgtk-3-0 (>= 3.24), libwebkit2gtk-4.1-0 (>= 2.40), libsoup-3.0-0
 Maintainer: STI eLMS <noreply@localhost>
 Description: STI eLMS desktop wrapper with offline caching
  WebView wrapper for elms.sti.edu with a persistent session,
  an offline crawler and Wi-Fi aware caching.
 EOF
 
-dpkg-deb --build --root-owner-group "$ROOT" "sti-elms_${VERSION}_amd64.deb"
-echo "built sti-elms_${VERSION}_amd64.deb"
+# mktemp creates the staging root as 0700; the .deb's "/" entry must be 0755.
+chmod 755 "$ROOT"
+dpkg-deb --build --root-owner-group "$ROOT" "sti-elms_${VERSION}_${ARCH}.deb"
+echo "built sti-elms_${VERSION}_${ARCH}.deb"

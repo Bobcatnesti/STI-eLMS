@@ -270,8 +270,99 @@ static void trigger_evict_new_entry(OfflineStore *store) {
     gsize big_length = (gsize)(limit / 2) + 1024;
     gchar *big = g_malloc(big_length);
     memset(big, 0xa5, big_length);
-    do_put(store, 0, "text/html", big, big_length, 0);
+    gboolean stored = do_put(store, 0, "text/html", big, big_length, 0);
     g_free(big);
+
+    /* The just-inserted lowest-keep entry must be the first victim, and put
+     * must report that it did not stay in the store. */
+    CHECK(!stored, "evict-new: put reported success although its entry was evicted");
+    gchar *url = url_for(0);
+    CHECK(!offline_store_has(store, url), "evict-new: lowest-keep entry survived");
+    g_free(url);
+    for (guint i = 0; i < 4; i++) {
+        url = url_for(POOL - 1 - i);
+        CHECK(offline_store_has(store, url),
+              "evict-new: high-keep entry %u was evicted instead", POOL - 1 - i);
+        g_free(url);
+    }
+}
+
+/* Keep-class order: shrinking the limit must evict low-keep entries first,
+ * and a high-keep put must evict lower classes rather than itself. */
+static void check_eviction_policy(OfflineStore *store) {
+    offline_store_clear(store);
+    model_clear_all();
+    gint64 original = offline_store_limit(store);
+    offline_store_set_limit(store, 8 * 1024 * 1024);
+    gsize length = 1024 * 1024;
+    gchar *payload = g_malloc(length);
+    memset(payload, 0x11, length);
+
+    for (guint i = 0; i < 4; i++) {
+        CHECK(do_put(store, i, "text/html", payload, length, 1),
+              "evict-policy: fill put %u failed", i);
+        g_usleep(2000); /* distinct timestamps, oldest-first is observable */
+    }
+    offline_store_set_limit(store, 2 * 1024 * 1024);
+    gchar *urls[4];
+    for (guint i = 0; i < 4; i++) {
+        urls[i] = url_for(i);
+    }
+    CHECK(!offline_store_has(store, urls[0]), "evict-policy: oldest entry survived");
+    CHECK(!offline_store_has(store, urls[1]), "evict-policy: second oldest survived");
+    CHECK(offline_store_has(store, urls[2]), "evict-policy: newer entry evicted");
+    CHECK(offline_store_has(store, urls[3]), "evict-policy: newest entry evicted");
+
+    /* keep class 7 beats keep class 1, even though it is newer. */
+    CHECK(do_put(store, 10, "text/html", payload, length, 7),
+          "evict-policy: high-keep put failed");
+    gchar *u10 = url_for(10);
+    CHECK(offline_store_has(store, u10), "evict-policy: high-keep entry evicted by itself");
+    g_free(u10);
+    CHECK(!offline_store_has(store, urls[2]), "evict-policy: low-keep not evicted first");
+    CHECK(offline_store_has(store, urls[3]), "evict-policy: low-keep eviction took the wrong one");
+
+    CHECK(do_put(store, 11, "text/html", payload, length, 7),
+          "evict-policy: second high-keep put failed");
+    CHECK(!offline_store_has(store, urls[3]), "evict-policy: last low-keep survived");
+    for (guint i = 0; i < 4; i++) {
+        g_free(urls[i]);
+    }
+    g_free(payload);
+    offline_store_set_limit(store, original);
+    check_stats(store, "evict-policy");
+}
+
+/* Re-putting the same URL appends index lines; periodic compaction must keep
+ * index.tsv bounded and the entry readable after a reload. */
+static void check_index_compaction(OfflineStore *store, const gchar *base_dir) {
+    offline_store_clear(store);
+    model_clear_all();
+    gchar payload[512];
+    memset(payload, 0x7e, sizeof payload);
+    for (guint i = 0; i < 600; i++) {
+        CHECK(do_put(store, 0, "text/html", payload, sizeof payload, 3),
+              "compaction: put %u failed", i);
+    }
+    gchar *index_path = g_build_filename(base_dir, "offline-cache", "index.tsv", NULL);
+    gchar *contents = NULL;
+    CHECK(g_file_get_contents(index_path, &contents, NULL, NULL),
+          "compaction: index.tsv missing");
+    guint lines = 0;
+    if (contents != NULL) {
+        for (gchar *line = contents; *line != '\0';) {
+            gchar *newline = strchr(line, '\n');
+            if (newline == NULL) {
+                break;
+            }
+            lines++;
+            line = newline + 1;
+        }
+    }
+    g_free(contents);
+    g_free(index_path);
+    CHECK(lines < 350, "compaction: index.tsv still has %u lines", lines);
+    check_read(store, 0, "compaction");
 }
 
 static void run_round(guint seed, guint round, guint ops) {
@@ -281,6 +372,7 @@ static void run_round(guint seed, guint round, guint ops) {
     gint64 limit = 128 * 1024 + (gint64)rnd(512 * 1024);
     OfflineStore *store = offline_store_new(base_dir, limit);
     model_clear_all();
+    check_index_compaction(store, base_dir);
 
     for (guint op = 0; op < ops; op++) {
         guint roll = rnd(100);
@@ -309,6 +401,8 @@ static void run_round(guint seed, guint round, guint ops) {
         } else if (roll < 96) {
             trigger_evict_new_entry(store);
             check_stats(store, "evict-new");
+        } else if (roll < 98) {
+            check_eviction_policy(store);
         } else {
             put_random(store, rnd(POOL), (gint)rnd(8));
             check_read(store, rnd(POOL), "put+read");

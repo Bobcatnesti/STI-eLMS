@@ -4,6 +4,9 @@
 
   Requirements: the single-file exe must exist in out\win-single (build-msi.ps1
   publishes it first). Requires WiX v4+ (v5 recommended), architecture x64.
+
+  The ProductVersion comes from the build script:
+    wix build STIeLMS.wxs -arch x64 -d Version=0.1.42 -o ..\..\out\STIeLMS-0.1.42.msi
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
 
@@ -14,13 +17,40 @@
   -->
   <Package Name="STI eLMS"
            Manufacturer="STI Education Services Group"
-           Version="1.0.0"
+           Version="$(var.Version)"
            UpgradeCode="7f3b2c1a-9d4e-4a6b-8c5f-1e2d3c4b5a69"
            Scope="perMachine"
            Compressed="yes">
 
     <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <MediaTemplate EmbedCab="yes" />
+
+    <!--
+      Prerequisites. The app is framework-dependent (net8.0-windows), so the
+      .NET 8 Desktop Runtime must be installed before the MSI is applied.
+      The x64 shared framework list is written by the .NET installer under
+      HKLM (machine-wide) or HKCU (per-user installs) - both are searched.
+      WebView2 is also required, but it ships with Windows 10/11 and can be
+      installed afterwards, so it is only mentioned in the message.
+    -->
+    <Property Id="DOTNET8DESKTOP">
+      <RegistrySearch Id="DotNet8DesktopSearch"
+                      Root="HKLM"
+                      Key="SOFTWARE\dotnet\Setup\InstalledVersions\x64\sharedfx\Microsoft.WindowsDesktop.App"
+                      Name="Version"
+                      Type="raw"
+                      Bitness="always64" />
+    </Property>
+    <Property Id="DOTNET8DESKTOP_USER">
+      <RegistrySearch Id="DotNet8DesktopUserSearch"
+                      Root="HKCU"
+                      Key="SOFTWARE\dotnet\Setup\InstalledVersions\x64\sharedfx\Microsoft.WindowsDesktop.App"
+                      Name="Version"
+                      Type="raw"
+                      Bitness="always64" />
+    </Property>
+    <Launch Condition="DOTNET8DESKTOP OR DOTNET8DESKTOP_USER"
+           Message="STI eLMS requires the .NET 8 Desktop Runtime (x64) and the Microsoft Edge WebView2 Runtime. Install the .NET 8 Desktop Runtime from https://dotnet.microsoft.com/download/dotnet/8.0 (WebView2: https://developer.microsoft.com/microsoft-edge/webview2/) and run setup again." />
 
     <!-- App icon shown in Apps &amp; features. -->
     <Icon Id="AppIcon" SourceFile="..\..\windows\STIeLMSCache.Win\app.ico" />

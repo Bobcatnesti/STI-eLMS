@@ -14,8 +14,9 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- The MSI is built first by build-msi.ps1 and embedded in the setup exe. -->
-    <EmbeddedResource Include="..\..\..\out\STIeLMS-1.0.0.msi" LogicalName="STIeLMS.msi" />
+    <!-- The MSI is built first by build-msi.ps1 and copied to this fixed
+         payload path, so the setup project never depends on the version. -->
+    <EmbeddedResource Include="..\..\..\out\setup-payload\STIeLMS.msi" LogicalName="STIeLMS.msi" />
   </ItemGroup>
 
 </Project>

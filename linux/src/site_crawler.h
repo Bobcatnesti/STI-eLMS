@@ -43,6 +43,10 @@ gboolean site_crawler_is_running(SiteCrawler *crawler);
 void site_crawler_stop(SiteCrawler *crawler);
 void site_crawler_prune_queue(SiteCrawler *crawler);
 
+/* TRUE when the URL's host is part of the eLMS family (elms.sti.edu /
+ * *.sti.edu) and may therefore be fetched and crawled. */
+gboolean site_crawler_url_allowed(const gchar *url);
+
 gboolean site_has_internet(void);
 gboolean site_has_wifi_or_wired(void);
 

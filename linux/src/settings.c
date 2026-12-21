@@ -7,6 +7,11 @@ static GHashTable *settings_values; /* key -> value, both owned */
 static gchar *settings_path;
 
 void settings_init(const gchar *data_dir) {
+    static gboolean initialized = FALSE;
+    if (initialized) {
+        return; /* idempotent: activation can happen more than once */
+    }
+    initialized = TRUE;
     g_mutex_init(&settings_lock);
     settings_values = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     settings_path = g_build_filename(data_dir, "settings.conf", NULL);

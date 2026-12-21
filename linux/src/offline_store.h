@@ -14,6 +14,8 @@
 typedef struct OfflineStore OfflineStore;
 
 OfflineStore *offline_store_new(const gchar *base_dir, gint64 limit_bytes);
+OfflineStore *offline_store_ref(OfflineStore *store);
+/* Drops one reference; the store is destroyed with the last one. */
 void offline_store_free(OfflineStore *store);
 
 gint64 offline_store_limit(OfflineStore *store);

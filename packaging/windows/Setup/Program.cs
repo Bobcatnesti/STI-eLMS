@@ -12,7 +12,10 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
-        string msiPath = Path.Combine(Path.GetTempPath(), "STIeLMS-1.0.0.msi");
+        // Random name: two setups running at once (or a leftover file from a
+        // killed run) must not collide in the temp directory.
+        string msiPath = Path.Combine(Path.GetTempPath(),
+            Path.ChangeExtension(Path.GetRandomFileName(), ".msi"));
         try
         {
             using Stream? payload =
@@ -27,11 +30,15 @@ internal static class Program
                 payload.CopyTo(file);
             }
 
-            string extraArgs = args.Length > 0 ? " " + string.Join(" ", args) : "";
-            var startInfo = new ProcessStartInfo("msiexec.exe", $"/i \"{msiPath}\"{extraArgs}")
+            var startInfo = new ProcessStartInfo("msiexec.exe") { UseShellExecute = false };
+            startInfo.ArgumentList.Add("/i");
+            startInfo.ArgumentList.Add(msiPath);
+            // ArgumentList quotes each argument correctly; concatenating into
+            // one string broke on paths or arguments containing spaces.
+            foreach (string arg in args)
             {
-                UseShellExecute = false
-            };
+                startInfo.ArgumentList.Add(arg);
+            }
             using Process process = Process.Start(startInfo)!;
             process.WaitForExit();
             return process.ExitCode;
@@ -48,6 +55,9 @@ internal static class Program
                 File.Delete(msiPath);
             }
             catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
             {
             }
         }

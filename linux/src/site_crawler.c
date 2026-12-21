@@ -13,6 +13,7 @@
 #define CRAWL_MAX_PAGES 20000
 #define CRAWL_MAX_SEEN 100000
 #define CRAWL_LARGE_FILE_BYTES (10 * G_GINT64_CONSTANT(1024) * 1024)
+#define CRAWL_MAX_BODY_BYTES (256 * G_GINT64_CONSTANT(1024) * 1024)
 #define CRAWL_POLL_MS 500
 
 enum {
@@ -65,6 +66,7 @@ struct SiteCrawler {
     gint in_flight;
     gint processed;
     gboolean running;
+    gboolean prune_requested;
     gchar *stop_reason;
     gint workers_left;
     gint worker_count;
@@ -136,6 +138,34 @@ static gboolean task_heap_pop(TaskHeap *heap, CrawlTask *out) {
         }
     }
     return TRUE;
+}
+
+/* ------------------------------------------------------------ URL policy */
+
+/* Only the eLMS family is ever fetched or given the session cookies:
+ * elms.sti.edu and anything below sti.edu. */
+static gboolean host_allowed(const gchar *host) {
+    if (host == NULL) {
+        return FALSE;
+    }
+    gchar *down = g_ascii_strdown(host, -1);
+    gboolean allowed = g_strcmp0(down, "sti.edu") == 0
+                       || g_str_has_suffix(down, ".sti.edu");
+    g_free(down);
+    return allowed;
+}
+
+gboolean site_crawler_url_allowed(const gchar *url) {
+    if (url == NULL) {
+        return FALSE;
+    }
+    GUri *uri = g_uri_parse(url, G_URI_FLAGS_PARSE_RELAXED, NULL);
+    if (uri == NULL) {
+        return FALSE;
+    }
+    gboolean allowed = host_allowed(g_uri_get_host(uri));
+    g_uri_unref(uri);
+    return allowed;
 }
 
 /* ------------------------------------------------------------ small utils */
@@ -378,6 +408,7 @@ static void crawler_free(SiteCrawler *crawler) {
     g_free(crawler->start_url);
     g_free(crawler->user_agent);
     g_free(crawler->stop_reason);
+    offline_store_free(crawler->store);
     g_cond_clear(&crawler->cond);
     g_mutex_clear(&crawler->lock);
     g_free(crawler);
@@ -391,7 +422,8 @@ SiteCrawler *site_crawler_new(OfflineStore *store,
                              gboolean require_wifi,
                              const SiteCrawlerListener *listener) {
     SiteCrawler *crawler = g_new0(SiteCrawler, 1);
-    crawler->store = store;
+    /* Workers can outlive the UI: keep the store alive with us. */
+    crawler->store = offline_store_ref(store);
     crawler->start_url = g_strdup(start_url);
     crawler->user_agent = g_strdup(user_agent != NULL ? user_agent : "");
     crawler->cookie_provider = cookie_provider;
@@ -605,17 +637,7 @@ static void enqueue_locked(SiteCrawler *crawler, const gchar *raw_url) {
         g_free(url);
         return;
     }
-    const gchar *host = g_uri_get_host(uri);
-    if (host == NULL) {
-        g_uri_unref(uri);
-        g_free(url);
-        return;
-    }
-    gchar *host_lower = g_ascii_strdown(host, -1);
-    gboolean allowed = strcmp(host_lower, "elms.sti.edu") == 0
-                       || g_str_has_suffix(host_lower, ".sti.edu");
-    g_free(host_lower);
-    if (!allowed) {
+    if (!host_allowed(g_uri_get_host(uri))) {
         g_uri_unref(uri);
         g_free(url);
         return;
@@ -724,9 +746,34 @@ static void learn_completed_courses(SiteCrawler *crawler, const gchar *url,
 typedef struct {
     GBytes *data;
     gchar *mime;
+    gchar *final_url;
     gboolean rate_limited;
     gchar *stop_reason;
 } FetchResult;
+
+/* The Cookie header is re-applied before every request on the wire (initial
+ * request and each redirect), and only when the target host is allowed. This
+ * keeps the session cookie from leaking to a cross-host redirect target. */
+static void apply_cookie_header(SoupMessage *message, SiteCrawler *crawler) {
+    SoupMessageHeaders *headers = soup_message_get_request_headers(message);
+    soup_message_headers_remove(headers, "Cookie");
+    GUri *uri = soup_message_get_uri(message);
+    if (uri == NULL || crawler->cookie_provider == NULL
+        || !host_allowed(g_uri_get_host(uri))) {
+        return;
+    }
+    gchar *url = g_uri_to_string(uri);
+    gchar *cookie = crawler->cookie_provider(url, crawler->cookie_data);
+    g_free(url);
+    if (cookie != NULL && *cookie != '\0') {
+        soup_message_headers_replace(headers, "Cookie", cookie);
+    }
+    g_free(cookie);
+}
+
+static void on_message_starting(SoupMessage *message, gpointer user_data) {
+    apply_cookie_header(message, user_data);
+}
 
 static FetchResult fetch_url(SiteCrawler *crawler, SoupSession *session,
                              const gchar *url) {
@@ -738,16 +785,14 @@ static FetchResult fetch_url(SiteCrawler *crawler, SoupSession *session,
     }
     SoupMessageHeaders *request_headers = soup_message_get_request_headers(message);
     soup_message_headers_append(request_headers, "User-Agent", crawler->user_agent);
-    if (crawler->cookie_provider != NULL) {
-        gchar *cookie = crawler->cookie_provider(url, crawler->cookie_data);
-        if (cookie != NULL && *cookie != '\0') {
-            soup_message_headers_append(request_headers, "Cookie", cookie);
-        }
-        g_free(cookie);
+    g_signal_connect(message, "starting", G_CALLBACK(on_message_starting), crawler);
+    if (g_signal_lookup("restarted", SOUP_TYPE_MESSAGE) != 0) {
+        /* libsoup >= 3.4: emitted after a redirect with the new URI. */
+        g_signal_connect(message, "restarted", G_CALLBACK(on_message_starting), crawler);
     }
 
     GError *error = NULL;
-    GBytes *bytes = soup_session_send_and_read(session, message, NULL, &error);
+    GInputStream *stream = soup_session_send(session, message, NULL, &error);
     guint status = soup_message_get_status(message);
     GUri *final_uri = soup_message_get_uri(message);
     gchar *final_url = final_uri != NULL ? g_uri_to_string(final_uri) : g_strdup(url);
@@ -764,34 +809,76 @@ static FetchResult fetch_url(SiteCrawler *crawler, SoupSession *session,
         result.rate_limited = TRUE;
     } else if (status != SOUP_STATUS_OK) {
         debug_log_d("%u %s", status, url);
-    } else if (bytes != NULL) {
-        const gchar *content_type = soup_message_headers_get_content_type(
-            soup_message_get_response_headers(message), NULL);
-        gchar *mime = content_type != NULL ? g_ascii_strdown(content_type, -1)
-                                          : guess_mime(url);
-        CrawlConfig config;
-        crawl_config_from_settings(&config);
-        gsize length = g_bytes_get_size(bytes);
-        if (!should_cache_category(category_of(crawler, url), mime, &config)) {
-            debug_log_d("skip type %s %s", mime, url);
-            g_free(mime);
-        } else if (!config.large_files && (gint64)length > CRAWL_LARGE_FILE_BYTES) {
-            debug_log_d("skip large (%" G_GSIZE_FORMAT "B) %s", length, url);
-            g_free(mime);
+    } else if (stream != NULL) {
+        if (!site_crawler_url_allowed(final_url)) {
+            /* Redirected off-site (e.g. SSO): never store that response. */
+            debug_log_w("off-site redirect, not caching: %s -> %s", url,
+                        final_url != NULL ? final_url : "?");
         } else {
-            result.data = g_bytes_ref(bytes);
-            result.mime = mime;
-            debug_log_d("200 %s %" G_GSIZE_FORMAT "B %s", mime, length, url);
+            SoupMessageHeaders *response_headers = soup_message_get_response_headers(message);
+            const gchar *content_type =
+                soup_message_headers_get_content_type(response_headers, NULL);
+            gchar *mime = content_type != NULL ? g_ascii_strdown(content_type, -1)
+                                              : guess_mime(final_url);
+            CrawlConfig config;
+            crawl_config_from_settings(&config);
+            gint64 cap = config.large_files
+                             ? MIN(offline_store_limit(crawler->store), CRAWL_MAX_BODY_BYTES)
+                             : CRAWL_LARGE_FILE_BYTES;
+            gint64 declared = soup_message_headers_get_content_length(response_headers);
+            if (!should_cache_category(category_of(crawler, final_url), mime, &config)) {
+                debug_log_d("skip type %s %s", mime, final_url);
+                g_free(mime);
+            } else if (declared > 0 && declared > cap) {
+                debug_log_d("skip large (%" G_GINT64_FORMAT "B declared) %s", declared,
+                            final_url);
+                g_free(mime);
+            } else {
+                /* Stream with a hard cap instead of buffering the whole body
+                 * before the MIME/size checks. */
+                GByteArray *buffer = g_byte_array_new();
+                GError *read_error = NULL;
+                gboolean too_big = FALSE;
+                guint8 chunk[65536];
+                for (;;) {
+                    gssize n = g_input_stream_read(stream, chunk, sizeof chunk, NULL,
+                                                   &read_error);
+                    if (n <= 0) {
+                        break;
+                    }
+                    if ((gint64)buffer->len + (gint64)n > cap) {
+                        too_big = TRUE;
+                        break;
+                    }
+                    g_byte_array_append(buffer, chunk, (guint)n);
+                }
+                if (read_error != NULL) {
+                    debug_log_w("read error %s: %s", final_url, read_error->message);
+                    g_error_free(read_error);
+                    g_byte_array_free(buffer, TRUE);
+                    g_free(mime);
+                } else if (too_big) {
+                    debug_log_d("skip large (>%" G_GINT64_FORMAT "B) %s", cap, final_url);
+                    g_byte_array_free(buffer, TRUE);
+                    g_free(mime);
+                } else {
+                    result.data = g_byte_array_free_to_bytes(buffer);
+                    result.mime = mime;
+                    debug_log_d("200 %s %" G_GSIZE_FORMAT "B %s", mime,
+                                g_bytes_get_size(result.data), final_url);
+                }
+            }
         }
     }
 
-    if (bytes != NULL) {
-        g_bytes_unref(bytes);
+    if (stream != NULL) {
+        g_input_stream_close(stream, NULL, NULL);
+        g_object_unref(stream);
     }
     if (error != NULL) {
         g_error_free(error);
     }
-    g_free(final_url);
+    result.final_url = final_url;
     g_object_unref(message);
     return result;
 }
@@ -837,6 +924,20 @@ static gboolean take_task(SiteCrawler *crawler, CrawlTask *out) {
         }
         if (crawler->queue.size > 0) {
             task_heap_pop(&crawler->queue, out);
+            if (crawler->prune_requested) {
+                /* "What to cache" changed: drop disabled types lazily here on
+                 * the worker instead of walking the heap on the main thread. */
+                CrawlConfig config;
+                crawl_config_from_settings(&config);
+                gchar *mime = guess_mime(out->url);
+                gboolean keep = should_cache_category(
+                    category_of_locked(crawler, out->url), mime, &config);
+                g_free(mime);
+                if (!keep) {
+                    g_free(out->url);
+                    continue;
+                }
+            }
             crawler->in_flight++;
             g_mutex_unlock(&crawler->lock);
             return TRUE;
@@ -956,23 +1057,27 @@ static void process_task(SiteCrawler *crawler, SoupSession *session,
         return;
     }
     if (result.data != NULL) {
-        if (offline_store_put(crawler->store, task->url, result.mime, result.data,
+        /* Store under the final URL (after redirects) and resolve relative
+         * links against it; the original URL would produce broken links. */
+        const gchar *store_url = result.final_url != NULL ? result.final_url : task->url;
+        if (offline_store_put(crawler->store, store_url, result.mime, result.data,
                               keep_class_of(task->priority))) {
             g_mutex_lock(&crawler->lock);
             crawler->cached++;
             g_mutex_unlock(&crawler->lock);
             gchar *text = bytes_to_utf8(result.data);
             if (is_markup(result.mime)) {
-                learn_completed_courses(crawler, task->url, text);
-                extract_links(crawler, crawler->link_pattern, text, task->url);
+                learn_completed_courses(crawler, store_url, text);
+                extract_links(crawler, crawler->link_pattern, text, store_url);
             } else if (strstr(result.mime, "css") != NULL) {
-                extract_links(crawler, crawler->css_url_pattern, text, task->url);
+                extract_links(crawler, crawler->css_url_pattern, text, store_url);
             }
             g_free(text);
         }
         g_bytes_unref(result.data);
         g_free(result.mime);
     }
+    g_free(result.final_url);
     crawler_sleep(crawler, CRAWL_DELAY_MS);
 }
 
@@ -1070,31 +1175,11 @@ void site_crawler_prune_queue(SiteCrawler *crawler) {
     if (crawler == NULL) {
         return;
     }
-    CrawlConfig config;
-    crawl_config_from_settings(&config);
+    /* The queue is filtered lazily by the workers when they pop a task, so
+     * the GTK main thread never walks the heap while holding the lock. */
     g_mutex_lock(&crawler->lock);
-    if (!crawler->running) {
-        g_mutex_unlock(&crawler->lock);
-        return;
-    }
-    TaskHeap kept = {0};
-    gint kept_count = 0;
-    for (gsize i = 0; i < crawler->queue.size; i++) {
-        CrawlTask *task = &crawler->queue.items[i];
-        gchar *mime = guess_mime(task->url);
-        gboolean keep = should_cache_category(category_of_locked(crawler, task->url),
-                                              mime, &config);
-        g_free(mime);
-        if (keep) {
-            task_heap_push(&kept, *task);
-            kept_count++;
-        } else {
-            g_free(task->url);
-        }
-    }
-    g_free(crawler->queue.items);
-    crawler->queue = kept;
+    crawler->prune_requested = TRUE;
     g_cond_broadcast(&crawler->cond);
     g_mutex_unlock(&crawler->lock);
-    debug_log_d("pruned queue, %d kept", kept_count);
+    debug_log_d("queue prune requested");
 }
