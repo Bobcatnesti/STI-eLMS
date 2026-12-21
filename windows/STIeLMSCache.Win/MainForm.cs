@@ -392,16 +392,29 @@ public sealed class MainForm : Form
         }
     }
 
-    private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
+    private async void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
         _offlinePanel.Visible = !e.IsSuccess;
 
         string? url = _webView.Source?.ToString();
-        // Logged out by the user: the session is gone, so caching makes no sense.
-        if (url != null && (url.Contains("/log_in") || url.Contains("login.microsoftonline")))
+        if (url != null)
         {
-            _crawler?.Stop();
-            Text = "STI eLMS";
+            // Logged out by the user: the session is gone, so caching makes no sense.
+            bool homePage = Uri.TryCreate(url, UriKind.Absolute, out Uri? currentUri)
+                            && currentUri.AbsolutePath == "/";
+            if (url.Contains("/log_in") || url.Contains("login.microsoftonline"))
+            {
+                StopCrawlForLogout();
+            }
+            else if (homePage)
+            {
+                string result = await _webView.CoreWebView2.ExecuteScriptAsync(
+                    "document.querySelector('a[href=\"/log_in/form\"]') ? 'loggedout' : 'loggedin'");
+                if (result.Contains("loggedout"))
+                {
+                    StopCrawlForLogout();
+                }
+            }
         }
 
         if (!_autoCrawlStarted && url != null && url.Contains("user_dashboard")
@@ -410,6 +423,12 @@ public sealed class MainForm : Form
             _autoCrawlStarted = true;
             StartCrawl();
         }
+    }
+
+    private void StopCrawlForLogout()
+    {
+        _crawler?.Stop();
+        Text = "STI eLMS";
     }
 
     private static bool HasBatteryForCrawl() => true; // desktops are rarely the constraint

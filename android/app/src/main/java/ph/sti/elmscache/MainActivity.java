@@ -283,8 +283,18 @@ public class MainActivity extends Activity {
                 progress.setVisibility(View.GONE);
                 flushCookiesIfDue();
                 // Logged out by the user: the session is gone, so caching makes no sense.
-                if (url != null && url.contains("/log_in")) {
-                    CrawlService.stop();
+                if (url != null) {
+                    String path = Uri.parse(url).getPath();
+                    boolean home = path != null && path.equals("/");
+                    if (url.contains("/log_in") || home) {
+                        view.evaluateJavascript(
+                                "document.querySelector('a[href=\"/log_in/form\"]') ? '1' : '0'",
+                                value -> {
+                                    if ("\"1\"".equals(value)) {
+                                        CrawlService.stop();
+                                    }
+                                });
+                    }
                 }
                 if (!autoCrawlStarted && url != null && url.contains("user_dashboard")
                         && prefs.getBoolean("auto_crawl", true)
