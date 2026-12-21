@@ -712,6 +712,13 @@ public class MainActivity extends Activity {
         crawlStartMs = System.currentTimeMillis();
         String startUrl = webView.getUrl() != null ? webView.getUrl() : HOME_URL;
         DebugLog.d("begin crawl seed=" + startUrl + " requireWifi=" + requireWifi);
+        DebugLog.d("settings: cache-first=" + prefs.getBoolean("cache_first", false)
+                + " data-saver=" + prefs.getBoolean("block_images", false)
+                + " wifi-only=" + prefs.getBoolean("wifi_only", true)
+                + " auto-crawl=" + prefs.getBoolean("auto_crawl", true)
+                + " limit=" + prefs.getInt("cache_limit_mb", 500) + "MB");
+        DebugLog.d("store before crawl: " + offlineStore.count() + " entries, "
+                + offlineStore.bytes() / (1024 * 1024) + " MB");
         crawler = new SiteCrawler(this, offlineStore, startUrl,
                 webView.getSettings().getUserAgentString(), crawlConfig(),
                 requireWifi, new SiteCrawler.Listener() {
@@ -919,8 +926,20 @@ public class MainActivity extends Activity {
                 .append("offline entries: ").append(offlineStore.count()).append('\n')
                 .append("offline bytes: ").append(offlineStore.bytes()).append('\n')
                 .append("offline limit: ").append(offlineStore.limitBytes() / (1024 * 1024)).append(" MB\n")
-                .append("crawler running: ").append(crawler != null && crawler.isRunning()).append('\n')
-                .append("wifi-only pref: ").append(prefs.getBoolean("wifi_only", true)).append('\n');
+                .append("crawler running: ").append(crawler != null && crawler.isRunning()).append('\n');
+        sb.append("\n--- settings ---\n")
+                .append("cache-first: ").append(prefs.getBoolean("cache_first", false)).append('\n')
+                .append("data saver: ").append(prefs.getBoolean("block_images", false)).append('\n')
+                .append("wifi only: ").append(prefs.getBoolean("wifi_only", true)).append('\n')
+                .append("auto-crawl: ").append(prefs.getBoolean("auto_crawl", true)).append('\n')
+                .append("cache limit: ").append(prefs.getInt("cache_limit_mb", 500)).append(" MB\n")
+                .append("what to cache: ");
+        for (int id : CACHE_IDS) {
+            String key = cacheKey(id);
+            sb.append(key.replace("cache_", "")).append('=')
+                    .append(prefs.getBoolean(key, true)).append(' ');
+        }
+        sb.append('\n');
 
         TextView view = new TextView(this);
         view.setText(sb.toString());

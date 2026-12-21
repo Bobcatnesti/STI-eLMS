@@ -225,6 +225,7 @@ class SiteCrawler {
         final Set<String> seen = Collections.synchronizedSet(new HashSet<>());
         final AtomicInteger cached = new AtomicInteger();
         final AtomicInteger inFlight = new AtomicInteger();
+        final AtomicInteger processed = new AtomicInteger();
         final AtomicReference<String> stopReason = new AtomicReference<>();
 
         String first = stripFragment(startUrl);
@@ -252,7 +253,7 @@ class SiteCrawler {
                 + (config.audio ? "audio" : ""));
         ExecutorService pool = Executors.newFixedThreadPool(workers);
         for (int i = 0; i < workers; i++) {
-            pool.execute(() -> worker(queue, seen, cached, inFlight, stopReason));
+            pool.execute(() -> worker(queue, seen, cached, inFlight, processed, stopReason));
         }
 
         while (running && cached.get() < maxPages) {
@@ -286,7 +287,7 @@ class SiteCrawler {
 
     private void worker(BlockingQueue<Task> queue, Set<String> seen,
                         AtomicInteger cached, AtomicInteger inFlight,
-                        AtomicReference<String> stopReason) {
+                        AtomicInteger processed, AtomicReference<String> stopReason) {
         while (running) {
             Task task;
             try {
@@ -374,6 +375,12 @@ class SiteCrawler {
                 sleep(delayMs); // politeness delay per worker
             } finally {
                 inFlight.decrementAndGet();
+                // Periodic snapshot of the frontier: size and next URL.
+                if (processed.incrementAndGet() % 25 == 0) {
+                    Task next = queue.peek();
+                    DebugLog.d("queue " + queue.size()
+                            + (next != null ? " next=" + next.url : " (empty)"));
+                }
             }
         }
     }
