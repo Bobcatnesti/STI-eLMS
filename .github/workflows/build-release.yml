@@ -132,14 +132,16 @@ jobs:
           body: |
             Automatic build of `${{ github.sha }}` on `${{ github.ref_name }}`.
 
-            ### Downloads
-            | Platform | File | Notes |
-            | --- | --- | --- |
-            | Android | `STIeLMSCache-${{ env.RELEASE_TAG }}-android-release.apk` | Install on the phone (allow "install unknown apps") |
-            | Android (debug) | `STIeLMSCache-${{ env.RELEASE_TAG }}-android-debug.apk` | Debuggable build |
-            | Windows | `STIeLMSCache-${{ env.RELEASE_TAG }}-windows-x64.zip` | Needs WebView2 runtime (preinstalled on Windows 10/11) |
-            | Linux | `STIeLMSCache-${{ env.RELEASE_TAG }}-linux-x86_64` | `chmod +x`; needs GTK3 + WebKitGTK 4.1 |
-            | iOS | `STIeLMSCache-${{ env.RELEASE_TAG }}-ios-simulator.zip` | Unsigned simulator build (best effort) |
+            | Architecture | Windows | Linux | Android | iOS |
+            | --- | --- | --- | --- | --- |
+            | x86-64 (64-bit) | [Download](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMSCache-${{ env.RELEASE_TAG }}-windows-x64.zip) | [Download](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMSCache-${{ env.RELEASE_TAG }}-linux-x86_64) | [Universal](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMSCache-${{ env.RELEASE_TAG }}-android-release.apk) · [Debug](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMSCache-${{ env.RELEASE_TAG }}-android-debug.apk) | [Simulator](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMSCache-${{ env.RELEASE_TAG }}-ios-simulator.zip) |
+            | ARM64 (ARM64) | - | - | [Universal](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMSCache-${{ env.RELEASE_TAG }}-android-release.apk) | - |
+
+            **Notes**
+            - **Android**: allow "install unknown apps" when prompted. The APK has no native code, so it is universal (ARM64, ARMv7, x86 alike).
+            - **Windows**: WebView2 runtime is preinstalled on Windows 10/11.
+            - **Linux**: `chmod +x` the binary; needs GTK3 + WebKitGTK 4.1.
+            - **iOS**: unsigned simulator build (best effort), architecture follows the CI runner.
           files: dist/*
           fail_on_unmatched_files: false
           prerelease: false

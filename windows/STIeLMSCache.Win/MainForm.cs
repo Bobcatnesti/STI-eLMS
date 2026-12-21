@@ -122,8 +122,13 @@ public sealed class MainForm : Form
         Directory.CreateDirectory(userDataFolder);
 
         // 100 MB disk cache; the Chromium default is small for an LMS.
-        var options = new CoreWebView2EnvironmentOptions(
-            additionalBrowserArguments: "--disk-cache-size=104857600");
+        // Optional test hook: STIELMS_DEBUG_PORT exposes the DevTools protocol.
+        string browserArgs = "--disk-cache-size=104857600";
+        if (Environment.GetEnvironmentVariable("STIELMS_DEBUG_PORT") is { Length: > 0 } debugPort)
+        {
+            browserArgs += $" --remote-debugging-port={debugPort}";
+        }
+        var options = new CoreWebView2EnvironmentOptions(additionalBrowserArguments: browserArgs);
         var environment = await CoreWebView2Environment.CreateAsync(null, userDataFolder, options);
         await _webView.EnsureCoreWebView2Async(environment);
 
