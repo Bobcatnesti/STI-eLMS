@@ -2,7 +2,6 @@ package ph.sti.elmscache;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.DownloadManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -22,6 +21,7 @@ import android.view.Gravity;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.MotionEvent;
+import android.view.SubMenu;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
@@ -273,7 +273,6 @@ public class MainActivity extends Activity {
                 CookieManager.getInstance().flush();
                 if (!autoCrawlStarted && url != null && url.contains("user_dashboard")
                         && prefs.getBoolean("auto_crawl", true)
-                        && SiteCrawler.isWifi(MainActivity.this)
                         && SiteCrawler.isBatteryOk(MainActivity.this)) {
                     autoCrawlStarted = true;
                     startCrawl(false);
@@ -523,18 +522,23 @@ public class MainActivity extends Activity {
         refresh.setIcon(android.R.drawable.ic_menu_rotate);
         refresh.setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM);
 
-        MenuItem open = menu.add(Menu.NONE, 2, 1, "Open in browser");
-        open.setIcon(android.R.drawable.ic_menu_view);
-        open.setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER);
-
         menu.add(Menu.NONE, 3, 2, "Cache-first mode").setCheckable(true);
         menu.add(Menu.NONE, 4, 3, "Data saver").setCheckable(true);
         menu.add(Menu.NONE, 5, 4, "Clear cache");
-        menu.add(Menu.NONE, 7, 6, "Cache site (Wi-Fi only)");
+        menu.add(Menu.NONE, 7, 6, "Cache site");
         menu.add(Menu.NONE, 8, 7, "Stop caching");
         menu.add(Menu.NONE, 9, 8, "Clear offline cache");
-        menu.add(Menu.NONE, 10, 9, "Auto-crawl on Wi-Fi").setCheckable(true);
+        menu.add(Menu.NONE, 10, 9, "Auto-crawl").setCheckable(true);
+        menu.add(Menu.NONE, 14, 10, "Wi-Fi Cache only").setCheckable(true);
         menu.add(Menu.NONE, 11, 10, "Hide menu button");
+        SubMenu cacheMenu = menu.addSubMenu(Menu.NONE, 12, 11, "What to cache");
+        cacheMenu.add(Menu.NONE, 20, 0, "Pages").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 21, 1, "Images").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 22, 2, "Styles").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 25, 3, "Scripts").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 23, 4, "Documents").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 24, 5, "Video").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 26, 6, "Audio").setCheckable(true);
         return true;
     }
 
@@ -552,6 +556,20 @@ public class MainActivity extends Activity {
         if (autoCrawl != null) {
             autoCrawl.setChecked(prefs.getBoolean("auto_crawl", true));
         }
+        for (int id : CACHE_IDS) {
+            MenuItem item = menu.findItem(id);
+            if (item != null) {
+                item.setChecked(prefs.getBoolean(cacheKey(id), true));
+            }
+        }
+        MenuItem stopCaching = menu.findItem(8);
+        if (stopCaching != null) {
+            stopCaching.setVisible(crawler != null && crawler.isRunning());
+        }
+        MenuItem wifiOnly = menu.findItem(14);
+        if (wifiOnly != null) {
+            wifiOnly.setChecked(prefs.getBoolean("wifi_only", true));
+        }
         return super.onPrepareOptionsMenu(menu);
     }
 
@@ -561,9 +579,6 @@ public class MainActivity extends Activity {
             case 1:
                 offlineView.setVisibility(View.GONE);
                 webView.reload();
-                return true;
-            case 2:
-                openExternal(Uri.parse(webView.getUrl() != null ? webView.getUrl() : HOME_URL));
                 return true;
             case 3: {
                 boolean value = !prefs.getBoolean("cache_first", false);
@@ -613,6 +628,30 @@ public class MainActivity extends Activity {
                 Toast.makeText(this, "Menu hidden - tap the side handle to bring it back",
                         Toast.LENGTH_SHORT).show();
                 return true;
+            case 20:
+            case 21:
+            case 22:
+            case 25:
+            case 23:
+            case 24:
+            case 26: {
+                String key = cacheKey(item.getItemId());
+                boolean value = !prefs.getBoolean(key, true);
+                prefs.edit().putBoolean(key, value).apply();
+                item.setChecked(value);
+                Toast.makeText(this, item.getTitle() + (value ? ": cached" : ": skipped"),
+                        Toast.LENGTH_SHORT).show();
+                return true;
+            }
+            case 14: {
+                boolean value = !prefs.getBoolean("wifi_only", true);
+                prefs.edit().putBoolean("wifi_only", value).apply();
+                item.setChecked(value);
+                Toast.makeText(this, value
+                        ? "Caching only on Wi-Fi"
+                        : "Caching on any connection", Toast.LENGTH_SHORT).show();
+                return true;
+            }
             default:
                 return super.onOptionsItemSelected(item);
         }
@@ -627,32 +666,21 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "Caching is already running", Toast.LENGTH_SHORT).show();
             return;
         }
-        if (!SiteCrawler.isWifiNet(this)) {
-            Toast.makeText(this, "Connect to Wi-Fi first - caching never runs on mobile data",
-                    Toast.LENGTH_LONG).show();
+        if (!SiteCrawler.hasInternet(this)) {
+            Toast.makeText(this, "No internet connection", Toast.LENGTH_SHORT).show();
             return;
         }
-        if (!SiteCrawler.isWifi(this)) {
-            // Metered Wi-Fi (hotspot / limited data): only with explicit consent.
-            if (!manual) {
-                return;
-            }
-            new AlertDialog.Builder(this)
-                    .setTitle("Metered Wi-Fi")
-                    .setMessage("This Wi-Fi looks metered (hotspot or limited data). Cache the site anyway?")
-                    .setPositiveButton("Cache anyway", (dialog, which) -> beginCrawl())
-                    .setNegativeButton("Cancel", null)
-                    .show();
-            return;
-        }
-        beginCrawl();
+        // Wi-Fi Cache only gates the automatic crawl; a manual start is consent.
+        boolean requireWifi = !manual && prefs.getBoolean("wifi_only", true);
+        beginCrawl(requireWifi);
     }
 
-    private void beginCrawl() {
+    private void beginCrawl(boolean requireWifi) {
         requestNotificationPermissionIfNeeded();
         String startUrl = webView.getUrl() != null ? webView.getUrl() : HOME_URL;
         crawler = new SiteCrawler(this, offlineStore, startUrl,
-                webView.getSettings().getUserAgentString(), new SiteCrawler.Listener() {
+                webView.getSettings().getUserAgentString(), crawlConfig(),
+                requireWifi, new SiteCrawler.Listener() {
             @Override
             public void onProgress(int cached, int queued, boolean paused, String note) {
                 updateCrawlNotification(cached, queued, paused, note);
@@ -667,8 +695,34 @@ public class MainActivity extends Activity {
         Toast.makeText(this, "Caching site - Wi-Fi only", Toast.LENGTH_SHORT).show();
     }
 
-    private void ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= 26) {
+    private static final int[] CACHE_IDS = {20, 21, 22, 25, 23, 24, 26};
+
+    private static String cacheKey(int id) {
+        switch (id) {
+            case 20: return "cache_pages";
+            case 21: return "cache_images";
+            case 22: return "cache_styles";
+            case 25: return "cache_scripts";
+            case 23: return "cache_docs";
+            case 24: return "cache_video";
+            case 26: return "cache_audio";
+            default: return null;
+        }
+    }
+
+    private SiteCrawler.Config crawlConfig() {
+        SiteCrawler.Config config = new SiteCrawler.Config();
+        config.pages = prefs.getBoolean("cache_pages", true);
+        config.images = prefs.getBoolean("cache_images", true);
+        config.styles = prefs.getBoolean("cache_styles", true);
+        config.scripts = prefs.getBoolean("cache_scripts", true);
+        config.docs = prefs.getBoolean("cache_docs", true);
+        config.video = prefs.getBoolean("cache_video", true);
+        config.audio = prefs.getBoolean("cache_audio", true);
+        return config;
+    }
+
+    private void ensureNotificationChannel() {        if (Build.VERSION.SDK_INT >= 26) {
             NotificationManager nm = getSystemService(NotificationManager.class);
             if (nm.getNotificationChannel(CHANNEL_ID) == null) {
                 NotificationChannel channel = new NotificationChannel(CHANNEL_ID,

@@ -38,6 +38,17 @@ class SiteCrawler {
         void onFinished(String reason, int cached);
     }
 
+    /** Which kinds of content the crawler is allowed to store. */
+    static final class Config {
+        boolean pages = true;
+        boolean images = true;
+        boolean styles = true;
+        boolean scripts = true;
+        boolean docs = true;
+        boolean video = true;
+        boolean audio = true;
+    }
+
     private static final long DELAY_NORMAL_MS = 250;
     private static final long DELAY_WEAK_MS = 750;
     private static final long MAX_BYTES_NORMAL = 15L * 1024 * 1024;
@@ -64,15 +75,19 @@ class SiteCrawler {
     private final long delayMs;
     private final long maxBytes;
     private final int maxPages;
+    private final Config config;
+    private final boolean requireWifi;
 
     private volatile boolean running = true;
 
     SiteCrawler(Context context, OfflineStore store, String startUrl,
-                 String userAgent, Listener listener) {
+                 String userAgent, Config config, boolean requireWifi, Listener listener) {
         this.context = context.getApplicationContext();
         this.store = store;
         this.startUrl = startUrl;
         this.userAgent = userAgent;
+        this.config = config;
+        this.requireWifi = requireWifi;
         this.listener = listener;
 
         // Weak hardware: be gentle - one request at a time, longer pauses,
@@ -84,16 +99,31 @@ class SiteCrawler {
         maxPages = weak ? MAX_PAGES_WEAK : MAX_PAGES_NORMAL;
     }
 
-    /** True on any Wi-Fi with internet (metered or not). */
-    static boolean isWifiNet(Context context) {
+    /** True when any network with internet is active (Wi-Fi or mobile data). */
+    static boolean hasInternet(Context context) {
         ConnectivityManager cm =
                 (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
         if (cm == null) {
             return false;
         }
         if (Build.VERSION.SDK_INT >= 23) {
-            Network network = cm.getActiveNetwork();
-            NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+            NetworkCapabilities caps = cm.getNetworkCapabilities(cm.getActiveNetwork());
+            return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        }
+        @SuppressWarnings("deprecation")
+        NetworkInfo info = cm.getActiveNetworkInfo();
+        return info != null && info.isConnected();
+    }
+
+    /** True when the active network is Wi-Fi with internet. */
+    static boolean isWifi(Context context) {
+        ConnectivityManager cm =
+                (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) {
+            return false;
+        }
+        if (Build.VERSION.SDK_INT >= 23) {
+            NetworkCapabilities caps = cm.getNetworkCapabilities(cm.getActiveNetwork());
             return caps != null
                     && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
                     && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
@@ -102,20 +132,6 @@ class SiteCrawler {
         NetworkInfo info = cm.getActiveNetworkInfo();
         return info != null && info.isConnected()
                 && info.getType() == ConnectivityManager.TYPE_WIFI;
-    }
-
-    /** True only on real, unmetered Wi-Fi. Mobile data and hotspots are excluded. */
-    static boolean isWifi(Context context) {
-        if (!isWifiNet(context)) {
-            return false;
-        }
-        if (Build.VERSION.SDK_INT >= 23) {
-            ConnectivityManager cm =
-                    (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
-            NetworkCapabilities caps = cm.getNetworkCapabilities(cm.getActiveNetwork());
-            return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
-        }
-        return true;
     }
 
     static boolean isBatteryOk(Context context) {
@@ -156,9 +172,11 @@ class SiteCrawler {
         String stopReason = null;
 
         while (running && !queue.isEmpty() && cached < maxPages) {
-            if (!isWifi(context)) {
-                report(cached, queue.size(), true,
-                        "Paused - waiting for unmetered Wi-Fi (never uses mobile data or hotspot)");
+            boolean networkOk = requireWifi ? isWifi(context) : hasInternet(context);
+            if (!networkOk) {
+                report(cached, queue.size(), true, requireWifi
+                        ? "Paused - waiting for Wi-Fi"
+                        : "Paused - waiting for connection");
                 sleep(PAUSE_POLL_MS);
                 continue;
             }
@@ -230,7 +248,7 @@ class SiteCrawler {
                 mime = guessMime(url);
             }
             long length = connection.getContentLength();
-            if (length > maxBytes || mime.startsWith("video/") || mime.startsWith("audio/")) {
+            if (length > maxBytes || !shouldCache(mime)) {
                 return result;
             }
             try (InputStream in = connection.getInputStream()) {
@@ -248,6 +266,28 @@ class SiteCrawler {
             }
         }
         return result;
+    }
+
+    private boolean shouldCache(String mime) {
+        if (mime.contains("html") || mime.contains("xml") || mime.contains("json")) {
+            return config.pages;
+        }
+        if (mime.startsWith("image/")) {
+            return config.images;
+        }
+        if (mime.contains("css") || mime.contains("font") || mime.contains("woff")) {
+            return config.styles;
+        }
+        if (mime.contains("javascript")) {
+            return config.scripts;
+        }
+        if (mime.startsWith("video/")) {
+            return config.video;
+        }
+        if (mime.startsWith("audio/")) {
+            return config.audio;
+        }
+        return config.docs;
     }
 
     private byte[] readAll(InputStream in) throws IOException {
