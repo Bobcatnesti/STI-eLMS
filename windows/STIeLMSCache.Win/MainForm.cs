@@ -39,12 +39,7 @@ public sealed class MainForm : Form
     };
 
     private readonly WebView2 _webView = new() { Dock = DockStyle.Fill };
-    private readonly ToolStrip _toolStrip = new();
     private readonly Panel _offlinePanel = new() { Dock = DockStyle.Fill, Visible = false };
-    private readonly ToolStripButton _backButton = new("Back");
-    private readonly ToolStripButton _refreshButton = new("Refresh");
-    private readonly ToolStripLabel _statusLabel = new("");
-    private readonly ToolStripDropDownButton _menuButton = new("Menu");
 
     private CoreWebView2Environment? _environment;
     private SiteCrawler? _crawler;
@@ -53,102 +48,172 @@ public sealed class MainForm : Form
 
     public MainForm()
     {
+        AppSettings.Init(); // before anything reads settings
         Text = "STI eLMS";
         MinimumSize = new Size(420, 640);
         Size = new Size(900, 800);
         StartPosition = FormStartPosition.CenterScreen;
         DoubleBuffered = true;
-
-        _backButton.Click += (_, _) =>
+        Icon? appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        if (appIcon != null)
         {
-            if (_webView.CoreWebView2?.CanGoBack == true)
-            {
-                _webView.CoreWebView2.GoBack();
-            }
-        };
-        _refreshButton.Click += (_, _) =>
-        {
-            _offlinePanel.Visible = false;
-            _webView.CoreWebView2?.Reload();
-        };
-        BuildMenu();
-
-        _toolStrip.Items.AddRange(new ToolStripItem[]
-        {
-            _backButton, _refreshButton, new ToolStripSeparator(), _menuButton,
-            new ToolStripSeparator(), _statusLabel
-        });
-        _toolStrip.GripStyle = ToolStripGripStyle.Hidden;
+            Icon = appIcon;
+        }
 
         Controls.Add(_webView);
         Controls.Add(_offlinePanel);
-        Controls.Add(_toolStrip);
-
-        KeyPreview = true;
-        KeyDown += (_, e) =>
-        {
-            if (e.KeyCode == Keys.BrowserBack || (e.Alt && e.KeyCode == Keys.Left))
-            {
-                _backButton.PerformClick();
-            }
-        };
 
         BuildOfflinePanel();
     }
 
-    // ---------------------------------------------------------------- menu
+    // ------------------------------------------------- system menu mirror
 
-    private static ToolStripMenuItem Item(string text, Action action)
+    // Mirrors the Menu dropdown inside the window's system menu (Alt+Space).
+    private const uint MfString = 0x0;
+    private const uint MfPopup = 0x10;
+    private const uint MfSeparator = 0x800;
+    private const uint MfChecked = 0x8;
+    private const uint MfUnchecked = 0x0;
+    private const int WmSysCommand = 0x112;
+    private const int WmInitMenu = 0x116;
+
+    // Custom command ids must be 16-aligned (the system uses the low 4 bits).
+    private const int SysCacheSite = 0x3000;
+    private const int SysStopCaching = 0x3010;
+    private const int SysCacheFirst = 0x3020;
+    private const int SysDataSaver = 0x3030;
+    private const int SysWifiOnly = 0x3040;
+    private const int SysCacheLimit = 0x3050;
+    private const int SysClearCache = 0x3060;
+    private const int SysDebugLogging = 0x3070;
+    private const int SysDebugLogDialog = 0x3080;
+    private const int SysCacheItemBase = 0x3100;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr GetSystemMenu(IntPtr hWnd, bool revert);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll",
+        CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern bool AppendMenu(IntPtr menu, uint flags, IntPtr id, string text);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr CreatePopupMenu();
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool CheckMenuItem(IntPtr menu, uint id, uint check);
+
+    private IntPtr _sysSubMenu;
+    private IntPtr _sysCacheSubMenu;
+
+    protected override void OnHandleCreated(EventArgs e)
     {
-        var item = new ToolStripMenuItem(text);
-        item.Click += (_, _) => action();
-        return item;
-    }
+        base.OnHandleCreated(e);
+        IntPtr sysMenu = GetSystemMenu(Handle, false);
+        AppendMenu(sysMenu, MfSeparator, IntPtr.Zero, "");
 
-    private static ToolStripMenuItem Check(string text, Func<bool> get, Action<bool> set)
-    {
-        var item = new ToolStripMenuItem(text) { CheckOnClick = true, Checked = get() };
-        item.CheckedChanged += (_, _) => set(item.Checked);
-        return item;
-    }
-
-    private void BuildMenu()
-    {
-        _menuButton.ShowDropDownArrow = true;
-        _menuButton.DropDownItems.Add(Item("Cache site", StartCrawl));
-        _menuButton.DropDownItems.Add(Item("Stop caching", () => _crawler?.Stop()));
-        _menuButton.DropDownItems.Add(new ToolStripSeparator());
-        _menuButton.DropDownItems.Add(Check("Cache-first mode",
-            () => AppSettings.CacheFirst, v => AppSettings.CacheFirst = v));
-        _menuButton.DropDownItems.Add(Check("Data saver",
-            () => AppSettings.DataSaver, v => AppSettings.DataSaver = v));
-        _menuButton.DropDownItems.Add(Check("Wi-Fi Cache only",
-            () => AppSettings.WifiOnly, v => AppSettings.WifiOnly = v));
-
-        var cacheMenu = new ToolStripMenuItem("What to cache");
-        foreach ((string key, string label) in CacheItems)
+        _sysCacheSubMenu = CreatePopupMenu();
+        for (int i = 0; i < CacheItems.Length; i++)
         {
-            var item = new ToolStripMenuItem(label)
-            {
-                CheckOnClick = true,
-                Checked = AppSettings.GetBool(key, SiteCrawler.Config.DefaultFor(key))
-            };
-            item.CheckedChanged += (_, _) => AppSettings.SetBool(key, item.Checked);
-            cacheMenu.DropDownItems.Add(item);
+            AppendMenu(_sysCacheSubMenu, MfString, (IntPtr)(SysCacheItemBase + i * 16),
+                CacheItems[i].Label);
         }
-        _menuButton.DropDownItems.Add(cacheMenu);
 
-        _menuButton.DropDownItems.Add(Item("Cache limit...", ShowCacheLimitDialog));
-        _menuButton.DropDownItems.Add(Item("Clear cache", ClearCache));
-        _menuButton.DropDownItems.Add(new ToolStripSeparator());
-        _menuButton.DropDownItems.Add(Check("Debug logging",
-            () => AppSettings.DebugEnabled,
-            v =>
-            {
-                AppSettings.DebugEnabled = v;
-                DebugLog.Enabled = v;
-            }));
-        _menuButton.DropDownItems.Add(Item("Debug log...", ShowDebugLogDialog));
+        _sysSubMenu = CreatePopupMenu();
+        AppendMenu(_sysSubMenu, MfString, (IntPtr)SysCacheSite, "Cache site");
+        AppendMenu(_sysSubMenu, MfString, (IntPtr)SysStopCaching, "Stop caching");
+        AppendMenu(_sysSubMenu, MfSeparator, IntPtr.Zero, "");
+        AppendMenu(_sysSubMenu, MfString, (IntPtr)SysCacheFirst, "Cache-first mode");
+        AppendMenu(_sysSubMenu, MfString, (IntPtr)SysDataSaver, "Data saver");
+        AppendMenu(_sysSubMenu, MfString, (IntPtr)SysWifiOnly, "Wi-Fi Cache only");
+        AppendMenu(_sysSubMenu, MfPopup, _sysCacheSubMenu, "What to cache");
+        AppendMenu(_sysSubMenu, MfSeparator, IntPtr.Zero, "");
+        AppendMenu(_sysSubMenu, MfString, (IntPtr)SysCacheLimit, "Cache limit...");
+        AppendMenu(_sysSubMenu, MfString, (IntPtr)SysClearCache, "Clear cache");
+        AppendMenu(_sysSubMenu, MfSeparator, IntPtr.Zero, "");
+        AppendMenu(_sysSubMenu, MfString, (IntPtr)SysDebugLogging, "Debug logging");
+        AppendMenu(_sysSubMenu, MfString, (IntPtr)SysDebugLogDialog, "Debug log...");
+        AppendMenu(sysMenu, MfPopup, _sysSubMenu, "STI eLMS");
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WmInitMenu)
+        {
+            SyncSystemMenuChecks();
+        }
+        else if (m.Msg == WmSysCommand
+                 && HandleSystemMenuCommand((int)(m.WParam.ToInt64() & 0xFFF0)))
+        {
+            return;
+        }
+        base.WndProc(ref m);
+    }
+
+    private bool HandleSystemMenuCommand(int command)
+    {
+        switch (command)
+        {
+            case SysCacheSite:
+                StartCrawl();
+                return true;
+            case SysStopCaching:
+                _crawler?.Stop();
+                return true;
+            case SysCacheFirst:
+                AppSettings.CacheFirst = !AppSettings.CacheFirst;
+                return true;
+            case SysDataSaver:
+                AppSettings.DataSaver = !AppSettings.DataSaver;
+                return true;
+            case SysWifiOnly:
+                AppSettings.WifiOnly = !AppSettings.WifiOnly;
+                return true;
+            case SysCacheLimit:
+                ShowCacheLimitDialog();
+                return true;
+            case SysClearCache:
+                ClearCache();
+                return true;
+            case SysDebugLogging:
+                AppSettings.DebugEnabled = !AppSettings.DebugEnabled;
+                DebugLog.Enabled = AppSettings.DebugEnabled;
+                return true;
+            case SysDebugLogDialog:
+                ShowDebugLogDialog();
+                return true;
+        }
+        if (command >= SysCacheItemBase
+            && command < SysCacheItemBase + CacheItems.Length * 16
+            && (command - SysCacheItemBase) % 16 == 0)
+        {
+            string key = CacheItems[(command - SysCacheItemBase) / 16].Key;
+            AppSettings.SetBool(key, !AppSettings.GetBool(key, SiteCrawler.Config.DefaultFor(key)));
+            return true;
+        }
+        return false;
+    }
+
+    private void SyncSystemMenuChecks()
+    {
+        if (_sysSubMenu == IntPtr.Zero)
+        {
+            return;
+        }
+        SetCheck(_sysSubMenu, SysCacheFirst, AppSettings.CacheFirst);
+        SetCheck(_sysSubMenu, SysDataSaver, AppSettings.DataSaver);
+        SetCheck(_sysSubMenu, SysWifiOnly, AppSettings.WifiOnly);
+        SetCheck(_sysSubMenu, SysDebugLogging, AppSettings.DebugEnabled);
+        for (int i = 0; i < CacheItems.Length; i++)
+        {
+            string key = CacheItems[i].Key;
+            SetCheck(_sysCacheSubMenu, SysCacheItemBase + i * 16,
+                AppSettings.GetBool(key, SiteCrawler.Config.DefaultFor(key)));
+        }
+    }
+
+    private static void SetCheck(IntPtr menu, int id, bool value)
+    {
+        CheckMenuItem(menu, (uint)id, value ? MfChecked : MfUnchecked);
     }
 
     // ------------------------------------------------------------- crawling
@@ -157,12 +222,12 @@ public sealed class MainForm : Form
     {
         if (_crawler?.IsRunning == true)
         {
-            _statusLabel.Text = "Caching already running";
+            ShowStatus("Caching already running");
             return;
         }
         if (!SiteCrawler.HasInternet())
         {
-            _statusLabel.Text = "No internet connection";
+            ShowStatus("No internet connection");
             return;
         }
         await RefreshCookiesAsync();
@@ -175,15 +240,21 @@ public sealed class MainForm : Form
             _webView.CoreWebView2?.Settings.UserAgent ?? "",
             _ => _cookieHeader, SiteCrawler.Config.FromSettings(), AppSettings.WifiOnly);
         _crawler.Progress += (cached, queued, paused, note) => BeginInvoke(() =>
-            _statusLabel.Text = paused ? note : $"Caching: {cached} cached, {queued} queued");
+            ShowStatus(paused ? note : $"Caching: {cached} cached, {queued} queued"));
         _crawler.Finished += (reason, cached) => BeginInvoke(() =>
         {
-            _statusLabel.Text = "";
+            Text = "STI eLMS";
             MessageBox.Show(this, $"{reason} - {cached} pages cached", "STI eLMS",
                 MessageBoxButtons.OK, MessageBoxIcon.Information);
         });
         _crawler.Start();
-        _statusLabel.Text = "Caching site...";
+        ShowStatus("Caching site...");
+    }
+
+    /** Status goes in the window title - takes no layout space. */
+    private void ShowStatus(string text)
+    {
+        Text = "STI eLMS - " + text;
     }
 
     /// <summary>Snapshots session cookies on the UI thread for the crawler.</summary>
@@ -202,7 +273,6 @@ public sealed class MainForm : Form
     protected override async void OnLoad(EventArgs e)
     {
         base.OnLoad(e);
-        AppSettings.Init();
         DebugLog.Enabled = AppSettings.DebugEnabled;
         await InitializeWebViewAsync();
     }
@@ -312,7 +382,6 @@ public sealed class MainForm : Form
     private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
         _offlinePanel.Visible = !e.IsSuccess;
-        _backButton.Enabled = _webView.CoreWebView2.CanGoBack;
 
         string? url = _webView.Source?.ToString();
         if (!_autoCrawlStarted && url != null && url.Contains("user_dashboard")
