@@ -580,7 +580,8 @@ public class MainActivity extends Activity {
         for (int id : CACHE_IDS) {
             MenuItem item = menu.findItem(id);
             if (item != null) {
-                item.setChecked(prefs.getBoolean(cacheKey(id), true));
+                String key = cacheKey(id);
+                item.setChecked(prefs.getBoolean(key, cacheDefault(key)));
             }
         }
         MenuItem stopCaching = menu.findItem(8);
@@ -667,7 +668,7 @@ public class MainActivity extends Activity {
             case 34:
             case 35: {
                 String key = cacheKey(item.getItemId());
-                boolean value = !prefs.getBoolean(key, true);
+                boolean value = !prefs.getBoolean(key, cacheDefault(key));
                 prefs.edit().putBoolean(key, value).apply();
                 item.setChecked(value);
                 Toast.makeText(this, item.getTitle() + (value ? ": cached" : ": skipped"),
@@ -744,6 +745,11 @@ public class MainActivity extends Activity {
 
     private static final int[] CACHE_IDS = {20, 27, 28, 29, 30, 31, 32, 33, 21, 22, 25, 23, 35, 24, 26, 34};
 
+    /** Category defaults: everything on except Video and Finished course. */
+    private static boolean cacheDefault(String key) {
+        return !("cache_video".equals(key) || "cache_finished".equals(key));
+    }
+
     private static String cacheKey(int id) {
         switch (id) {
             case 20: return "cache_enrolled";
@@ -769,7 +775,7 @@ public class MainActivity extends Activity {
     private SiteCrawler.Config crawlConfig() {
         SiteCrawler.Config config = new SiteCrawler.Config();
         config.enrolled = prefs.getBoolean("cache_enrolled", true);
-        config.finished = prefs.getBoolean("cache_finished", true);
+        config.finished = prefs.getBoolean("cache_finished", cacheDefault("cache_finished"));
         config.messages = prefs.getBoolean("cache_messages", true);
         config.notifications = prefs.getBoolean("cache_notifications", true);
         config.todo = prefs.getBoolean("cache_todo", true);
@@ -781,7 +787,7 @@ public class MainActivity extends Activity {
         config.scripts = prefs.getBoolean("cache_scripts", true);
         config.docs = prefs.getBoolean("cache_docs", true);
         config.pdf = prefs.getBoolean("cache_pdf", true);
-        config.video = prefs.getBoolean("cache_video", true);
+        config.video = prefs.getBoolean("cache_video", cacheDefault("cache_video"));
         config.audio = prefs.getBoolean("cache_audio", true);
         config.largeFiles = prefs.getBoolean("cache_large_files", true);
         return config;
@@ -949,7 +955,7 @@ public class MainActivity extends Activity {
         for (int id : CACHE_IDS) {
             String key = cacheKey(id);
             sb.append(key.replace("cache_", "")).append('=')
-                    .append(prefs.getBoolean(key, true)).append(' ');
+                    .append(prefs.getBoolean(key, cacheDefault(key))).append(' ');
         }
         sb.append('\n');
 

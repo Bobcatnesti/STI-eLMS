@@ -50,7 +50,7 @@ class SiteCrawler {
     /** Which kinds of content the crawler is allowed to store. */
     static final class Config {
         boolean enrolled = true;
-        boolean finished = true;
+        boolean finished = false;
         boolean messages = true;
         boolean notifications = true;
         boolean todo = true;
@@ -62,7 +62,7 @@ class SiteCrawler {
         boolean scripts = true;
         boolean docs = true;
         boolean pdf = true;
-        boolean video = true;
+        boolean video = false;
         boolean audio = true;
         boolean largeFiles = true;
     }
