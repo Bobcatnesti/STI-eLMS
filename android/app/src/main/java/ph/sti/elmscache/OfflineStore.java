@@ -48,6 +48,7 @@ class OfflineStore {
     private final Map<String, Entry> index = new ConcurrentHashMap<>();
     private long totalSize;
     private long maxTotalBytes;
+    private boolean loaded;
 
     OfflineStore(Context context) {
         dir = new File(context.getFilesDir(), "offline-cache");
@@ -57,7 +58,14 @@ class OfflineStore {
         int limitMb = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
                 .getInt("cache_limit_mb", (int) (DEFAULT_LIMIT_BYTES / (1024 * 1024)));
         maxTotalBytes = limitMb * 1024L * 1024L;
-        load();
+    }
+
+    /** Parses the index on first use instead of on the main thread at startup. */
+    private synchronized void ensureLoaded() {
+        if (!loaded) {
+            load();
+            loaded = true;
+        }
     }
 
     long limitBytes() {
@@ -99,19 +107,23 @@ class OfflineStore {
     }
 
     boolean has(String url) {
+        ensureLoaded();
         Entry entry = index.get(url);
         return entry != null && new File(dir, entry.file).isFile();
     }
 
     int count() {
+        ensureLoaded();
         return index.size();
     }
 
     long bytes() {
+        ensureLoaded();
         return totalSize;
     }
 
     WebResourceResponse open(String url) {
+        ensureLoaded();
         Entry entry = index.get(url);
         if (entry == null) {
             return null;
@@ -132,11 +144,13 @@ class OfflineStore {
     }
 
     String mimeOf(String url) {
+        ensureLoaded();
         Entry entry = index.get(url);
         return entry == null ? null : entry.mime;
     }
 
     byte[] read(String url) {
+        ensureLoaded();
         Entry entry = index.get(url);
         if (entry == null) {
             return null;
@@ -160,6 +174,7 @@ class OfflineStore {
 
     /** @return true when the response was stored. */
     synchronized boolean put(String url, String mime, byte[] data, int keepClass) {
+        ensureLoaded();
         if (data.length > maxTotalBytes) {
             return false;
         }
@@ -234,6 +249,7 @@ class OfflineStore {
     }
 
     synchronized void clear() {
+        ensureLoaded();
         index.clear();
         totalSize = 0;
         File[] files = dir.listFiles();

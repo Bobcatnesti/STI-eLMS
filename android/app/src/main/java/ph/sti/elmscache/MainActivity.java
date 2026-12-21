@@ -1023,11 +1023,21 @@ public class MainActivity extends Activity {
         if (level >= TRIM_MEMORY_RUNNING_LOW) {
             webView.freeMemory();
         }
+        if (level >= TRIM_MEMORY_RUNNING_CRITICAL) {
+            // Last resort on weak devices: drop the back/forward history.
+            webView.clearHistory();
+        }
         // Weak hardware: pause caching under memory pressure instead of
         // abandoning it; it resumes when the system is less constrained.
         if (crawler != null && crawler.isRunning()) {
             crawler.setMemoryPaused(level >= TRIM_MEMORY_RUNNING_LOW);
         }
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        webView.freeMemory();
     }
 
     @Override

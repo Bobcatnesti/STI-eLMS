@@ -82,7 +82,8 @@ class SiteCrawler {
     private static final long DELAY_WEAK_MS = 1500;
     private static final int MAX_PAGES_NORMAL = 20000;
     private static final int MAX_PAGES_WEAK = 4000;
-    private static final int MAX_SEEN = 100000;
+    private static final int MAX_SEEN_NORMAL = 100000;
+    private static final int MAX_SEEN_WEAK = 15000;
     private static final long PAUSE_POLL_MS = 5000;
     private static final int MIN_BATTERY = 15;
     private static final long LARGE_FILE_BYTES = 10L * 1024 * 1024;
@@ -124,6 +125,7 @@ class SiteCrawler {
 
     private final long delayMs;
     private final int maxPages;
+    private final int maxSeen;
     private final Config config;
     private final boolean requireWifi;
     private final boolean weak;
@@ -151,6 +153,7 @@ class SiteCrawler {
         weak = am != null && (am.isLowRamDevice() || am.getMemoryClass() <= 192);
         delayMs = weak ? DELAY_WEAK_MS : DELAY_NORMAL_MS;
         maxPages = weak ? MAX_PAGES_WEAK : MAX_PAGES_NORMAL;
+        maxSeen = weak ? MAX_SEEN_WEAK : MAX_SEEN_NORMAL;
     }
 
     /** True when any network with internet is active (Wi-Fi or mobile data). */
@@ -661,7 +664,7 @@ class SiteCrawler {
                 || path.contains("/delete") || path.contains("/auth/")) {
             return;
         }
-        if (seen.size() >= MAX_SEEN) {
+        if (seen.size() >= maxSeen) {
             return;
         }
         if (seen.add(canonicalize(url))) {
