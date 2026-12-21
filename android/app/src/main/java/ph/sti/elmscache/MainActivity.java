@@ -692,7 +692,7 @@ public class MainActivity extends Activity {
             }
         });
         crawler.start();
-        Toast.makeText(this, "Caching site - Wi-Fi only", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "Caching site", Toast.LENGTH_SHORT).show();
     }
 
     private static final int[] CACHE_IDS = {20, 21, 22, 25, 23, 24, 26};
