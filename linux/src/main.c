@@ -1,17 +1,24 @@
 /*
  * STI eLMS Cache - Linux wrapper (GTK3 + WebKitGTK 4.1)
  *
- * Keeps a persistent WebKit profile (HTTP cache + cookies) for
- * https://elms.sti.edu/ so repeat visits download as little as possible.
+ * Thin WebView around https://elms.sti.edu/ with a persistent profile, an
+ * offline crawler/store and the same cache controls as the Android/Windows
+ * apps. Offline serving is best-effort: on a failed main-frame load the
+ * cached copy is written to a temp file and shown via file://.
  */
 #include <gtk/gtk.h>
 #include <webkit2/webkit2.h>
+#include <libsoup/soup.h>
+
+#include <stdarg.h>
+#include <string.h>
+
+#include "debug_log.h"
+#include "offline_store.h"
+#include "settings.h"
+#include "site_crawler.h"
 
 static const gchar *HOME_URL = "https://elms.sti.edu/";
-
-static WebKitWebView *web_view;
-static GtkWidget *offline_bar;
-static GtkToggleButton *cache_first_button;
 
 /* Hosts that stay inside the app (Entra ID login redirects included). */
 static const gchar *INTERNAL_SUFFIXES[] = {
@@ -20,6 +27,85 @@ static const gchar *INTERNAL_SUFFIXES[] = {
     "live.com", "office.com", "msauth.net", "msftauth.net", "windows.net",
     NULL
 };
+
+typedef struct {
+    const gchar *key;
+    const gchar *label;
+} CacheItem;
+
+static const CacheItem CACHE_ITEMS[] = {
+    {"cache_enrolled", "Enrolled course"},
+    {"cache_finished", "Finished course"},
+    {"cache_messages", "Messages"},
+    {"cache_notifications", "Notifications"},
+    {"cache_todo", "To-do"},
+    {"cache_calendar", "Calendar"},
+    {"cache_files", "Files and uploads"},
+    {"cache_other_pages", "Other pages"},
+    {"cache_images", "Images"},
+    {"cache_styles", "Styles"},
+    {"cache_scripts", "Scripts"},
+    {"cache_docs", "Documents"},
+    {"cache_pdf", "PDF"},
+    {"cache_video", "Video"},
+    {"cache_audio", "Audio"},
+    {"cache_large_files", "Large files (over 10 MB)"},
+};
+
+#define CACHE_ITEM_COUNT G_N_ELEMENTS(CACHE_ITEMS)
+
+typedef struct {
+    GtkApplication *gtk_app;
+    GtkWidget *window;
+    GtkWidget *offline_bar;
+    GtkWidget *status_label;
+    GtkWidget *menu;
+    GtkWidget *menu_button;
+    GtkWidget *stop_item;
+    GtkCheckMenuItem *check_cache_first;
+    GtkCheckMenuItem *check_data_saver;
+    GtkCheckMenuItem *check_wifi_only;
+    GtkCheckMenuItem *check_debug;
+    GtkCheckMenuItem *check_cache_items[CACHE_ITEM_COUNT];
+    WebKitWebView *web_view;
+    WebKitWebContext *context;
+    WebKitWebsiteDataManager *data_manager;
+    OfflineStore *store;
+    SiteCrawler *crawler;
+    gboolean auto_crawl_started;
+    gboolean syncing_menu;
+    gchar *offline_fallback_uri;
+    gchar *offline_render_dir;
+    gchar *cookie_header;
+    GMutex cookie_lock;
+    gint pending_crawl_starts;
+    gboolean pending_crawl_wifi;
+    gint64 last_cookie_us;
+} AppState;
+
+static AppState app;
+
+/* ------------------------------------------------------------------ misc */
+
+static void set_status(const gchar *format, ...) G_GNUC_PRINTF(1, 2);
+
+static void set_status(const gchar *format, ...) {
+    va_list args;
+    va_start(args, format);
+    gchar *text = g_strdup_vprintf(format, args);
+    va_end(args);
+    if (app.status_label != NULL) {
+        gtk_label_set_text(GTK_LABEL(app.status_label), text);
+    }
+    g_free(text);
+}
+
+static gchar *format_mb(gint mb) {
+    if (mb >= 1000) {
+        return g_strdup_printf("%.1f GB", mb / 1000.0);
+    }
+    return g_strdup_printf("%d MB", mb);
+}
 
 static gboolean is_internal_uri(const gchar *uri_text) {
     if (uri_text == NULL) {
@@ -55,6 +141,500 @@ static void open_external(const gchar *uri) {
     g_app_info_launch_default_for_uri(uri, NULL, NULL);
 }
 
+static gboolean is_offline_render_uri(const gchar *uri_text) {
+    if (app.offline_render_dir == NULL || uri_text == NULL) {
+        return FALSE;
+    }
+    gchar *dir_uri = g_filename_to_uri(app.offline_render_dir, NULL, NULL);
+    gboolean matches = dir_uri != NULL && g_str_has_prefix(uri_text, dir_uri);
+    g_free(dir_uri);
+    return matches;
+}
+
+static void apply_web_settings(void) {
+    gboolean cache_first = settings_get_bool("cache_first", FALSE);
+    webkit_web_context_set_cache_model(app.context,
+        cache_first ? WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER
+                    : WEBKIT_CACHE_MODEL_WEB_BROWSER);
+    gboolean block_images = settings_get_bool("block_images", FALSE);
+    WebKitSettings *settings = webkit_web_view_get_settings(app.web_view);
+    webkit_settings_set_auto_load_images(settings, !block_images);
+}
+
+/* ----------------------------------------------------------------- menus */
+
+static void sync_menu_checks(void) {
+    app.syncing_menu = TRUE;
+    gtk_check_menu_item_set_active(app.check_cache_first,
+                                   settings_get_bool("cache_first", FALSE));
+    gtk_check_menu_item_set_active(app.check_data_saver,
+                                   settings_get_bool("block_images", FALSE));
+    gtk_check_menu_item_set_active(app.check_wifi_only,
+                                   settings_get_bool("wifi_only", TRUE));
+    gtk_check_menu_item_set_active(app.check_debug,
+                                   settings_get_bool("debug_log", FALSE));
+    for (guint i = 0; i < CACHE_ITEM_COUNT; i++) {
+        const gchar *key = CACHE_ITEMS[i].key;
+        gtk_check_menu_item_set_active(app.check_cache_items[i],
+            settings_get_bool(key, site_crawler_default_for(key)));
+    }
+    if (app.stop_item != NULL) {
+        gtk_widget_set_sensitive(app.stop_item, site_crawler_is_running(app.crawler));
+    }
+    app.syncing_menu = FALSE;
+}
+
+static void on_menu_show(GtkWidget *widget, gpointer data) {
+    sync_menu_checks();
+}
+
+/* ---------------------------------------------------------------- cookies */
+
+static void start_crawl_now(gboolean require_wifi);
+
+static void on_cookies_fetched(GObject *source, GAsyncResult *result,
+                               gpointer user_data) {
+    GError *error = NULL;
+    GList *cookies = webkit_cookie_manager_get_cookies_finish(
+        WEBKIT_COOKIE_MANAGER(source), result, &error);
+    GString *header = g_string_new(NULL);
+    for (GList *item = cookies; item != NULL; item = item->next) {
+        SoupCookie *cookie = item->data;
+        if (header->len > 0) {
+            g_string_append(header, "; ");
+        }
+        g_string_append_printf(header, "%s=%s", soup_cookie_get_name(cookie),
+                               soup_cookie_get_value(cookie));
+    }
+    g_list_free_full(cookies, (GDestroyNotify)soup_cookie_free);
+    if (error != NULL) {
+        debug_log_w("cookie snapshot failed: %s", error->message);
+        g_error_free(error);
+    }
+    gchar *new_header = NULL;
+    if (header->len > 0) {
+        new_header = g_string_free(header, FALSE);
+    } else {
+        g_string_free(header, TRUE);
+    }
+    g_mutex_lock(&app.cookie_lock);
+    g_free(app.cookie_header);
+    app.cookie_header = new_header;
+    g_mutex_unlock(&app.cookie_lock);
+    debug_log_d("cookie snapshot: %d bytes",
+                new_header != NULL ? (gint)strlen(new_header) : 0);
+
+    if (app.pending_crawl_starts > 0) {
+        app.pending_crawl_starts--;
+        if (app.pending_crawl_starts == 0 && app.window != NULL && app.web_view != NULL
+            && app.context != NULL) {
+            start_crawl_now(app.pending_crawl_wifi);
+        }
+    }
+}
+
+static void refresh_cookies(const gchar *uri) {
+    WebKitCookieManager *manager = webkit_web_context_get_cookie_manager(app.context);
+    webkit_cookie_manager_get_cookies(manager, uri, NULL, on_cookies_fetched, NULL);
+}
+
+static void request_cookies_then_start_crawl(gboolean require_wifi) {
+    app.pending_crawl_starts++;
+    app.pending_crawl_wifi = require_wifi;
+    refresh_cookies(HOME_URL);
+}
+
+static gchar *crawler_cookie_provider(const gchar *url, gpointer user_data) {
+    g_mutex_lock(&app.cookie_lock);
+    gchar *copy = g_strdup(app.cookie_header);
+    g_mutex_unlock(&app.cookie_lock);
+    return copy;
+}
+
+/* --------------------------------------------------------------- crawling */
+
+typedef struct {
+    gint cached;
+    gint queued;
+    gboolean paused;
+    gchar *note;
+} ProgressInfo;
+
+typedef struct {
+    gchar *reason;
+    gint cached;
+} FinishedInfo;
+
+static gboolean on_progress_idle(gpointer data) {
+    ProgressInfo *info = data;
+    if (info->paused) {
+        set_status("%s", info->note != NULL ? info->note : "Paused");
+    } else {
+        set_status("Caching: %d cached, %d queued", info->cached, info->queued);
+    }
+    g_free(info->note);
+    g_free(info);
+    return G_SOURCE_REMOVE;
+}
+
+static void crawler_progress(gint cached, gint queued, gboolean paused,
+                             const gchar *note, gpointer user_data) {
+    ProgressInfo *info = g_new0(ProgressInfo, 1);
+    info->cached = cached;
+    info->queued = queued;
+    info->paused = paused;
+    info->note = g_strdup(note);
+    g_idle_add(on_progress_idle, info);
+}
+
+static gboolean on_finished_idle(gpointer data) {
+    FinishedInfo *info = data;
+    set_status("%s - %d pages cached", info->reason, info->cached);
+    g_free(info->reason);
+    g_free(info);
+    return G_SOURCE_REMOVE;
+}
+
+static void crawler_finished(const gchar *reason, gint cached, gpointer user_data) {
+    FinishedInfo *info = g_new0(FinishedInfo, 1);
+    info->reason = g_strdup(reason);
+    info->cached = cached;
+    g_idle_add(on_finished_idle, info);
+}
+
+static void start_crawl_now(gboolean require_wifi) {
+    if (site_crawler_is_running(app.crawler)) {
+        set_status("Caching is already running");
+        return;
+    }
+    if (!site_has_internet()) {
+        set_status("No internet connection");
+        return;
+    }
+    if (app.crawler != NULL) {
+        site_crawler_unref(app.crawler);
+        app.crawler = NULL;
+    }
+    const gchar *start_url = webkit_web_view_get_uri(app.web_view);
+    if (start_url == NULL) {
+        start_url = HOME_URL;
+    }
+    WebKitSettings *web_settings = webkit_web_view_get_settings(app.web_view);
+    const gchar *user_agent = webkit_settings_get_user_agent(web_settings);
+
+    debug_log_d("begin crawl seed=%s requireWifi=%d", start_url, require_wifi);
+    debug_log_d("settings: cache-first=%d data-saver=%d wifi-only=%d auto-crawl=%d limit=%dMB",
+                settings_get_bool("cache_first", FALSE),
+                settings_get_bool("block_images", FALSE),
+                settings_get_bool("wifi_only", TRUE),
+                settings_get_bool("auto_crawl", TRUE),
+                settings_get_int("cache_limit_mb", 500));
+    debug_log_d("store before crawl: %d entries, %" G_GINT64_FORMAT " MB",
+                offline_store_count(app.store),
+                offline_store_bytes(app.store) / (1024 * 1024));
+
+    SiteCrawlerListener listener = {
+        .on_progress = crawler_progress,
+        .on_finished = crawler_finished,
+        .user_data = NULL,
+    };
+    app.crawler = site_crawler_new(app.store, start_url, user_agent != NULL ? user_agent : "",
+                                   crawler_cookie_provider, NULL, require_wifi, &listener);
+    site_crawler_start(app.crawler);
+    set_status("Caching site...");
+}
+
+static void on_menu_cache_site(GtkMenuItem *item, gpointer data) {
+    request_cookies_then_start_crawl(settings_get_bool("wifi_only", TRUE));
+}
+
+static void on_menu_stop_caching(GtkMenuItem *item, gpointer data) {
+    if (app.crawler != NULL && site_crawler_is_running(app.crawler)) {
+        site_crawler_stop(app.crawler);
+        set_status("Stopping...");
+    } else {
+        set_status("Caching is not running");
+    }
+}
+
+/* ------------------------------------------------------------ check items */
+
+static void on_menu_cache_first(GtkCheckMenuItem *item, gpointer data) {
+    if (app.syncing_menu) {
+        return;
+    }
+    gboolean value = gtk_check_menu_item_get_active(item);
+    settings_set_bool("cache_first", value);
+    apply_web_settings();
+    set_status(value ? "Cache-first mode" : "Network-first mode");
+}
+
+static void on_menu_data_saver(GtkCheckMenuItem *item, gpointer data) {
+    if (app.syncing_menu) {
+        return;
+    }
+    gboolean value = gtk_check_menu_item_get_active(item);
+    settings_set_bool("block_images", value);
+    apply_web_settings();
+    webkit_web_view_reload(app.web_view);
+    set_status(value ? "Data saver on - images blocked" : "Data saver off");
+}
+
+static void on_menu_wifi_only(GtkCheckMenuItem *item, gpointer data) {
+    if (app.syncing_menu) {
+        return;
+    }
+    gboolean value = gtk_check_menu_item_get_active(item);
+    settings_set_bool("wifi_only", value);
+    set_status(value ? "Caching only on Wi-Fi" : "Caching on any connection");
+}
+
+static void on_menu_cache_item(GtkCheckMenuItem *item, gpointer data) {
+    if (app.syncing_menu) {
+        return;
+    }
+    const CacheItem *cache_item = data;
+    gboolean value = gtk_check_menu_item_get_active(item);
+    settings_set_bool(cache_item->key, value);
+    if (app.crawler != NULL) {
+        site_crawler_prune_queue(app.crawler); /* drop queued URLs of a disabled type */
+    }
+    set_status("%s: %s", cache_item->label, value ? "cached" : "skipped");
+}
+
+static void on_menu_debug_logging(GtkCheckMenuItem *item, gpointer data) {
+    if (app.syncing_menu) {
+        return;
+    }
+    gboolean value = gtk_check_menu_item_get_active(item);
+    settings_set_bool("debug_log", value);
+    debug_log_set_enabled(value);
+    debug_log_d("debug logging %s", value ? "enabled" : "disabled");
+}
+
+/* ---------------------------------------------------------------- dialogs */
+
+static void on_cache_limit_changed(GtkRange *range, gpointer data) {
+    GtkLabel *label = GTK_LABEL(data);
+    gchar *text = format_mb((gint)gtk_range_get_value(range));
+    gtk_label_set_text(label, text);
+    g_free(text);
+}
+
+static void show_cache_limit_dialog(void) {
+    GtkWidget *dialog = gtk_dialog_new_with_buttons("Cache limit", GTK_WINDOW(app.window),
+        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+        "_Cancel", GTK_RESPONSE_CANCEL, "_OK", GTK_RESPONSE_OK, NULL);
+    GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+
+    gint current_mb = CLAMP(settings_get_int("cache_limit_mb", 500), 100, 8000);
+    gchar *label_text = format_mb(current_mb);
+    GtkWidget *label = gtk_label_new(label_text);
+    g_free(label_text);
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+
+    GtkWidget *scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 100, 8000, 100);
+    gtk_scale_set_draw_value(GTK_SCALE(scale), FALSE);
+    gtk_range_set_value(GTK_RANGE(scale), current_mb);
+    gtk_widget_set_size_request(scale, 340, -1);
+    g_signal_connect(scale, "value-changed", G_CALLBACK(on_cache_limit_changed), label);
+
+    gtk_box_pack_start(GTK_BOX(content), label, FALSE, FALSE, 10);
+    gtk_box_pack_start(GTK_BOX(content), scale, FALSE, FALSE, 10);
+    gtk_widget_show_all(dialog);
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_OK) {
+        gint mb = (gint)gtk_range_get_value(GTK_RANGE(scale));
+        settings_set_int("cache_limit_mb", mb);
+        offline_store_set_limit(app.store, (gint64)mb * 1024 * 1024);
+        set_status("Cache limit: %d MB", mb);
+    }
+    gtk_widget_destroy(dialog);
+}
+
+static void on_menu_cache_limit(GtkMenuItem *item, gpointer data) {
+    show_cache_limit_dialog();
+}
+
+static void on_menu_clear_cache(GtkMenuItem *item, gpointer data) {
+    offline_store_clear(app.store);
+    if (app.context != NULL) {
+        webkit_web_context_clear_cache(app.context);
+    }
+    if (app.data_manager != NULL) {
+        webkit_website_data_manager_clear(app.data_manager,
+            WEBKIT_WEBSITE_DATA_DISK_CACHE | WEBKIT_WEBSITE_DATA_MEMORY_CACHE,
+            0, NULL, NULL, NULL);
+    }
+    webkit_web_view_reload(app.web_view);
+    set_status("Cache cleared");
+}
+
+static gchar *build_debug_text(void) {
+    GString *out = g_string_new(NULL);
+    gchar *dump = debug_log_dump();
+    if (*dump == '\0') {
+        g_string_append(out, "(no log entries yet)\n");
+    } else {
+        g_string_append(out, dump);
+    }
+    g_free(dump);
+    g_string_append(out, "\n--- state ---\n");
+    g_string_append_printf(out, "offline entries: %d\n", offline_store_count(app.store));
+    g_string_append_printf(out, "offline bytes: %" G_GINT64_FORMAT "\n",
+                           offline_store_bytes(app.store));
+    g_string_append_printf(out, "offline limit: %" G_GINT64_FORMAT " MB\n",
+                           offline_store_limit(app.store) / (1024 * 1024));
+    g_string_append_printf(out, "crawler running: %s\n",
+                           site_crawler_is_running(app.crawler) ? "true" : "false");
+    g_string_append_printf(out, "debug logging: %s\n",
+                           debug_log_is_enabled() ? "true" : "false");
+    g_string_append(out, "\n--- settings ---\n");
+    g_string_append_printf(out, "cache-first: %s\n",
+                           settings_get_bool("cache_first", FALSE) ? "true" : "false");
+    g_string_append_printf(out, "data saver: %s\n",
+                           settings_get_bool("block_images", FALSE) ? "true" : "false");
+    g_string_append_printf(out, "wifi only: %s\n",
+                           settings_get_bool("wifi_only", TRUE) ? "true" : "false");
+    g_string_append_printf(out, "auto-crawl: %s\n",
+                           settings_get_bool("auto_crawl", TRUE) ? "true" : "false");
+    g_string_append_printf(out, "cache limit: %d MB\n",
+                           settings_get_int("cache_limit_mb", 500));
+    for (guint i = 0; i < CACHE_ITEM_COUNT; i++) {
+        const gchar *key = CACHE_ITEMS[i].key;
+        g_string_append_printf(out, "%s: %s\n", CACHE_ITEMS[i].label,
+            settings_get_bool(key, site_crawler_default_for(key)) ? "true" : "false");
+    }
+    g_string_append_printf(out, "settings file: %s\n", settings_file_path());
+    return g_string_free(out, FALSE);
+}
+
+static void save_debug_log(GtkTextBuffer *buffer) {
+    GtkWidget *chooser = gtk_file_chooser_dialog_new("Save debug log",
+        GTK_WINDOW(app.window), GTK_FILE_CHOOSER_ACTION_SAVE,
+        "_Cancel", GTK_RESPONSE_CANCEL, "_Save", GTK_RESPONSE_ACCEPT, NULL);
+    gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(chooser), TRUE);
+    gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(chooser), "debug-log.txt");
+    const gchar *downloads = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
+    gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(chooser),
+                                       downloads != NULL ? downloads : g_get_home_dir());
+    if (gtk_dialog_run(GTK_DIALOG(chooser)) == GTK_RESPONSE_ACCEPT) {
+        gchar *filename = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(chooser));
+        GtkTextIter start, end;
+        gtk_text_buffer_get_bounds(buffer, &start, &end);
+        gchar *text = gtk_text_buffer_get_text(buffer, &start, &end, FALSE);
+        GError *error = NULL;
+        if (g_file_set_contents(filename, text, -1, &error)) {
+            set_status("Saved: %s", filename);
+        } else {
+            set_status("Save failed: %s", error->message);
+            g_error_free(error);
+        }
+        g_free(text);
+        g_free(filename);
+    }
+    gtk_widget_destroy(chooser);
+}
+
+static void show_debug_log_dialog(void) {
+    GtkWidget *dialog = gtk_dialog_new_with_buttons("Debug log", GTK_WINDOW(app.window),
+        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+        "_Close", GTK_RESPONSE_CLOSE, "_Save", GTK_RESPONSE_ACCEPT, NULL);
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 760, 560);
+    GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    GtkWidget *scrolled = gtk_scrolled_window_new(NULL, NULL);
+    GtkWidget *view = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(view), FALSE);
+    gtk_text_view_set_monospace(GTK_TEXT_VIEW(view), TRUE);
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_NONE);
+    gchar *text = build_debug_text();
+    gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view)), text, -1);
+    g_free(text);
+    gtk_container_add(GTK_CONTAINER(scrolled), view);
+    gtk_box_pack_start(GTK_BOX(content), scrolled, TRUE, TRUE, 0);
+    gtk_widget_show_all(dialog);
+    for (;;) {
+        gint response = gtk_dialog_run(GTK_DIALOG(dialog));
+        if (response != GTK_RESPONSE_ACCEPT) {
+            break;
+        }
+        save_debug_log(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view)));
+    }
+    gtk_widget_destroy(dialog);
+}
+
+static void on_menu_debug_log(GtkMenuItem *item, gpointer data) {
+    show_debug_log_dialog();
+}
+
+/* ------------------------------------------------------------------ menu */
+
+static GtkWidget *add_menu_item(GtkWidget *menu, const gchar *label,
+                                GCallback callback) {
+    GtkWidget *item = gtk_menu_item_new_with_label(label);
+    if (callback != NULL) {
+        g_signal_connect(item, "activate", callback, NULL);
+    }
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+    return item;
+}
+
+static GtkWidget *add_check_item(GtkWidget *menu, const gchar *label,
+                                 gboolean active, GCallback callback,
+                                 gpointer data) {
+    GtkWidget *item = gtk_check_menu_item_new_with_label(label);
+    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(item), active);
+    if (callback != NULL) {
+        g_signal_connect(item, "toggled", callback, data);
+    }
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+    return item;
+}
+
+static void build_menu(void) {
+    app.menu = gtk_menu_new();
+
+    add_menu_item(app.menu, "Cache site", G_CALLBACK(on_menu_cache_site));
+    app.stop_item = add_menu_item(app.menu, "Stop caching",
+                                  G_CALLBACK(on_menu_stop_caching));
+    gtk_menu_shell_append(GTK_MENU_SHELL(app.menu), gtk_separator_menu_item_new());
+
+    app.check_cache_first = GTK_CHECK_MENU_ITEM(add_check_item(app.menu,
+        "Cache-first", settings_get_bool("cache_first", FALSE),
+        G_CALLBACK(on_menu_cache_first), NULL));
+    app.check_data_saver = GTK_CHECK_MENU_ITEM(add_check_item(app.menu,
+        "Data saver", settings_get_bool("block_images", FALSE),
+        G_CALLBACK(on_menu_data_saver), NULL));
+    app.check_wifi_only = GTK_CHECK_MENU_ITEM(add_check_item(app.menu,
+        "Wi-Fi Cache only", settings_get_bool("wifi_only", TRUE),
+        G_CALLBACK(on_menu_wifi_only), NULL));
+
+    GtkWidget *cache_root = gtk_menu_item_new_with_label("What to cache");
+    GtkWidget *cache_menu = gtk_menu_new();
+    for (guint i = 0; i < CACHE_ITEM_COUNT; i++) {
+        const gchar *key = CACHE_ITEMS[i].key;
+        app.check_cache_items[i] = GTK_CHECK_MENU_ITEM(add_check_item(cache_menu,
+            CACHE_ITEMS[i].label,
+            settings_get_bool(key, site_crawler_default_for(key)),
+            G_CALLBACK(on_menu_cache_item), (gpointer)&CACHE_ITEMS[i]));
+    }
+    gtk_menu_item_set_submenu(GTK_MENU_ITEM(cache_root), cache_menu);
+    gtk_menu_shell_append(GTK_MENU_SHELL(app.menu), cache_root);
+
+    gtk_menu_shell_append(GTK_MENU_SHELL(app.menu), gtk_separator_menu_item_new());
+    add_menu_item(app.menu, "Cache limit...", G_CALLBACK(on_menu_cache_limit));
+    add_menu_item(app.menu, "Clear cache", G_CALLBACK(on_menu_clear_cache));
+    gtk_menu_shell_append(GTK_MENU_SHELL(app.menu), gtk_separator_menu_item_new());
+    app.check_debug = GTK_CHECK_MENU_ITEM(add_check_item(app.menu,
+        "Debug logging", settings_get_bool("debug_log", FALSE),
+        G_CALLBACK(on_menu_debug_logging), NULL));
+    add_menu_item(app.menu, "Debug log...", G_CALLBACK(on_menu_debug_log));
+
+    g_signal_connect(app.menu, "show", G_CALLBACK(on_menu_show), NULL);
+    gtk_widget_show_all(app.menu);
+}
+
+/* --------------------------------------------------------------- webview */
+
 static gboolean on_decide_policy(WebKitWebView *view, WebKitPolicyDecision *decision,
                                  WebKitPolicyDecisionType type, gpointer user_data) {
     if (type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION &&
@@ -67,6 +647,9 @@ static gboolean on_decide_policy(WebKitWebView *view, WebKitPolicyDecision *deci
     WebKitURIRequest *request = webkit_navigation_action_get_request(action);
     const gchar *uri = webkit_uri_request_get_uri(request);
 
+    if (is_offline_render_uri(uri)) {
+        return FALSE; /* our own offline copy: load it in this view */
+    }
     if (is_internal_uri(uri)) {
         return FALSE; /* default handling: load in this view */
     }
@@ -87,26 +670,118 @@ static GtkWidget *on_create(WebKitWebView *view, WebKitNavigationAction *action,
     return NULL;
 }
 
+/* Best-effort offline serving: WebKitGTK 4.1 cannot intercept arbitrary
+ * requests, so a failed main-frame load falls back to the cached copy
+ * rendered through a temp file:// document. */
+static gboolean try_offline_fallback(const gchar *failing_uri) {
+    if (failing_uri == NULL || app.store == NULL || app.offline_render_dir == NULL) {
+        return FALSE;
+    }
+    if (!g_str_has_prefix(failing_uri, "http://")
+        && !g_str_has_prefix(failing_uri, "https://")) {
+        return FALSE;
+    }
+    if (g_strcmp0(app.offline_fallback_uri, failing_uri) == 0) {
+        return FALSE; /* already tried this one */
+    }
+    gchar *mime = offline_store_mime_of(app.store, failing_uri);
+    gboolean usable = mime != NULL
+                      && (strstr(mime, "html") != NULL || strstr(mime, "xml") != NULL);
+    g_free(mime);
+    if (!usable) {
+        return FALSE;
+    }
+    GBytes *data = offline_store_read(app.store, failing_uri);
+    if (data == NULL) {
+        return FALSE;
+    }
+    gsize length = 0;
+    const gchar *bytes = g_bytes_get_data(data, &length);
+    g_mkdir_with_parents(app.offline_render_dir, 0700);
+    gchar *path = g_build_filename(app.offline_render_dir, "offline-page.html", NULL);
+    GError *error = NULL;
+    gboolean written = g_file_set_contents(path, bytes != NULL ? bytes : "",
+                                          (gssize)length, &error);
+    if (!written) {
+        if (error != NULL) {
+            debug_log_w("offline render failed: %s", error->message);
+            g_error_free(error);
+        }
+        g_bytes_unref(data);
+        g_free(path);
+        return FALSE;
+    }
+    g_bytes_unref(data);
+    gchar *file_uri = g_filename_to_uri(path, NULL, NULL);
+    g_free(path);
+    if (file_uri == NULL) {
+        return FALSE;
+    }
+    g_free(app.offline_fallback_uri);
+    app.offline_fallback_uri = g_strdup(failing_uri);
+    debug_log_d("offline fallback for %s", failing_uri);
+    webkit_web_view_load_uri(app.web_view, file_uri);
+    g_free(file_uri);
+    return TRUE;
+}
+
 static gboolean on_load_failed(WebKitWebView *view, WebKitLoadEvent load_event,
                                gchar *failing_uri, GError *error, gpointer user_data) {
-    gtk_widget_show_all(offline_bar);
+    debug_log_w("load failed: %s (%s)", failing_uri != NULL ? failing_uri : "",
+                error != NULL ? error->message : "?");
+    if (try_offline_fallback(failing_uri)) {
+        gtk_widget_hide(app.offline_bar);
+        return TRUE;
+    }
+    gtk_widget_show_all(app.offline_bar);
     return TRUE; /* suppress the default error page */
 }
 
+static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event,
+                            gpointer user_data) {
+    if (event != WEBKIT_LOAD_FINISHED) {
+        return;
+    }
+    gtk_widget_hide(app.offline_bar);
+    g_clear_pointer(&app.offline_fallback_uri, g_free);
+    const gchar *uri = webkit_web_view_get_uri(view);
+
+    if (uri != NULL && (strstr(uri, "/log_in") != NULL
+                        || strstr(uri, "login.microsoftonline") != NULL)) {
+        /* Logged out by the user: the session is gone, caching makes no sense. */
+        if (app.crawler != NULL) {
+            site_crawler_stop(app.crawler);
+        }
+        set_status("Logged out - caching stopped");
+    }
+    if (!app.auto_crawl_started && uri != NULL && strstr(uri, "user_dashboard") != NULL
+        && settings_get_bool("auto_crawl", TRUE)) {
+        app.auto_crawl_started = TRUE;
+        request_cookies_then_start_crawl(settings_get_bool("wifi_only", TRUE));
+    }
+    gint64 now = g_get_monotonic_time();
+    if (now - app.last_cookie_us >= 30 * G_TIME_SPAN_SECOND) {
+        app.last_cookie_us = now;
+        refresh_cookies(HOME_URL);
+    }
+}
+
 static void on_retry_clicked(GtkButton *button, gpointer user_data) {
-    gtk_widget_hide(offline_bar);
-    webkit_web_view_reload(web_view);
+    gtk_widget_hide(app.offline_bar);
+    webkit_web_view_reload(app.web_view);
 }
 
 static void on_bar_response(GtkInfoBar *bar, gint response_id, gpointer user_data) {
     gtk_widget_hide(GTK_WIDGET(bar));
 }
 
+/* -------------------------------------------------------------- downloads */
+
 static gboolean on_decide_destination(WebKitDownload *download,
                                       const gchar *suggested_filename,
                                       gpointer user_data) {
     const gchar *downloads = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
-    gchar *dest = g_build_filename(downloads ? downloads : g_get_home_dir(),
+    gchar *dest = g_build_filename(downloads != NULL ? downloads : g_get_home_dir(),
                                   suggested_filename, NULL);
     webkit_download_set_destination(download, dest);
     g_free(dest);
@@ -120,61 +795,87 @@ static void on_download_started(WebKitWebContext *context, WebKitDownload *downl
                      G_CALLBACK(on_decide_destination), NULL);
 }
 
-static void on_cache_first_toggled(GtkToggleButton *button, gpointer user_data) {
-    WebKitWebContext *context = WEBKIT_WEB_CONTEXT(user_data);
-    /* DOCUMENT_VIEWER = use the cache as much as possible; WEB_BROWSER =
-     * network first with cache fallback (default, dashboard-friendly). */
-    webkit_web_context_set_cache_model(context,
-        gtk_toggle_button_get_active(button)
-            ? WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER
-            : WEBKIT_CACHE_MODEL_WEB_BROWSER);
+/* --------------------------------------------------------------- activate */
+
+static void on_window_destroy(GtkWidget *widget, gpointer data) {
+    /* Widgets are gone: drop the pointers so pending idle callbacks and
+     * async cookie fetches do not touch freed objects. */
+    app.window = NULL;
+    app.web_view = NULL;
+    app.status_label = NULL;
+    app.offline_bar = NULL;
+    app.menu = NULL;
+    app.menu_button = NULL;
+    app.stop_item = NULL;
+    app.check_cache_first = NULL;
+    app.check_data_saver = NULL;
+    app.check_wifi_only = NULL;
+    app.check_debug = NULL;
+    for (guint i = 0; i < CACHE_ITEM_COUNT; i++) {
+        app.check_cache_items[i] = NULL;
+    }
+    if (app.crawler != NULL) {
+        site_crawler_stop(app.crawler);
+        site_crawler_unref(app.crawler);
+        app.crawler = NULL;
+    }
+    g_clear_object(&app.context);
+    g_clear_object(&app.data_manager);
 }
 
-static void on_activate(GtkApplication *app, gpointer user_data) {
+static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
+    if (app.window != NULL) {
+        gtk_window_present(GTK_WINDOW(app.window));
+        return;
+    }
     /* Light UI: no toolkit animations. */
     g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, NULL);
 
-    /* Persistent profile: cache, cookies and local storage survive restarts. */
+    app.gtk_app = gtk_app;
+
     gchar *data_dir = g_build_filename(g_get_user_data_dir(), "STIeLMSCache", NULL);
     gchar *cache_dir = g_build_filename(g_get_user_cache_dir(), "STIeLMSCache", NULL);
     g_mkdir_with_parents(data_dir, 0700);
     g_mkdir_with_parents(cache_dir, 0700);
 
-    WebKitWebsiteDataManager *data_manager = webkit_website_data_manager_new(
+    settings_init(data_dir);
+    debug_log_set_enabled(settings_get_bool("debug_log", FALSE));
+    app.store = offline_store_new(data_dir,
+        (gint64)MAX(1, settings_get_int("cache_limit_mb", 500)) * 1024 * 1024);
+    app.offline_render_dir = g_build_filename(data_dir, "offline-render", NULL);
+
+    /* Persistent profile: cache, cookies and local storage survive restarts. */
+    app.data_manager = webkit_website_data_manager_new(
         "base-data-directory", data_dir,
         "base-cache-directory", cache_dir,
         NULL);
-    WebKitWebContext *context =
-        webkit_web_context_new_with_website_data_manager(data_manager);
-    webkit_web_context_set_cache_model(context, WEBKIT_CACHE_MODEL_WEB_BROWSER);
-    g_signal_connect(context, "download-started",
+    app.context = webkit_web_context_new_with_website_data_manager(app.data_manager);
+    g_signal_connect(app.context, "download-started",
                      G_CALLBACK(on_download_started), NULL);
 
-    WebKitWebView *view = WEBKIT_WEB_VIEW(webkit_web_view_new_with_context(context));
-    WebKitSettings *settings = webkit_web_view_get_settings(view);
-    webkit_settings_set_enable_javascript(settings, TRUE);
-    webkit_settings_set_enable_html5_local_storage(settings, TRUE);
-    webkit_settings_set_enable_html5_database(settings, TRUE);
+    app.web_view = WEBKIT_WEB_VIEW(webkit_web_view_new_with_context(app.context));
+    WebKitSettings *web_settings = webkit_web_view_get_settings(app.web_view);
+    webkit_settings_set_enable_javascript(web_settings, TRUE);
+    webkit_settings_set_enable_html5_local_storage(web_settings, TRUE);
+    webkit_settings_set_enable_html5_database(web_settings, TRUE);
     /* Back/forward page cache: revisiting a page does not hit the network. */
-    webkit_settings_set_enable_page_cache(settings, TRUE);
+    webkit_settings_set_enable_page_cache(web_settings, TRUE);
     /* Less main-thread work on low-end devices. */
-    webkit_settings_set_enable_smooth_scrolling(settings, FALSE);
-    webkit_settings_set_media_playback_requires_user_gesture(settings, TRUE);
+    webkit_settings_set_enable_smooth_scrolling(web_settings, FALSE);
+    webkit_settings_set_media_playback_requires_user_gesture(web_settings, TRUE);
 
-    web_view = view;
-    g_object_unref(data_manager);
-    g_object_unref(context);
+    g_signal_connect(app.web_view, "decide-policy", G_CALLBACK(on_decide_policy), NULL);
+    g_signal_connect(app.web_view, "create", G_CALLBACK(on_create), NULL);
+    g_signal_connect(app.web_view, "load-failed", G_CALLBACK(on_load_failed), NULL);
+    g_signal_connect(app.web_view, "load-changed", G_CALLBACK(on_load_changed), NULL);
 
-    g_signal_connect(web_view, "decide-policy", G_CALLBACK(on_decide_policy), NULL);
-    g_signal_connect(web_view, "create", G_CALLBACK(on_create), NULL);
-    g_signal_connect(web_view, "load-failed", G_CALLBACK(on_load_failed), NULL);
-
-    GtkWidget *window = gtk_application_window_new(app);
-    gtk_window_set_title(GTK_WINDOW(window), "STI eLMS");
-    gtk_window_set_default_size(GTK_WINDOW(window), 900, 800);
+    app.window = gtk_application_window_new(gtk_app);
+    gtk_window_set_title(GTK_WINDOW(app.window), "STI eLMS");
+    gtk_window_set_default_size(GTK_WINDOW(app.window), 900, 800);
+    g_signal_connect(app.window, "destroy", G_CALLBACK(on_window_destroy), NULL);
 
     GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    gtk_container_add(GTK_CONTAINER(window), vbox);
+    gtk_container_add(GTK_CONTAINER(app.window), vbox);
 
     /* Toolbar */
     GtkWidget *toolbar = gtk_button_box_new(GTK_ORIENTATION_HORIZONTAL);
@@ -183,25 +884,26 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
 
     GtkWidget *back_button = gtk_button_new_with_label("Back");
     g_signal_connect_swapped(back_button, "clicked",
-        G_CALLBACK(webkit_web_view_go_back), web_view);
+        G_CALLBACK(webkit_web_view_go_back), app.web_view);
     gtk_container_add(GTK_CONTAINER(toolbar), back_button);
 
     GtkWidget *refresh_button = gtk_button_new_with_label("Refresh");
     g_signal_connect_swapped(refresh_button, "clicked",
-        G_CALLBACK(webkit_web_view_reload), web_view);
+        G_CALLBACK(webkit_web_view_reload), app.web_view);
     gtk_container_add(GTK_CONTAINER(toolbar), refresh_button);
 
-    cache_first_button = GTK_TOGGLE_BUTTON(gtk_toggle_button_new_with_label("Cache-first"));
-    g_signal_connect(cache_first_button, "toggled",
-                     G_CALLBACK(on_cache_first_toggled), context);
-    gtk_container_add(GTK_CONTAINER(toolbar), GTK_WIDGET(cache_first_button));
+    build_menu();
+    app.menu_button = gtk_menu_button_new();
+    gtk_button_set_label(GTK_BUTTON(app.menu_button), "Menu");
+    gtk_menu_button_set_popup(GTK_MENU_BUTTON(app.menu_button), app.menu);
+    gtk_container_add(GTK_CONTAINER(toolbar), app.menu_button);
 
     gtk_box_pack_start(GTK_BOX(vbox), toolbar, FALSE, FALSE, 4);
 
     /* Offline info bar */
-    offline_bar = gtk_info_bar_new();
-    gtk_info_bar_set_message_type(GTK_INFO_BAR(offline_bar), GTK_MESSAGE_WARNING);
-    GtkWidget *bar_content = gtk_info_bar_get_content_area(GTK_INFO_BAR(offline_bar));
+    app.offline_bar = gtk_info_bar_new();
+    gtk_info_bar_set_message_type(GTK_INFO_BAR(app.offline_bar), GTK_MESSAGE_WARNING);
+    GtkWidget *bar_content = gtk_info_bar_get_content_area(GTK_INFO_BAR(app.offline_bar));
     GtkWidget *label = gtk_label_new(
         "You're offline and this page isn't cached yet. Pages you already visited "
         "can still be shown from the cache.");
@@ -209,26 +911,38 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
     GtkWidget *retry = gtk_button_new_with_label("Retry");
     g_signal_connect(retry, "clicked", G_CALLBACK(on_retry_clicked), NULL);
     gtk_container_add(GTK_CONTAINER(bar_content), retry);
-    gtk_info_bar_add_button(GTK_INFO_BAR(offline_bar), "Dismiss", GTK_RESPONSE_CLOSE);
-    g_signal_connect(offline_bar, "response", G_CALLBACK(on_bar_response), NULL);
-    gtk_box_pack_start(GTK_BOX(vbox), offline_bar, FALSE, FALSE, 0);
+    gtk_info_bar_add_button(GTK_INFO_BAR(app.offline_bar), "Dismiss", GTK_RESPONSE_CLOSE);
+    g_signal_connect(app.offline_bar, "response", G_CALLBACK(on_bar_response), NULL);
+    gtk_box_pack_start(GTK_BOX(vbox), app.offline_bar, FALSE, FALSE, 0);
 
-    gtk_box_pack_start(GTK_BOX(vbox), GTK_WIDGET(web_view), TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(vbox), GTK_WIDGET(app.web_view), TRUE, TRUE, 0);
 
-    gtk_widget_show_all(window);
-    gtk_widget_hide(offline_bar);
+    /* Status line (crawl progress, cache limit, ...) */
+    app.status_label = gtk_label_new("Ready");
+    gtk_widget_set_halign(app.status_label, GTK_ALIGN_START);
+    gtk_label_set_ellipsize(GTK_LABEL(app.status_label), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_margin_start(app.status_label, 6);
+    gtk_widget_set_margin_end(app.status_label, 6);
+    gtk_widget_set_margin_top(app.status_label, 2);
+    gtk_widget_set_margin_bottom(app.status_label, 2);
+    gtk_box_pack_end(GTK_BOX(vbox), app.status_label, FALSE, FALSE, 0);
 
-    webkit_web_view_load_uri(web_view, HOME_URL);
+    gtk_widget_show_all(app.window);
+    gtk_widget_hide(app.offline_bar);
+
+    apply_web_settings();
+    webkit_web_view_load_uri(app.web_view, HOME_URL);
 
     g_free(data_dir);
     g_free(cache_dir);
 }
 
 int main(int argc, char *argv[]) {
-    GtkApplication *app = gtk_application_new("ph.sti.elmscache",
-                                             G_APPLICATION_DEFAULT_FLAGS);
-    g_signal_connect(app, "activate", G_CALLBACK(on_activate), NULL);
-    int status = g_application_run(G_APPLICATION(app), argc, argv);
-    g_object_unref(app);
+    g_mutex_init(&app.cookie_lock);
+    GtkApplication *gtk_app = gtk_application_new("ph.sti.elmscache",
+                                                 G_APPLICATION_DEFAULT_FLAGS);
+    g_signal_connect(gtk_app, "activate", G_CALLBACK(on_activate), NULL);
+    int status = g_application_run(G_APPLICATION(gtk_app), argc, argv);
+    g_object_unref(gtk_app);
     return status;
 }

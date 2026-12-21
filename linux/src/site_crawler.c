@@ -1,0 +1,1100 @@
+#include "site_crawler.h"
+
+#include <gio/gio.h>
+#include <libsoup/soup.h>
+#include <string.h>
+
+#include "debug_log.h"
+#include "settings.h"
+
+#define CRAWL_DELAY_MS 750
+#define CRAWL_BACKOFF_MS 30000
+#define CRAWL_PAUSE_POLL_MS 5000
+#define CRAWL_MAX_PAGES 20000
+#define CRAWL_MAX_SEEN 100000
+#define CRAWL_LARGE_FILE_BYTES (10 * G_GINT64_CONSTANT(1024) * 1024)
+#define CRAWL_POLL_MS 500
+
+enum {
+    CAT_ENROLLED = 0,
+    CAT_MESSAGES,
+    CAT_NOTIFICATIONS,
+    CAT_TODO,
+    CAT_CALENDAR,
+    CAT_FILES,
+    CAT_FINISHED,
+    CAT_OTHER
+};
+
+typedef struct {
+    gboolean enrolled, finished, messages, notifications, todo, calendar, files,
+        other_pages;
+    gboolean images, styles, scripts, docs, pdf, video, audio, large_files;
+} CrawlConfig;
+
+typedef struct {
+    gchar *url;
+    gint priority;
+    guint64 seq;
+} CrawlTask;
+
+typedef struct {
+    CrawlTask *items;
+    gsize size;
+    gsize capacity;
+} TaskHeap;
+
+struct SiteCrawler {
+    OfflineStore *store;
+    gchar *start_url;
+    gchar *user_agent;
+    SiteCookieProvider cookie_provider;
+    gpointer cookie_data;
+    gboolean require_wifi;
+    SiteCrawlerListener listener;
+
+    gint ref_count;
+
+    GMutex lock;
+    GCond cond;
+    TaskHeap queue;
+    GHashTable *seen;          /* guint64* keys, set semantics */
+    GHashTable *completed_ids; /* gchar* ids, set semantics */
+    guint64 sequence;
+    gint cached;
+    gint in_flight;
+    gint processed;
+    gboolean running;
+    gchar *stop_reason;
+    gint workers_left;
+    gint worker_count;
+
+    gint64 last_report_us;
+    gint last_report_cached;
+    gboolean last_report_paused;
+
+    GRegex *link_pattern;
+    GRegex *css_url_pattern;
+    GRegex *completed_course_id;
+    GRegex *url_id;
+};
+
+/* ------------------------------------------------------------- task heap */
+
+static gboolean task_before(const CrawlTask *a, const CrawlTask *b) {
+    if (a->priority != b->priority) {
+        return a->priority < b->priority;
+    }
+    return a->seq < b->seq;
+}
+
+static void task_heap_push(TaskHeap *heap, CrawlTask task) {
+    if (heap->size == heap->capacity) {
+        heap->capacity = heap->capacity > 0 ? heap->capacity * 2 : 64;
+        heap->items = g_realloc(heap->items, heap->capacity * sizeof(CrawlTask));
+    }
+    gsize index = heap->size++;
+    heap->items[index] = task;
+    while (index > 0) {
+        gsize parent = (index - 1) / 2;
+        if (!task_before(&heap->items[index], &heap->items[parent])) {
+            break;
+        }
+        CrawlTask swap = heap->items[parent];
+        heap->items[parent] = heap->items[index];
+        heap->items[index] = swap;
+        index = parent;
+    }
+}
+
+static gboolean task_heap_pop(TaskHeap *heap, CrawlTask *out) {
+    if (heap->size == 0) {
+        return FALSE;
+    }
+    *out = heap->items[0];
+    heap->size--;
+    if (heap->size > 0) {
+        heap->items[0] = heap->items[heap->size];
+        gsize index = 0;
+        for (;;) {
+            gsize left = index * 2 + 1;
+            gsize right = left + 1;
+            gsize smallest = index;
+            if (left < heap->size && task_before(&heap->items[left], &heap->items[smallest])) {
+                smallest = left;
+            }
+            if (right < heap->size && task_before(&heap->items[right], &heap->items[smallest])) {
+                smallest = right;
+            }
+            if (smallest == index) {
+                break;
+            }
+            CrawlTask swap = heap->items[index];
+            heap->items[index] = heap->items[smallest];
+            heap->items[smallest] = swap;
+            index = smallest;
+        }
+    }
+    return TRUE;
+}
+
+/* ------------------------------------------------------------ small utils */
+
+static guint64 hash64(const gchar *value) {
+    guint64 hash = G_GUINT64_CONSTANT(0xcbf29ce484222325);
+    for (const guchar *p = (const guchar *)value; *p != '\0'; p++) {
+        hash ^= *p;
+        hash *= G_GUINT64_CONSTANT(0x100000001b3);
+    }
+    return hash;
+}
+
+static gchar *strip_fragment(const gchar *url) {
+    const gchar *hash = strchr(url, '#');
+    return hash != NULL ? g_strndup(url, (gsize)(hash - url)) : g_strdup(url);
+}
+
+static gchar *path_of_url(const gchar *url) {
+    GUri *uri = g_uri_parse(url, G_URI_FLAGS_PARSE_RELAXED, NULL);
+    if (uri == NULL) {
+        return g_ascii_strdown(url, -1);
+    }
+    const gchar *path = g_uri_get_path(uri);
+    gchar *result = g_ascii_strdown(path != NULL ? path : "", -1);
+    g_uri_unref(uri);
+    return result;
+}
+
+/* Dedup key: drops cosmetic / per-section query variants. */
+static gchar *canonicalize_url(const gchar *url) {
+    GUri *uri = g_uri_parse(url, G_URI_FLAGS_PARSE_RELAXED, NULL);
+    if (uri == NULL || g_uri_get_query(uri) == NULL) {
+        if (uri != NULL) {
+            g_uri_unref(uri);
+        }
+        return g_strdup(url);
+    }
+    gchar **parts = g_strsplit(g_uri_get_query(uri), "&", -1);
+    GString *kept = g_string_new(NULL);
+    for (gchar **part = parts; *part != NULL; part++) {
+        if ((*part)[0] == '\0') {
+            continue;
+        }
+        const gchar *equals = strchr(*part, '=');
+        gchar *name = equals != NULL ? g_strndup(*part, (gsize)(equals - *part))
+                                     : g_strdup(*part);
+        gchar *name_lower = g_ascii_strdown(name, -1);
+        gboolean skip = g_strcmp0(name_lower, "section_id") == 0
+                        || g_strcmp0(name_lower, "excalibur-click") == 0;
+        g_free(name_lower);
+        g_free(name);
+        if (skip) {
+            continue;
+        }
+        if (kept->len > 0) {
+            g_string_append_c(kept, '&');
+        }
+        g_string_append(kept, *part);
+    }
+    g_strfreev(parts);
+    GUri *canonical = g_uri_build(G_URI_FLAGS_NONE,
+                                 g_uri_get_scheme(uri), g_uri_get_userinfo(uri),
+                                 g_uri_get_host(uri), g_uri_get_port(uri),
+                                 g_uri_get_path(uri), kept->len > 0 ? kept->str : NULL,
+                                 NULL);
+    gchar *result = g_uri_to_string(canonical);
+    g_uri_unref(canonical);
+    g_uri_unref(uri);
+    g_string_free(kept, TRUE);
+    return result;
+}
+
+static gchar *resolve_url(const gchar *base, const gchar *reference) {
+    gchar *trimmed = g_strdup(reference);
+    g_strstrip(trimmed);
+    GError *error = NULL;
+    gchar *resolved = g_uri_resolve_relative(base, trimmed, G_URI_FLAGS_PARSE_RELAXED,
+                                             &error);
+    if (error != NULL) {
+        g_error_free(error);
+        resolved = NULL;
+    }
+    g_free(trimmed);
+    return resolved;
+}
+
+static gchar *guess_mime(const gchar *url) {
+    const gchar *query = strchr(url, '?');
+    gchar *path = query != NULL ? g_strndup(url, (gsize)(query - url)) : g_strdup(url);
+    const gchar *slash = strrchr(path, '/');
+    const gchar *dot = strrchr(path, '.');
+    const gchar *mime = "application/octet-stream";
+    if (dot != NULL && (slash == NULL || dot > slash)) {
+        gchar *ext = g_ascii_strdown(dot + 1, -1);
+        if (strcmp(ext, "css") == 0) {
+            mime = "text/css";
+        } else if (strcmp(ext, "js") == 0) {
+            mime = "application/javascript";
+        } else if (strcmp(ext, "json") == 0) {
+            mime = "application/json";
+        } else if (strcmp(ext, "html") == 0 || strcmp(ext, "htm") == 0) {
+            mime = "text/html";
+        } else if (strcmp(ext, "xml") == 0) {
+            mime = "application/xml";
+        } else if (strcmp(ext, "png") == 0) {
+            mime = "image/png";
+        } else if (strcmp(ext, "jpg") == 0 || strcmp(ext, "jpeg") == 0) {
+            mime = "image/jpeg";
+        } else if (strcmp(ext, "gif") == 0) {
+            mime = "image/gif";
+        } else if (strcmp(ext, "svg") == 0) {
+            mime = "image/svg+xml";
+        } else if (strcmp(ext, "webp") == 0) {
+            mime = "image/webp";
+        } else if (strcmp(ext, "pdf") == 0) {
+            mime = "application/pdf";
+        } else if (strcmp(ext, "mp4") == 0) {
+            mime = "video/mp4";
+        } else if (strcmp(ext, "mp3") == 0) {
+            mime = "audio/mpeg";
+        }
+        g_free(ext);
+    }
+    g_free(path);
+    return g_strdup(mime);
+}
+
+static gboolean is_markup(const gchar *mime) {
+    return mime != NULL && (strstr(mime, "html") != NULL || strstr(mime, "xml") != NULL);
+}
+
+static gchar *bytes_to_utf8(GBytes *bytes) {
+    gsize length = 0;
+    const gchar *data = g_bytes_get_data(bytes, &length);
+    if (length == 0 || data == NULL) {
+        return g_strdup("");
+    }
+    if (g_utf8_validate(data, (gssize)length, NULL)) {
+        return g_strndup(data, length);
+    }
+    return g_utf8_make_valid(data, (gssize)length);
+}
+
+/* ---------------------------------------------------------------- config */
+
+gboolean site_crawler_default_for(const gchar *key) {
+    return !(g_strcmp0(key, "cache_finished") == 0 || g_strcmp0(key, "cache_video") == 0);
+}
+
+static void crawl_config_from_settings(CrawlConfig *config) {
+    config->enrolled = settings_get_bool("cache_enrolled", TRUE);
+    config->finished = settings_get_bool("cache_finished", site_crawler_default_for("cache_finished"));
+    config->messages = settings_get_bool("cache_messages", TRUE);
+    config->notifications = settings_get_bool("cache_notifications", TRUE);
+    config->todo = settings_get_bool("cache_todo", TRUE);
+    config->calendar = settings_get_bool("cache_calendar", TRUE);
+    config->files = settings_get_bool("cache_files", TRUE);
+    config->other_pages = settings_get_bool("cache_other_pages", TRUE);
+    config->images = settings_get_bool("cache_images", TRUE);
+    config->styles = settings_get_bool("cache_styles", TRUE);
+    config->scripts = settings_get_bool("cache_scripts", TRUE);
+    config->docs = settings_get_bool("cache_docs", TRUE);
+    config->pdf = settings_get_bool("cache_pdf", TRUE);
+    config->video = settings_get_bool("cache_video", site_crawler_default_for("cache_video"));
+    config->audio = settings_get_bool("cache_audio", TRUE);
+    config->large_files = settings_get_bool("cache_large_files", TRUE);
+}
+
+/* --------------------------------------------------------------- network */
+
+gboolean site_has_internet(void) {
+    GNetworkMonitor *monitor = g_network_monitor_get_default();
+    if (g_network_monitor_get_connectivity(monitor) == G_NETWORK_CONNECTIVITY_FULL) {
+        return TRUE;
+    }
+    return g_network_monitor_get_network_available(monitor);
+}
+
+/* Wi-Fi (or wired) - the desktop equivalent of "not mobile data". */
+gboolean site_has_wifi_or_wired(void) {
+    GDir *dir = g_dir_open("/sys/class/net", 0, NULL);
+    if (dir == NULL) {
+        return TRUE; /* not Linux sysfs: don't block caching */
+    }
+    gboolean found = FALSE;
+    const gchar *name;
+    while (!found && (name = g_dir_read_name(dir)) != NULL) {
+        if (strcmp(name, "lo") == 0) {
+            continue;
+        }
+        gchar *operstate_path = g_build_filename("/sys/class/net", name, "operstate", NULL);
+        gchar *operstate = NULL;
+        gboolean up = FALSE;
+        if (g_file_get_contents(operstate_path, &operstate, NULL, NULL)) {
+            up = g_str_has_prefix(operstate, "up");
+            g_free(operstate);
+        }
+        g_free(operstate_path);
+        if (!up) {
+            continue;
+        }
+        gchar *wireless_path = g_build_filename("/sys/class/net", name, "wireless", NULL);
+        gchar *phy_path = g_build_filename("/sys/class/net", name, "phy80211", NULL);
+        found = g_file_test(wireless_path, G_FILE_TEST_EXISTS)
+                || g_file_test(phy_path, G_FILE_TEST_EXISTS);
+        g_free(wireless_path);
+        g_free(phy_path);
+        if (found) {
+            break;
+        }
+        gchar *type_path = g_build_filename("/sys/class/net", name, "type", NULL);
+        gchar *type = NULL;
+        if (g_file_get_contents(type_path, &type, NULL, NULL)) {
+            found = atoi(type) == 1; /* ARPHRD_ETHER: wired ethernet */
+            g_free(type);
+        }
+        g_free(type_path);
+    }
+    g_dir_close(dir);
+    return found;
+}
+
+/* ------------------------------------------------------------ crawler API */
+
+static void crawler_free(SiteCrawler *crawler) {
+    if (crawler == NULL) {
+        return;
+    }
+    for (gsize i = 0; i < crawler->queue.size; i++) {
+        g_free(crawler->queue.items[i].url);
+    }
+    g_free(crawler->queue.items);
+    g_hash_table_destroy(crawler->seen);
+    g_hash_table_destroy(crawler->completed_ids);
+    g_regex_unref(crawler->link_pattern);
+    g_regex_unref(crawler->css_url_pattern);
+    g_regex_unref(crawler->completed_course_id);
+    g_regex_unref(crawler->url_id);
+    g_free(crawler->start_url);
+    g_free(crawler->user_agent);
+    g_free(crawler->stop_reason);
+    g_cond_clear(&crawler->cond);
+    g_mutex_clear(&crawler->lock);
+    g_free(crawler);
+}
+
+SiteCrawler *site_crawler_new(OfflineStore *store,
+                             const gchar *start_url,
+                             const gchar *user_agent,
+                             SiteCookieProvider cookie_provider,
+                             gpointer cookie_data,
+                             gboolean require_wifi,
+                             const SiteCrawlerListener *listener) {
+    SiteCrawler *crawler = g_new0(SiteCrawler, 1);
+    crawler->store = store;
+    crawler->start_url = g_strdup(start_url);
+    crawler->user_agent = g_strdup(user_agent != NULL ? user_agent : "");
+    crawler->cookie_provider = cookie_provider;
+    crawler->cookie_data = cookie_data;
+    crawler->require_wifi = require_wifi;
+    if (listener != NULL) {
+        crawler->listener = *listener;
+    }
+    g_atomic_ref_count_init(&crawler->ref_count);
+    g_mutex_init(&crawler->lock);
+    g_cond_init(&crawler->cond);
+    crawler->seen = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, NULL);
+    crawler->completed_ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    crawler->worker_count = g_get_num_processors() <= 2 ? 1 : 2;
+    crawler->link_pattern = g_regex_new(
+        "(?:href|src|action|data-src)\\s*=\\s*[\"']([^\"'#][^\"']*)[\"']",
+        G_REGEX_CASELESS | G_REGEX_OPTIMIZE, 0, NULL);
+    crawler->css_url_pattern = g_regex_new(
+        "url\\(\\s*[\"']?([^\"')]+)[\"']?\\s*\\)", G_REGEX_CASELESS | G_REGEX_OPTIMIZE, 0,
+        NULL);
+    crawler->completed_course_id = g_regex_new(
+        "href=\"[^\"]*(?:course|classes|lesson)[^\"]*?(\\d{5,})\"",
+        G_REGEX_CASELESS | G_REGEX_OPTIMIZE, 0, NULL);
+    crawler->url_id = g_regex_new("(\\d{5,})", G_REGEX_OPTIMIZE, 0, NULL);
+    return crawler;
+}
+
+SiteCrawler *site_crawler_ref(SiteCrawler *crawler) {
+    if (crawler != NULL) {
+        g_atomic_ref_count_inc(&crawler->ref_count);
+    }
+    return crawler;
+}
+
+void site_crawler_unref(SiteCrawler *crawler) {
+    if (crawler != NULL && g_atomic_ref_count_dec(&crawler->ref_count)) {
+        crawler_free(crawler);
+    }
+}
+
+static gboolean crawler_running(SiteCrawler *crawler) {
+    g_mutex_lock(&crawler->lock);
+    gboolean running = crawler->running;
+    g_mutex_unlock(&crawler->lock);
+    return running;
+}
+
+gboolean site_crawler_is_running(SiteCrawler *crawler) {
+    return crawler != NULL && crawler_running(crawler);
+}
+
+void site_crawler_stop(SiteCrawler *crawler) {
+    if (crawler == NULL) {
+        return;
+    }
+    g_mutex_lock(&crawler->lock);
+    if (crawler->running) {
+        debug_log_d("crawl stop requested");
+    }
+    crawler->running = FALSE;
+    g_cond_broadcast(&crawler->cond);
+    g_mutex_unlock(&crawler->lock);
+}
+
+/* Sleep that wakes early when the crawl is stopped. Never called with the
+ * crawler lock held. */
+static void crawler_sleep(SiteCrawler *crawler, guint milliseconds) {
+    g_mutex_lock(&crawler->lock);
+    if (crawler->running) {
+        gint64 deadline = g_get_monotonic_time()
+                          + (gint64)milliseconds * G_TIME_SPAN_MILLISECOND;
+        while (crawler->running) {
+            if (!g_cond_wait_until(&crawler->cond, &crawler->lock, deadline)) {
+                break;
+            }
+        }
+    }
+    g_mutex_unlock(&crawler->lock);
+}
+
+/* ------------------------------------------------------- category/priority */
+
+/* Caller holds the lock. */
+static gboolean is_finished_course_locked(SiteCrawler *crawler, const gchar *url) {
+    if (g_hash_table_size(crawler->completed_ids) == 0) {
+        return FALSE;
+    }
+    gboolean finished = FALSE;
+    GMatchInfo *info = NULL;
+    g_regex_match(crawler->url_id, url, 0, &info);
+    while (!finished && g_match_info_matches(info)) {
+        gchar *id = g_match_info_fetch(info, 1);
+        finished = id != NULL && g_hash_table_contains(crawler->completed_ids, id);
+        g_free(id);
+        g_match_info_next(info, NULL);
+    }
+    g_match_info_free(info);
+    return finished;
+}
+
+/* Caller holds the lock. */
+static gint category_of_locked(SiteCrawler *crawler, const gchar *url) {
+    gchar *path = path_of_url(url);
+    gint category;
+    if (strstr(path, "/inbox") != NULL || strstr(path, "/message") != NULL) {
+        category = CAT_MESSAGES;
+    } else if (strstr(path, "/notification") != NULL) {
+        category = CAT_NOTIFICATIONS;
+    } else if (strstr(path, "to_do") != NULL || strstr(path, "todo") != NULL) {
+        category = CAT_TODO;
+    } else if (strstr(path, "calendar") != NULL) {
+        category = CAT_CALENDAR;
+    } else if (strstr(path, "/files/") != NULL || strstr(path, "/uploads/") != NULL
+               || strstr(path, "/download") != NULL || strstr(path, "/documents/") != NULL) {
+        category = CAT_FILES;
+    } else if (strstr(path, "/student_") != NULL || strstr(path, "/course") != NULL
+               || strstr(path, "dashboard") != NULL) {
+        category = is_finished_course_locked(crawler, url) ? CAT_FINISHED : CAT_ENROLLED;
+    } else {
+        category = CAT_OTHER;
+    }
+    g_free(path);
+    return category;
+}
+
+static gint category_of(SiteCrawler *crawler, const gchar *url) {
+    g_mutex_lock(&crawler->lock);
+    gint category = category_of_locked(crawler, url);
+    g_mutex_unlock(&crawler->lock);
+    return category;
+}
+
+/* Eviction weight: lower values are deleted first when the store is full. */
+static gint keep_class_of(gint category) {
+    switch (category) {
+    case CAT_ENROLLED:
+        return 7;
+    case CAT_MESSAGES:
+        return 6;
+    case CAT_NOTIFICATIONS:
+        return 5;
+    case CAT_TODO:
+        return 4;
+    case CAT_CALENDAR:
+        return 3;
+    case CAT_FILES:
+        return 2;
+    case CAT_FINISHED:
+        return 0;
+    default:
+        return 1;
+    }
+}
+
+static gboolean should_cache_category(gint category, const gchar *mime,
+                                      const CrawlConfig *config) {
+    if (strstr(mime, "html") != NULL || strstr(mime, "xml") != NULL
+        || strstr(mime, "json") != NULL) {
+        switch (category) {
+        case CAT_ENROLLED:
+            return config->enrolled;
+        case CAT_FINISHED:
+            return config->finished;
+        case CAT_MESSAGES:
+            return config->messages;
+        case CAT_NOTIFICATIONS:
+            return config->notifications;
+        case CAT_TODO:
+            return config->todo;
+        case CAT_CALENDAR:
+            return config->calendar;
+        case CAT_FILES:
+            return config->files;
+        default:
+            return config->other_pages;
+        }
+    }
+    if (g_str_has_prefix(mime, "image/")) {
+        return config->images;
+    }
+    if (strstr(mime, "css") != NULL || strstr(mime, "font") != NULL
+        || strstr(mime, "woff") != NULL) {
+        return config->styles;
+    }
+    if (strstr(mime, "javascript") != NULL) {
+        return config->scripts;
+    }
+    if (g_str_has_prefix(mime, "video/")) {
+        return config->video;
+    }
+    if (strstr(mime, "pdf") != NULL) {
+        return config->pdf;
+    }
+    if (g_str_has_prefix(mime, "audio/")) {
+        return config->audio;
+    }
+    return config->docs;
+}
+
+/* ----------------------------------------------------------- queue/seen */
+
+/* Caller holds the lock. */
+static void enqueue_locked(SiteCrawler *crawler, const gchar *raw_url) {
+    gchar *url = strip_fragment(raw_url);
+    if (!g_str_has_prefix(url, "http://") && !g_str_has_prefix(url, "https://")) {
+        g_free(url);
+        return;
+    }
+    GUri *uri = g_uri_parse(url, G_URI_FLAGS_PARSE_RELAXED, NULL);
+    if (uri == NULL) {
+        g_free(url);
+        return;
+    }
+    const gchar *host = g_uri_get_host(uri);
+    if (host == NULL) {
+        g_uri_unref(uri);
+        g_free(url);
+        return;
+    }
+    gchar *host_lower = g_ascii_strdown(host, -1);
+    gboolean allowed = strcmp(host_lower, "elms.sti.edu") == 0
+                       || g_str_has_suffix(host_lower, ".sti.edu");
+    g_free(host_lower);
+    if (!allowed) {
+        g_uri_unref(uri);
+        g_free(url);
+        return;
+    }
+    const gchar *path = g_uri_get_path(uri);
+    gchar *path_lower = g_ascii_strdown(path != NULL ? path : "", -1);
+    gboolean blocked = strstr(path_lower, "log_out") != NULL
+                       || strstr(path_lower, "logout") != NULL
+                       || strstr(path_lower, "sign_out") != NULL
+                       || strstr(path_lower, "/delete") != NULL
+                       || strstr(path_lower, "/auth/") != NULL;
+    g_free(path_lower);
+    g_uri_unref(uri);
+    gchar *url_lower = g_ascii_strdown(url, -1);
+    if (strstr(url_lower, "select_language") != NULL
+        || strstr(url_lower, "/account/configure") != NULL) {
+        blocked = TRUE;
+    }
+    g_free(url_lower);
+    if (blocked) {
+        g_free(url);
+        return;
+    }
+    if (g_hash_table_size(crawler->seen) >= CRAWL_MAX_SEEN) {
+        g_free(url);
+        return;
+    }
+    gchar *canonical = canonicalize_url(url);
+    guint64 *key = g_new(guint64, 1);
+    *key = hash64(canonical);
+    g_free(canonical);
+    if (!g_hash_table_add(crawler->seen, key)) {
+        g_free(key);
+        g_free(url);
+        return;
+    }
+    CrawlTask task = {
+        .url = url,
+        .priority = category_of_locked(crawler, url),
+        .seq = ++crawler->sequence,
+    };
+    task_heap_push(&crawler->queue, task);
+    g_cond_broadcast(&crawler->cond);
+}
+
+/* ------------------------------------------------------------- extraction */
+
+static void extract_links(SiteCrawler *crawler, GRegex *pattern, const gchar *text,
+                          const gchar *base) {
+    GMatchInfo *info = NULL;
+    g_regex_match(pattern, text, 0, &info);
+    while (g_match_info_matches(info)) {
+        gchar *reference = g_match_info_fetch(info, 1);
+        if (reference != NULL) {
+            gchar *resolved = resolve_url(base, reference);
+            if (resolved != NULL) {
+                g_mutex_lock(&crawler->lock);
+                enqueue_locked(crawler, resolved);
+                g_mutex_unlock(&crawler->lock);
+                g_free(resolved);
+            }
+            g_free(reference);
+        }
+        g_match_info_next(info, NULL);
+    }
+    g_match_info_free(info);
+}
+
+/* Learns finished-course ids from the user's "Completed" page. */
+static void learn_completed_courses(SiteCrawler *crawler, const gchar *url,
+                                    const gchar *html) {
+    gchar *path = path_of_url(url);
+    gboolean is_completed_page = strstr(path, "/user/completed/") != NULL;
+    g_free(path);
+    if (!is_completed_page) {
+        return;
+    }
+    /* Match outside the lock: the page can be large. */
+    GPtrArray *ids = g_ptr_array_new_with_free_func(g_free);
+    GMatchInfo *info = NULL;
+    g_regex_match(crawler->completed_course_id, html, 0, &info);
+    while (g_match_info_matches(info)) {
+        gchar *id = g_match_info_fetch(info, 1);
+        if (id != NULL) {
+            g_ptr_array_add(ids, id);
+        }
+        g_match_info_next(info, NULL);
+    }
+    g_match_info_free(info);
+    g_mutex_lock(&crawler->lock);
+    gint before = (gint)g_hash_table_size(crawler->completed_ids);
+    for (guint i = 0; i < ids->len; i++) {
+        g_hash_table_add(crawler->completed_ids,
+                         g_strdup(g_ptr_array_index(ids, i)));
+    }
+    gint after = (gint)g_hash_table_size(crawler->completed_ids);
+    g_mutex_unlock(&crawler->lock);
+    g_ptr_array_free(ids, TRUE);
+    if (after != before) {
+        debug_log_d("learned completed course ids: %d", after);
+    }
+}
+
+/* --------------------------------------------------------------- fetching */
+
+typedef struct {
+    GBytes *data;
+    gchar *mime;
+    gboolean rate_limited;
+    gchar *stop_reason;
+} FetchResult;
+
+static FetchResult fetch_url(SiteCrawler *crawler, SoupSession *session,
+                             const gchar *url) {
+    FetchResult result = {0};
+    SoupMessage *message = soup_message_new("GET", url);
+    if (message == NULL) {
+        debug_log_w("bad url %s", url);
+        return result;
+    }
+    SoupMessageHeaders *request_headers = soup_message_get_request_headers(message);
+    soup_message_headers_append(request_headers, "User-Agent", crawler->user_agent);
+    if (crawler->cookie_provider != NULL) {
+        gchar *cookie = crawler->cookie_provider(url, crawler->cookie_data);
+        if (cookie != NULL && *cookie != '\0') {
+            soup_message_headers_append(request_headers, "Cookie", cookie);
+        }
+        g_free(cookie);
+    }
+
+    GError *error = NULL;
+    GBytes *bytes = soup_session_send_and_read(session, message, NULL, &error);
+    guint status = soup_message_get_status(message);
+    GUri *final_uri = soup_message_get_uri(message);
+    gchar *final_url = final_uri != NULL ? g_uri_to_string(final_uri) : g_strdup(url);
+
+    if (final_url != NULL
+        && (strstr(final_url, "login.microsoftonline") != NULL
+            || strstr(final_url, "/log_in") != NULL)) {
+        debug_log_w("session expired at %s", final_url);
+        result.stop_reason = g_strdup("Session expired - log in again");
+    } else if (error != NULL) {
+        debug_log_w("fetch error %s: %s", url, error->message);
+    } else if (status == 429 || status == SOUP_STATUS_SERVICE_UNAVAILABLE) {
+        debug_log_w("rate limited (%u) %s", status, url);
+        result.rate_limited = TRUE;
+    } else if (status != SOUP_STATUS_OK) {
+        debug_log_d("%u %s", status, url);
+    } else if (bytes != NULL) {
+        const gchar *content_type = soup_message_headers_get_content_type(
+            soup_message_get_response_headers(message), NULL);
+        gchar *mime = content_type != NULL ? g_ascii_strdown(content_type, -1)
+                                          : guess_mime(url);
+        CrawlConfig config;
+        crawl_config_from_settings(&config);
+        gsize length = g_bytes_get_size(bytes);
+        if (!should_cache_category(category_of(crawler, url), mime, &config)) {
+            debug_log_d("skip type %s %s", mime, url);
+            g_free(mime);
+        } else if (!config.large_files && (gint64)length > CRAWL_LARGE_FILE_BYTES) {
+            debug_log_d("skip large (%" G_GSIZE_FORMAT "B) %s", length, url);
+            g_free(mime);
+        } else {
+            result.data = g_bytes_ref(bytes);
+            result.mime = mime;
+            debug_log_d("200 %s %" G_GSIZE_FORMAT "B %s", mime, length, url);
+        }
+    }
+
+    if (bytes != NULL) {
+        g_bytes_unref(bytes);
+    }
+    if (error != NULL) {
+        g_error_free(error);
+    }
+    g_free(final_url);
+    g_object_unref(message);
+    return result;
+}
+
+/* --------------------------------------------------------------- workers */
+
+static void report_progress(SiteCrawler *crawler, gboolean paused, const gchar *note) {
+    if (crawler->listener.on_progress == NULL) {
+        return;
+    }
+    gint64 now = g_get_monotonic_time();
+    gint cached;
+    gint queued;
+    gboolean skip = FALSE;
+    g_mutex_lock(&crawler->lock);
+    cached = crawler->cached;
+    queued = (gint)crawler->queue.size;
+    if (!paused && !crawler->last_report_paused
+        && now - crawler->last_report_us < G_TIME_SPAN_SECOND
+        && cached - crawler->last_report_cached < 5) {
+        skip = TRUE;
+    }
+    if (!skip) {
+        crawler->last_report_us = now;
+        crawler->last_report_cached = cached;
+        crawler->last_report_paused = paused;
+    }
+    g_mutex_unlock(&crawler->lock);
+    if (!skip) {
+        crawler->listener.on_progress(cached, queued, paused, note,
+                                      crawler->listener.user_data);
+    }
+}
+
+/* Pops the best task. Increments in_flight under the same lock so two
+ * workers cannot both decide the queue is drained while a fetch is pending. */
+static gboolean take_task(SiteCrawler *crawler, CrawlTask *out) {
+    g_mutex_lock(&crawler->lock);
+    for (;;) {
+        if (!crawler->running) {
+            g_mutex_unlock(&crawler->lock);
+            return FALSE;
+        }
+        if (crawler->queue.size > 0) {
+            task_heap_pop(&crawler->queue, out);
+            crawler->in_flight++;
+            g_mutex_unlock(&crawler->lock);
+            return TRUE;
+        }
+        if (crawler->in_flight == 0) {
+            g_mutex_unlock(&crawler->lock);
+            return FALSE;
+        }
+        gint64 deadline = g_get_monotonic_time() + CRAWL_POLL_MS * G_TIME_SPAN_MILLISECOND;
+        g_cond_wait_until(&crawler->cond, &crawler->lock, deadline);
+    }
+}
+
+static void finish_task(SiteCrawler *crawler) {
+    g_mutex_lock(&crawler->lock);
+    crawler->in_flight--;
+    crawler->processed++;
+    gboolean log_snapshot = crawler->processed % 25 == 0;
+    gchar *next_url = NULL;
+    gsize queue_size = crawler->queue.size;
+    if (log_snapshot && queue_size > 0) {
+        next_url = g_strdup(crawler->queue.items[0].url);
+    }
+    g_cond_broadcast(&crawler->cond);
+    g_mutex_unlock(&crawler->lock);
+    if (log_snapshot) {
+        debug_log_d("queue %" G_GSIZE_FORMAT "%s%s", queue_size,
+                    next_url != NULL ? " next=" : " (empty)",
+                    next_url != NULL ? next_url : "");
+    }
+    g_free(next_url);
+}
+
+static void requeue_task(SiteCrawler *crawler, const CrawlTask *task) {
+    g_mutex_lock(&crawler->lock);
+    CrawlTask copy = {.url = g_strdup(task->url), .priority = task->priority,
+                      .seq = task->seq};
+    task_heap_push(&crawler->queue, copy);
+    g_cond_broadcast(&crawler->cond);
+    g_mutex_unlock(&crawler->lock);
+}
+
+static void walk_cached(SiteCrawler *crawler, const gchar *url) {
+    gchar *mime = offline_store_mime_of(crawler->store, url);
+    if (mime == NULL || (!is_markup(mime) && strstr(mime, "css") == NULL)) {
+        g_free(mime);
+        return;
+    }
+    GBytes *data = offline_store_read(crawler->store, url);
+    if (data == NULL) {
+        g_free(mime);
+        return;
+    }
+    gchar *text = bytes_to_utf8(data);
+    if (is_markup(mime)) {
+        learn_completed_courses(crawler, url, text);
+        extract_links(crawler, crawler->link_pattern, text, url);
+    }
+    if (strstr(mime, "css") != NULL) {
+        extract_links(crawler, crawler->css_url_pattern, text, url);
+    }
+    g_free(text);
+    g_bytes_unref(data);
+    g_free(mime);
+}
+
+static void process_task(SiteCrawler *crawler, SoupSession *session,
+                         const CrawlTask *task) {
+    g_mutex_lock(&crawler->lock);
+    gboolean page_limit = crawler->cached >= CRAWL_MAX_PAGES;
+    if (page_limit) {
+        crawler->running = FALSE;
+        g_cond_broadcast(&crawler->cond);
+    }
+    g_mutex_unlock(&crawler->lock);
+    if (page_limit) {
+        return;
+    }
+
+    /* Already cached: still walk its links so a resumed crawl does not miss
+     * pages reachable only through cached pages. */
+    if (offline_store_has(crawler->store, task->url)) {
+        walk_cached(crawler, task->url);
+        return;
+    }
+
+    if (crawler->require_wifi && !site_has_wifi_or_wired()) {
+        requeue_task(crawler, task);
+        report_progress(crawler, TRUE, "Paused - waiting for Wi-Fi");
+        crawler_sleep(crawler, CRAWL_PAUSE_POLL_MS);
+        return;
+    }
+    if (!site_has_internet()) {
+        requeue_task(crawler, task);
+        report_progress(crawler, TRUE, "Paused - waiting for connection");
+        crawler_sleep(crawler, CRAWL_PAUSE_POLL_MS);
+        return;
+    }
+    report_progress(crawler, FALSE, NULL);
+
+    FetchResult result = fetch_url(crawler, session, task->url);
+    if (result.stop_reason != NULL) {
+        g_mutex_lock(&crawler->lock);
+        if (crawler->stop_reason == NULL) {
+            crawler->stop_reason = g_strdup(result.stop_reason);
+        }
+        crawler->running = FALSE;
+        g_cond_broadcast(&crawler->cond);
+        g_mutex_unlock(&crawler->lock);
+        g_free(result.stop_reason);
+        return;
+    }
+    if (result.rate_limited) {
+        requeue_task(crawler, task);
+        debug_log_w("backing off 30s after rate limit");
+        crawler_sleep(crawler, CRAWL_BACKOFF_MS);
+        return;
+    }
+    if (result.data != NULL) {
+        if (offline_store_put(crawler->store, task->url, result.mime, result.data,
+                              keep_class_of(task->priority))) {
+            g_mutex_lock(&crawler->lock);
+            crawler->cached++;
+            g_mutex_unlock(&crawler->lock);
+            gchar *text = bytes_to_utf8(result.data);
+            if (is_markup(result.mime)) {
+                learn_completed_courses(crawler, task->url, text);
+                extract_links(crawler, crawler->link_pattern, text, task->url);
+            } else if (strstr(result.mime, "css") != NULL) {
+                extract_links(crawler, crawler->css_url_pattern, text, task->url);
+            }
+            g_free(text);
+        }
+        g_bytes_unref(result.data);
+        g_free(result.mime);
+    }
+    crawler_sleep(crawler, CRAWL_DELAY_MS);
+}
+
+static void finish_crawl(SiteCrawler *crawler) {
+    g_mutex_lock(&crawler->lock);
+    crawler->running = FALSE;
+    gchar *reason;
+    if (crawler->stop_reason != NULL) {
+        reason = g_strdup(crawler->stop_reason);
+    } else if (crawler->queue.size == 0 && crawler->in_flight == 0) {
+        reason = g_strdup("Finished");
+    } else if (crawler->cached >= CRAWL_MAX_PAGES) {
+        reason = g_strdup("Page limit reached");
+    } else {
+        reason = g_strdup("Stopped");
+    }
+    gint total = crawler->cached;
+    gsize queue_size = crawler->queue.size;
+    gsize seen_size = g_hash_table_size(crawler->seen);
+    g_mutex_unlock(&crawler->lock);
+    debug_log_d("crawl end: %s cached=%d queue=%" G_GSIZE_FORMAT " seen=%" G_GSIZE_FORMAT,
+                reason, total, queue_size, seen_size);
+    if (crawler->listener.on_finished != NULL) {
+        crawler->listener.on_finished(reason, total, crawler->listener.user_data);
+    }
+    g_free(reason);
+}
+
+static void worker_done(SiteCrawler *crawler) {
+    g_mutex_lock(&crawler->lock);
+    crawler->workers_left--;
+    gboolean last = crawler->workers_left <= 0;
+    if (last) {
+        g_cond_broadcast(&crawler->cond);
+    }
+    g_mutex_unlock(&crawler->lock);
+    if (last) {
+        finish_crawl(crawler);
+        site_crawler_unref(crawler); /* the run's reference */
+    }
+}
+
+static gpointer crawler_worker(gpointer data) {
+    SiteCrawler *crawler = data;
+    SoupSession *session = soup_session_new();
+    soup_session_set_timeout(session, 30);
+    /* The WebKit cookie header is added by hand; avoid a second jar. */
+    soup_session_remove_feature_by_type(session, SOUP_TYPE_COOKIE_JAR);
+
+    while (crawler_running(crawler)) {
+        CrawlTask task;
+        if (!take_task(crawler, &task)) {
+            break;
+        }
+        process_task(crawler, session, &task);
+        g_free(task.url);
+        finish_task(crawler);
+    }
+
+    g_object_unref(session);
+    worker_done(crawler);
+    return NULL;
+}
+
+void site_crawler_start(SiteCrawler *crawler) {
+    g_mutex_lock(&crawler->lock);
+    if (crawler->running) {
+        g_mutex_unlock(&crawler->lock);
+        return;
+    }
+    crawler->running = TRUE;
+    crawler->workers_left = crawler->worker_count;
+    enqueue_locked(crawler, crawler->start_url);
+    CrawlConfig config;
+    crawl_config_from_settings(&config);
+    debug_log_d("crawl start seed=%s workers=%d%s", crawler->start_url,
+                crawler->worker_count, crawler->require_wifi ? " wifi-only" : "");
+    debug_log_d("types: enrolled=%d finished=%d messages=%d notifications=%d todo=%d "
+                "calendar=%d files=%d other=%d images=%d styles=%d scripts=%d docs=%d "
+                "pdf=%d video=%d audio=%d large=%d",
+                config.enrolled, config.finished, config.messages, config.notifications,
+                config.todo, config.calendar, config.files, config.other_pages,
+                config.images, config.styles, config.scripts, config.docs, config.pdf,
+                config.video, config.audio, config.large_files);
+    g_mutex_unlock(&crawler->lock);
+
+    for (gint i = 0; i < crawler->worker_count; i++) {
+        site_crawler_ref(crawler);
+        GThread *thread = g_thread_new("site-crawler", crawler_worker, crawler);
+        g_thread_unref(thread);
+    }
+}
+
+void site_crawler_prune_queue(SiteCrawler *crawler) {
+    if (crawler == NULL) {
+        return;
+    }
+    CrawlConfig config;
+    crawl_config_from_settings(&config);
+    g_mutex_lock(&crawler->lock);
+    if (!crawler->running) {
+        g_mutex_unlock(&crawler->lock);
+        return;
+    }
+    TaskHeap kept = {0};
+    gint kept_count = 0;
+    for (gsize i = 0; i < crawler->queue.size; i++) {
+        CrawlTask *task = &crawler->queue.items[i];
+        gchar *mime = guess_mime(task->url);
+        gboolean keep = should_cache_category(category_of_locked(crawler, task->url),
+                                              mime, &config);
+        g_free(mime);
+        if (keep) {
+            task_heap_push(&kept, *task);
+            kept_count++;
+        } else {
+            g_free(task->url);
+        }
+    }
+    g_free(crawler->queue.items);
+    crawler->queue = kept;
+    g_cond_broadcast(&crawler->cond);
+    g_mutex_unlock(&crawler->lock);
+    debug_log_d("pruned queue, %d kept", kept_count);
+}

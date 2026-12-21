@@ -1,0 +1,31 @@
+/*
+ * STI eLMS Cache - Linux
+ *
+ * Disk store for crawled pages/assets plus a small TSV index:
+ *   url \t file \t mime \t time \t size \t keepClass
+ * File names are the SHA1 of the URL. Thread-safe: the crawler writes from
+ * worker threads while the UI reads.
+ */
+#ifndef STI_OFFLINE_STORE_H
+#define STI_OFFLINE_STORE_H
+
+#include <glib.h>
+
+typedef struct OfflineStore OfflineStore;
+
+OfflineStore *offline_store_new(const gchar *base_dir, gint64 limit_bytes);
+void offline_store_free(OfflineStore *store);
+
+gint64 offline_store_limit(OfflineStore *store);
+void offline_store_set_limit(OfflineStore *store, gint64 limit_bytes);
+
+gboolean offline_store_has(OfflineStore *store, const gchar *url);
+gint offline_store_count(OfflineStore *store);
+gint64 offline_store_bytes(OfflineStore *store);
+gchar *offline_store_mime_of(OfflineStore *store, const gchar *url);
+GBytes *offline_store_read(OfflineStore *store, const gchar *url);
+gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *mime,
+                           GBytes *data, gint keep_class);
+void offline_store_clear(OfflineStore *store);
+
+#endif
