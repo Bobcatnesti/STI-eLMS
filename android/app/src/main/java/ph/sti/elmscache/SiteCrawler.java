@@ -614,6 +614,11 @@ class SiteCrawler {
         if (!url.startsWith("http://") && !url.startsWith("https://")) {
             return;
         }
+        String lower = url.toLowerCase(Locale.US);
+        // Redirect helpers: they just bounce to a target that is crawled anyway.
+        if (lower.contains("select_language") || lower.contains("/account/configure")) {
+            return;
+        }
         URI uri;
         try {
             uri = new URI(url);
@@ -636,8 +641,37 @@ class SiteCrawler {
         if (seen.size() >= MAX_SEEN) {
             return;
         }
-        if (seen.add(url)) {
+        if (seen.add(canonicalize(url))) {
             queue.add(newTask(url));
+        }
+    }
+
+    /**
+     * Dedup key: same page reached through cosmetic or per-section variants
+     * counts once (e.g. student_lesson/show/N?lesson_id=X&section_id=Y).
+     */
+    private static String canonicalize(String url) {
+        try {
+            URI uri = new URI(url);
+            String query = uri.getQuery();
+            if (query == null) {
+                return url;
+            }
+            StringBuilder kept = new StringBuilder();
+            for (String part : query.split("&")) {
+                String name = part.split("=")[0].toLowerCase(Locale.US);
+                if (name.equals("excalibur-click") || name.equals("section_id")) {
+                    continue;
+                }
+                if (kept.length() > 0) {
+                    kept.append('&');
+                }
+                kept.append(part);
+            }
+            return new URI(uri.getScheme(), uri.getAuthority(), uri.getPath(),
+                    kept.length() == 0 ? null : kept.toString(), null).toString();
+        } catch (Exception e) {
+            return url;
         }
     }
 
