@@ -527,7 +527,6 @@ public class MainActivity extends Activity {
         menu.add(Menu.NONE, 5, 4, "Clear cache");
         menu.add(Menu.NONE, 7, 6, "Cache site");
         menu.add(Menu.NONE, 8, 7, "Stop caching");
-        menu.add(Menu.NONE, 9, 8, "Clear offline cache");
         menu.add(Menu.NONE, 10, 9, "Auto-crawl").setCheckable(true);
         menu.add(Menu.NONE, 14, 10, "Wi-Fi Cache only").setCheckable(true);
         menu.add(Menu.NONE, 11, 10, "Hide menu button");
@@ -600,6 +599,7 @@ public class MainActivity extends Activity {
             }
             case 5:
                 webView.clearCache(true);
+                offlineStore.clear();
                 Toast.makeText(this, "Cache cleared", Toast.LENGTH_SHORT).show();
                 return true;
             case 7:
@@ -609,10 +609,6 @@ public class MainActivity extends Activity {
                 if (crawler != null) {
                     crawler.stop();
                 }
-                return true;
-            case 9:
-                offlineStore.clear();
-                Toast.makeText(this, "Offline cache cleared", Toast.LENGTH_SHORT).show();
                 return true;
             case 10: {
                 boolean value = !prefs.getBoolean("auto_crawl", true);
