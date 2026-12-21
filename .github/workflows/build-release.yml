@@ -210,12 +210,13 @@ jobs:
           body: |
             Automatic build of `${{ github.sha }}` on `${{ github.ref_name }}`.
 
-            | Architecture | Windows | Linux | Android | iOS |
-            | --- | --- | --- | --- | --- |
-            | x86-64 (64-bit) | [Installer](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64.msi) · [ZIP](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64.zip) | [Installer](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-amd64.deb) · [Binary](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-x86_64) | [Installer](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) · [Debug](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-debug.apk) | [Installer](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-unsigned.ipa) · [Simulator](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-simulator.zip) |
-            | ARM64 (ARM64) | - | - | [Installer](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) | - |
-            | ARMv7 (32-bit) | - | - | [Installer](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) | - |
-            | macOS (Apple Silicon) | - | - | - | [DMG](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-macos.dmg) |
+            | Platform | Architecture | Installer | Other |
+            | --- | --- | --- | --- |
+            | Windows | x86-64 | [MSI](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64.msi) | [ZIP](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64.zip) |
+            | Linux | x86-64 | [DEB](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-amd64.deb) | [Binary](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-x86_64) |
+            | Android | universal (ARMv7/ARM64/x86) | [APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) | [Debug APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-debug.apk) |
+            | iOS | arm64 | [IPA](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-unsigned.ipa) | [Simulator](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-simulator.zip) |
+            | macOS | Apple Silicon | [DMG](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-macos.dmg) | - |
 
             **Notes**
             - **Android**: Android 5.0+; the APK has no native code, so one universal APK covers ARMv7/ARM64/x86. Allow "install unknown apps".
