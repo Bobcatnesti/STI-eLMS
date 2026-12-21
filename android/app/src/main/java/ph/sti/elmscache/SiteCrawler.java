@@ -96,6 +96,7 @@ class SiteCrawler {
     private static final Pattern COMPLETED_COURSE_ID = Pattern.compile(
             "href=\"[^\"]*(?:course|classes|lesson)[^\"]*?(\\d{5,})\"",
             Pattern.CASE_INSENSITIVE);
+    private static final Pattern URL_ID = Pattern.compile("(\\d{5,})");
 
     /** Queue entry ordered by category, then by discovery order. */
     private static final class Task implements Comparable<Task> {
@@ -474,7 +475,8 @@ class SiteCrawler {
                 return result;
             }
             try (InputStream in = openStream(connection)) {
-                byte[] data = readAll(in, config.largeFiles ? Long.MAX_VALUE : LARGE_FILE_BYTES);
+                int hint = length > 0 ? (int) Math.min(length, 8L * 1024 * 1024) : 8192;
+                byte[] data = readAll(in, config.largeFiles ? Long.MAX_VALUE : LARGE_FILE_BYTES, hint);
                 if (data != null) {
                     result.mime = mime;
                     result.data = data;
@@ -543,8 +545,8 @@ class SiteCrawler {
         return raw;
     }
 
-    private byte[] readAll(InputStream in, long limit) throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
+    private byte[] readAll(InputStream in, long limit, int initialCapacity) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(initialCapacity);
         byte[] buffer = new byte[16 * 1024];
         long total = 0;
         int read;
@@ -601,11 +603,10 @@ class SiteCrawler {
         if (completedIds.isEmpty()) {
             return false;
         }
-        synchronized (completedIds) {
-            for (String id : completedIds) {
-                if (url.contains(id)) {
-                    return true;
-                }
+        Matcher ids = URL_ID.matcher(url);
+        while (ids.find()) {
+            if (completedIds.contains(ids.group(1))) {
+                return true;
             }
         }
         return false;
@@ -738,7 +739,20 @@ class SiteCrawler {
         return hash >= 0 ? url.substring(0, hash) : url;
     }
 
+    private long lastReportMs;
+    private int lastReportCached = -1;
+    private boolean lastReportPaused;
+
     private void report(int cached, int queued, boolean paused, String note) {
+        long now = System.currentTimeMillis();
+        // Throttle main-thread posts: at most 1/s unless something changed a lot.
+        if (!paused && !lastReportPaused && now - lastReportMs < 1000
+                && cached - lastReportCached < 5) {
+            return;
+        }
+        lastReportMs = now;
+        lastReportCached = cached;
+        lastReportPaused = paused;
         main.post(() -> listener.onProgress(cached, queued, paused, note));
     }
 

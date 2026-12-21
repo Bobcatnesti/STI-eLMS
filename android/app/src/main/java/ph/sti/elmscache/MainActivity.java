@@ -76,6 +76,7 @@ public class MainActivity extends Activity {
     private long lastNotifMs;
     private String lastNotifText;
     private long crawlStartMs;
+    private long lastFlushMs;
     private TextView menuButton;
     private View edgeHandle;
     private Runnable fadeMenuButton;
@@ -229,6 +230,11 @@ public class MainActivity extends Activity {
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         s.setSupportMultipleWindows(true);
         s.setJavaScriptCanOpenWindowsAutomatically(true);
+        s.setMediaPlaybackRequiresUserGesture(true);
+        // Cheaper compositing: no overscroll glow, no scrollbars.
+        webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        webView.setVerticalScrollBarEnabled(false);
+        webView.setHorizontalScrollBarEnabled(false);
         // Lean + secure: no file/content access, no geolocation, no form saving.
         s.setAllowFileAccess(false);
         s.setAllowContentAccess(false);
@@ -280,7 +286,7 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 progress.setVisibility(View.GONE);
-                CookieManager.getInstance().flush();
+                flushCookiesIfDue();
                 if (!autoCrawlStarted && url != null && url.contains("user_dashboard")
                         && prefs.getBoolean("auto_crawl", true)
                         && SiteCrawler.isBatteryOk(MainActivity.this)) {
@@ -501,6 +507,14 @@ public class MainActivity extends Activity {
         });
         layout.addView(retry);
         return layout;
+    }
+
+    private void flushCookiesIfDue() {
+        long now = System.currentTimeMillis();
+        if (now - lastFlushMs >= 30000) {
+            lastFlushMs = now;
+            CookieManager.getInstance().flush();
+        }
     }
 
     private int dp(int value) {

@@ -12,7 +12,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintWriter;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -200,29 +202,25 @@ class OfflineStore {
     }
 
     private boolean evictIfNeeded() {
-        boolean evicted = false;
-        while (totalSize > maxTotalBytes && !index.isEmpty()) {
-            String victimUrl = null;
-            Entry victim = null;
-            for (Map.Entry<String, Entry> candidate : index.entrySet()) {
-                Entry entry = candidate.getValue();
-                // Lowest keep class first, oldest within the same class.
-                if (victim == null || entry.keepClass < victim.keepClass
-                        || (entry.keepClass == victim.keepClass && entry.time < victim.time)) {
-                    victim = entry;
-                    victimUrl = candidate.getKey();
-                }
-            }
-            if (victimUrl == null) {
+        if (totalSize <= maxTotalBytes) {
+            return false;
+        }
+        // One sorted pass instead of a full scan per deleted file.
+        List<Map.Entry<String, Entry>> candidates = new ArrayList<>(index.entrySet());
+        candidates.sort((a, b) -> {
+            int byClass = Integer.compare(a.getValue().keepClass, b.getValue().keepClass);
+            return byClass != 0 ? byClass : Long.compare(a.getValue().time, b.getValue().time);
+        });
+        for (Map.Entry<String, Entry> candidate : candidates) {
+            if (totalSize <= maxTotalBytes) {
                 break;
             }
-            index.remove(victimUrl);
+            index.remove(candidate.getKey());
             //noinspection ResultOfMethodCallIgnored
-            new File(dir, victim.file).delete();
-            totalSize -= victim.size;
-            evicted = true;
+            new File(dir, candidate.getValue().file).delete();
+            totalSize -= candidate.getValue().size;
         }
-        return evicted;
+        return true;
     }
 
     private void appendIndex(String url) {
