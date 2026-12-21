@@ -300,6 +300,17 @@ public sealed class MainForm : Form
             ShowStatus("No internet connection");
             return;
         }
+        // Never crawl the anonymous portal: require an eLMS session first.
+        string loginCheck = await _webView.CoreWebView2.ExecuteScriptAsync(
+            "document.querySelector('a[href=\"/log_in/form\"]') ? 'loggedout' : 'loggedin'");
+        if (loginCheck.Contains("loggedout"))
+        {
+            ShowStatus("Log in to eLMS first");
+            MessageBox.Show(this,
+                "Log in to eLMS first - caching only runs while logged in.",
+                "STI eLMS", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
         _crawlStarting = true;
         try
         {

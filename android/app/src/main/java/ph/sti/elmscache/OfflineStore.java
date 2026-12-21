@@ -13,6 +13,7 @@ import java.io.InputStream;
 import java.io.PrintWriter;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -295,7 +296,8 @@ class OfflineStore {
         }
         // One sorted pass instead of a full scan per deleted file.
         List<Map.Entry<String, Entry>> candidates = new ArrayList<>(index.entrySet());
-        candidates.sort((a, b) -> {
+        // Collections.sort (API 1) instead of List#sort (API 24).
+        Collections.sort(candidates, (a, b) -> {
             int byClass = Integer.compare(a.getValue().keepClass, b.getValue().keepClass);
             return byClass != 0 ? byClass : Long.compare(a.getValue().time, b.getValue().time);
         });

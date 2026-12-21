@@ -286,7 +286,13 @@ class SiteCrawler {
         // Best effort: removeIf reaches every element already in the queue
         // without draining it, so workers polling concurrently can never be
         // starved by a prune that empties the queue and re-adds it later.
-        queue.removeIf(task -> !shouldCache(task.url, guessMime(task.url), config));
+        // Iterator loop (API 1) instead of Collection#removeIf (API 24).
+        for (java.util.Iterator<Task> it = queue.iterator(); it.hasNext(); ) {
+            Task task = it.next();
+            if (!shouldCache(task.url, guessMime(task.url), config)) {
+                it.remove();
+            }
+        }
         DebugLog.d("pruned queue, " + queue.size() + " left");
     }
 

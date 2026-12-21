@@ -832,21 +832,32 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "No internet connection", Toast.LENGTH_SHORT).show();
             return;
         }
-        // Wi-Fi Cache only gates the automatic crawl; a manual start is consent.
-        boolean requireWifi = !manual && prefs.getBoolean("wifi_only", true);
-        requestNotificationPermissionIfNeeded();
-        String startUrl = webView.getUrl() != null ? webView.getUrl() : HOME_URL;
-        DebugLog.d("begin crawl seed=" + startUrl + " requireWifi=" + requireWifi);
-        DebugLog.d("settings: cache-first=" + prefs.getBoolean("cache_first", false)
-                + " data-saver=" + prefs.getBoolean("block_images", false)
-                + " wifi-only=" + prefs.getBoolean("wifi_only", true)
-                + " auto-crawl=" + prefs.getBoolean("auto_crawl", true)
-                + " limit=" + prefs.getInt("cache_limit_mb", 500) + "MB");
-        DebugLog.d("store before crawl: " + offlineStore.count() + " entries, "
-                + offlineStore.bytes() / (1024 * 1024) + " MB");
-        if (CrawlService.start(this, startUrl, requireWifi)) {
-            Toast.makeText(this, "Caching site", Toast.LENGTH_SHORT).show();
-        }
+        // Never crawl the anonymous portal: require an eLMS session first.
+        webView.evaluateJavascript(
+                "document.querySelector('a[href=\"/log_in/form\"]') ? 'loggedout' : 'loggedin'",
+                value -> {
+                    if (value != null && value.contains("loggedout")) {
+                        Toast.makeText(this,
+                                "Log in to eLMS first - caching only runs while logged in",
+                                Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    // Wi-Fi Cache only gates the automatic crawl; a manual start is consent.
+                    boolean requireWifi = !manual && prefs.getBoolean("wifi_only", true);
+                    requestNotificationPermissionIfNeeded();
+                    String startUrl = webView.getUrl() != null ? webView.getUrl() : HOME_URL;
+                    DebugLog.d("begin crawl seed=" + startUrl + " requireWifi=" + requireWifi);
+                    DebugLog.d("settings: cache-first=" + prefs.getBoolean("cache_first", false)
+                            + " data-saver=" + prefs.getBoolean("block_images", false)
+                            + " wifi-only=" + prefs.getBoolean("wifi_only", true)
+                            + " auto-crawl=" + prefs.getBoolean("auto_crawl", true)
+                            + " limit=" + prefs.getInt("cache_limit_mb", 500) + "MB");
+                    DebugLog.d("store before crawl: " + offlineStore.count() + " entries, "
+                            + offlineStore.bytes() / (1024 * 1024) + " MB");
+                    if (CrawlService.start(this, startUrl, requireWifi)) {
+                        Toast.makeText(this, "Caching site", Toast.LENGTH_SHORT).show();
+                    }
+                });
     }
 
     private static final int[] CACHE_IDS = {20, 27, 28, 29, 30, 31, 32, 33, 21, 22, 25, 23, 35, 24, 26, 34};
