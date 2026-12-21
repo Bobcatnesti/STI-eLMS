@@ -105,7 +105,7 @@ static void on_bar_response(GtkInfoBar *bar, gint response_id, gpointer user_dat
 static gboolean on_decide_destination(WebKitDownload *download,
                                       const gchar *suggested_filename,
                                       gpointer user_data) {
-    const gchar *downloads = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOADS);
+    const gchar *downloads = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
     gchar *dest = g_build_filename(downloads ? downloads : g_get_home_dir(),
                                   suggested_filename, NULL);
     webkit_download_set_destination(download, dest);
@@ -150,8 +150,8 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(context, "download-started",
                      G_CALLBACK(on_download_started), NULL);
 
-    WebKitWebViewConfiguration *config = webkit_web_view_configuration_new(context);
-    WebKitSettings *settings = webkit_settings_new();
+    WebKitWebView *view = WEBKIT_WEB_VIEW(webkit_web_view_new_with_context(context));
+    WebKitSettings *settings = webkit_web_view_get_settings(view);
     webkit_settings_set_enable_javascript(settings, TRUE);
     webkit_settings_set_enable_html5_local_storage(settings, TRUE);
     webkit_settings_set_enable_html5_database(settings, TRUE);
@@ -160,11 +160,8 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
     /* Less main-thread work on low-end devices. */
     webkit_settings_set_enable_smooth_scrolling(settings, FALSE);
     webkit_settings_set_media_playback_requires_user_gesture(settings, TRUE);
-    webkit_web_view_configuration_set_settings(config, settings);
-    g_object_unref(settings);
 
-    web_view = WEBKIT_WEB_VIEW(webkit_web_view_new_with_configuration(config));
-    g_object_unref(config);
+    web_view = view;
     g_object_unref(data_manager);
     g_object_unref(context);
 
