@@ -106,20 +106,25 @@ final class OfflineStore {
 
     /// Writes the cached bytes to a temp file with a usable extension so
     /// WKWebView can display it with `loadFileURL`. Tries the exact URL, then
-    /// the URL without its fragment.
+    /// the URL without its fragment. The previous preview of the same URL is
+    /// replaced, and the directory is capped, so previews do not pile up
+    /// during a session (A2-12). Disk I/O: call it off the main thread.
     func previewFileURL(for url: String) -> URL? {
         var candidates = [url]
         if let hash = url.firstIndex(of: "#") {
             candidates.append(String(url[..<hash]))
         }
+        let previewDir = Self.previewDirectory
+        try? FileManager.default.createDirectory(at: previewDir, withIntermediateDirectories: true)
         for candidate in candidates {
             guard let mime = mimeOf(candidate), let data = read(candidate) else { continue }
             let ext = Self.extensionFor(mime: mime, url: candidate)
-            let previewDir = Self.previewDirectory
-            try? FileManager.default.createDirectory(at: previewDir, withIntermediateDirectories: true)
-            let file = previewDir.appendingPathComponent(Self.sha1(candidate)).appendingPathExtension(ext)
+            let name = Self.sha1(candidate)
+            Self.removePreviewFiles(in: previewDir, named: name)
+            let file = previewDir.appendingPathComponent(name).appendingPathExtension(ext)
             do {
                 try data.write(to: file, options: .atomic)
+                Self.prunePreviewFiles(in: previewDir)
                 return file
             } catch {
                 return nil
@@ -157,7 +162,12 @@ final class OfflineStore {
             index[url] = entry
             totalSize += entry.size
             let evicted = evictIfNeeded()
-            appendIndex(url, entry)
+            // Only index entries that survived eviction: appending a line for
+            // an entry evicted in this same call would resurrect a file that
+            // no longer exists on the next load (A2-13).
+            if index[url] != nil {
+                appendIndex(url, entry)
+            }
             if evicted {
                 compactIndex()
             }
@@ -232,6 +242,36 @@ final class OfflineStore {
     /// the cache is cleared and once at launch, so they never pile up.
     func clearPreviewFiles() {
         try? FileManager.default.removeItem(at: Self.previewDirectory)
+    }
+
+    /// At most this many preview files are kept (A2-12).
+    private static let maxPreviewFiles = 32
+
+    /// Deletes every preview file of one URL (the extension can change when
+    /// the MIME type changes, so match the SHA1 base name, not the full name).
+    private static func removePreviewFiles(in dir: URL, named name: String) {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: nil) else { return }
+        for file in files where file.deletingPathExtension().lastPathComponent == name {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    /// Keeps only the newest `maxPreviewFiles` previews.
+    private static func prunePreviewFiles(in dir: URL) {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: [.contentModificationDateKey]),
+            files.count > maxPreviewFiles else { return }
+        let sorted = files.sorted { a, b in
+            let dateA = (try? a.resourceValues(forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate ?? .distantPast
+            let dateB = (try? b.resourceValues(forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate ?? .distantPast
+            return dateA < dateB
+        }
+        for file in sorted.dropLast(maxPreviewFiles) {
+            try? FileManager.default.removeItem(at: file)
+        }
     }
 
     // MARK: - Helpers

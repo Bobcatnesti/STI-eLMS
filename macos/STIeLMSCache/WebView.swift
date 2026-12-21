@@ -3,9 +3,14 @@ import WebKit
 import AppKit
 
 /// Owns the WKWebView so the SwiftUI layer (and the menu) can drive it.
+/// Main-actor isolated: every member touches WebKit or SwiftUI state.
+/// WebKit delivers its delegate callbacks on the main thread; under Swift
+/// 5.9 witnessing the nonisolated delegate protocols from a main-actor
+/// class is a warning (an error under Swift 6).
+@MainActor
 final class WebController: NSObject, ObservableObject {
-    static let homeURL = URL(string: "https://elms.sti.edu/")!
-    static let fallbackUserAgent =
+    nonisolated static let homeURL = URL(string: "https://elms.sti.edu/")!
+    nonisolated static let fallbackUserAgent =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 12_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.0 Safari/605.1.15"
 
     let webView: WKWebView
@@ -52,10 +57,10 @@ final class WebController: NSObject, ObservableObject {
 
     /// URL to seed a crawl from. After an offline preview the web view shows a
     /// file:// URL, which the crawler rejects, so fall back to the last real
-    /// http(s) page instead of silently caching 0 pages.
+    /// STI page instead of silently caching 0 pages. Login hosts are skipped
+    /// for the same reason (the crawler only accepts sti.edu).
     var seedURL: URL? {
-        if let url = webView.url, let scheme = url.scheme?.lowercased(),
-           scheme == "http" || scheme == "https" {
+        if let url = webView.url, Self.isSTIURL(url) {
             return url
         }
         return lastRemoteURL
@@ -175,14 +180,15 @@ final class WebController: NSObject, ObservableObject {
     /// Builds the Cookie header for the crawler from WKHTTPCookieStore.
     func cookieHeader(for url: URL, completion: @escaping (String) -> Void) {
         WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
-            let header = Self.cookieHeader(cookies, for: url)
+            // Cookie matching is quick but the callback runs off the main
+            // thread: hop back before touching controller state.
             DispatchQueue.main.async {
-                completion(header)
+                completion(Self.cookieHeader(cookies, for: url))
             }
         }
     }
 
-    private static func cookieHeader(_ cookies: [HTTPCookie], for url: URL) -> String {
+    private nonisolated static func cookieHeader(_ cookies: [HTTPCookie], for url: URL) -> String {
         guard let host = url.host?.lowercased() else { return "" }
         let requestPath = url.path.isEmpty ? "/" : url.path
         let isSecure = url.scheme?.lowercased() == "https"
@@ -214,9 +220,9 @@ final class WebController: NSObject, ObservableObject {
     }
 
     /// Writes cookies harvested by the crawler back into WKHTTPCookieStore so
-    /// the web view sees refreshed sessions too. Static so the crawler's
-    /// background workers never touch the SwiftUI state wrapper.
-    static func storeCookies(_ cookies: [HTTPCookie]) {
+    /// the web view sees refreshed sessions too. Nonisolated so the crawler's
+    /// background workers can call it; the store is touched on main.
+    nonisolated static func storeCookies(_ cookies: [HTTPCookie]) {
         let store = WKWebsiteDataStore.default().httpCookieStore
         DispatchQueue.main.async {
             for cookie in cookies {
@@ -248,7 +254,9 @@ extension WebController: WKNavigationDelegate {
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         if navigationAction.targetFrame?.isMainFrame != false, let url = navigationAction.request.url {
             lastRequestedURL = url
-            if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+            // Only remember real LMS pages: a login page (Entra, /log_in) is
+            // not a useful crawl seed (A2-07).
+            if Self.isSTIURL(url) {
                 lastRemoteURL = url
             }
         }
@@ -269,24 +277,35 @@ extension WebController: WKNavigationDelegate {
         decisionHandler(.allow)
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        refreshNavigationState(webView)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         isOffline = false
         currentURL = webView.url
-        canGoBack = webView.canGoBack
-        canGoForward = webView.canGoForward
-        if let url = webView.url, let scheme = url.scheme?.lowercased(),
-           scheme == "http" || scheme == "https" {
+        refreshNavigationState(webView)
+        if let url = webView.url, Self.isSTIURL(url) {
             lastRemoteURL = url
         }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        refreshNavigationState(webView)
         handleFailure(error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
                  withError error: Error) {
+        refreshNavigationState(webView)
         handleFailure(error)
+    }
+
+    /// Back/Forward must follow every navigation state change, not only a
+    /// successful didFinish (A2-08).
+    private func refreshNavigationState(_ webView: WKWebView) {
+        canGoBack = webView.canGoBack
+        canGoForward = webView.canGoForward
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -308,16 +327,27 @@ extension WebController: WKNavigationDelegate {
             NSURLErrorCannotConnectToHost,
             NSURLErrorTimedOut
         ]
-        if (cacheFirst || !NetworkMonitor.shared.isOnline || offlineCodes.contains(nsError.code)),
-           let preview = OfflineStore.shared.previewFileURL(for: url.absoluteString) {
-            DebugLog.d("offline fallback: \(url.absoluteString)")
-            webView.loadFileURL(preview, allowingReadAccessTo: preview.deletingLastPathComponent())
-        } else {
+        guard cacheFirst || !NetworkMonitor.shared.isOnline || offlineCodes.contains(nsError.code) else {
             isOffline = true
+            return
+        }
+        // Reading the cached page and writing the preview file is disk I/O:
+        // keep it off the main thread (A2-11).
+        let target = url.absoluteString
+        DispatchQueue.global(qos: .utility).async {
+            let preview = OfflineStore.shared.previewFileURL(for: target)
+            DispatchQueue.main.async {
+                if let preview = preview {
+                    DebugLog.d("offline fallback: \(target)")
+                    webView.loadFileURL(preview, allowingReadAccessTo: preview.deletingLastPathComponent())
+                } else {
+                    isOffline = true
+                }
+            }
         }
     }
 
-    static func isInternal(_ url: URL) -> Bool {
+    nonisolated static func isInternal(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
             return false
         }
@@ -327,7 +357,14 @@ extension WebController: WKNavigationDelegate {
         }
     }
 
-    private static let internalHostSuffixes = [
+    /// The LMS itself (and its subdomains), without the login hosts.
+    private nonisolated static func isSTIURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host?.lowercased() else { return false }
+        return host == "sti.edu" || host.hasSuffix(".sti.edu")
+    }
+
+    private nonisolated static let internalHostSuffixes = [
         "sti.edu", "neolms.com",
         "microsoftonline.com", "microsoftonline-p.com", "microsoft.com",
         "live.com", "office.com", "msauth.net", "msftauth.net", "windows.net"

@@ -133,6 +133,10 @@ final class AppModel: ObservableObject {
     /// Applies a new limit to the store immediately (evicts if needed).
     func setCacheLimit(_ mb: Int) {
         Settings.cacheLimitMb = mb
-        OfflineStore.shared.applyLimit()
+        // Evicting scans the whole index and deletes files: keep it off the
+        // main thread (A2-11).
+        DispatchQueue.global(qos: .utility).async {
+            OfflineStore.shared.applyLimit()
+        }
     }
 }

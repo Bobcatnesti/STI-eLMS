@@ -1,5 +1,4 @@
 import Foundation
-import Network
 
 /// Breadth-first crawler that fills `OfflineStore` using the logged-in
 /// WebView cookies. Gentle on the server, weak hardware and the user's data.
@@ -68,6 +67,8 @@ final class SiteCrawler {
     private static let maxPagesWeak = 4000
     private static let maxSeenNormal = 100000
     private static let maxSeenWeak = 15000
+    private static let rateLimitBackoff: TimeInterval = 30
+    private static let maxRetries = 3
 
     private static let linkPattern = try! NSRegularExpression(
         pattern: "(?:href|src|action|data-src)\\s*=\\s*[\"']([^\"'#][^\"']*)[\"']",
@@ -79,6 +80,9 @@ final class SiteCrawler {
         pattern: "href=\"[^\"]*(?:course|classes|lesson)[^\"]*?(\\d{5,})\"",
         options: [.caseInsensitive])
     private static let urlIdPattern = try! NSRegularExpression(pattern: "(\\d{5,})")
+    /// A comma that starts a new `Set-Cookie` field (followed by `name=`).
+    private static let setCookieSeparator = try! NSRegularExpression(
+        pattern: ",(?=\\s*[!#$%&'*+\\-.^_`|~0-9A-Za-z]+=)")
 
     private static let session: URLSession = {
         let configuration = URLSessionConfiguration.default
@@ -96,6 +100,8 @@ final class SiteCrawler {
     private struct PendingItem {
         let url: String
         let priority: Int
+        /// Rate-limit retries already used for this URL.
+        var attempts = 0
     }
 
     /// Minimal FIFO with amortized O(1) dequeue. Swift has no ArrayDeque,
@@ -165,6 +171,9 @@ final class SiteCrawler {
     private var inFlight = 0
     private var stopReason: String?
     private var running = false
+    /// Shared 429/503 backoff: every worker waits until this date before its
+    /// next fetch instead of only the worker that was rate limited.
+    private var backoffUntil = Date.distantPast
 
     init(store: OfflineStore, startUrl: String, userAgent: String,
          cookieProvider: @escaping (String) -> String?, requireWifi: Bool) {
@@ -238,6 +247,10 @@ final class SiteCrawler {
         while running {
             for index in queues.indices {
                 if let item = queues[index].popFirst() {
+                    // Count the item as in flight under the same lock as the
+                    // pop: otherwise another worker could see an empty queue
+                    // and exit before this one increments inFlight (A2-05).
+                    inFlight += 1
                     return item
                 }
             }
@@ -361,10 +374,6 @@ final class SiteCrawler {
         while isRunning {
             guard let item = take() else { return }
 
-            condition.lock()
-            inFlight += 1
-            condition.unlock()
-
             process(item)
 
             condition.lock()
@@ -389,18 +398,21 @@ final class SiteCrawler {
             return
         }
 
-        if requireWifi && !NetworkMonitor.shared.isWifiOrWired {
+        if requireWifi && !NetworkMonitor.shared.isWifiOrWiredNow {
             requeue(item)
             report(paused: true, note: "Paused - waiting for Wi-Fi")
             Thread.sleep(forTimeInterval: 5)
             return
         }
-        if !NetworkMonitor.shared.isOnline {
+        if !NetworkMonitor.shared.isOnlineNow {
             requeue(item)
             report(paused: true, note: "Paused - waiting for connection")
             Thread.sleep(forTimeInterval: 5)
             return
         }
+
+        waitForBackoff()
+        guard isRunning else { return }
 
         report(paused: false, note: "")
 
@@ -413,9 +425,17 @@ final class SiteCrawler {
             return
         }
         if result.rateLimited {
-            requeue(item)
-            DebugLog.w("backing off 30s after rate limit")
-            Thread.sleep(forTimeInterval: 30)
+            // Back off every worker, not just this one, and retry the URL a
+            // bounded number of times instead of hammering the server (A2-04).
+            condition.lock()
+            backoffUntil = max(backoffUntil, Date(timeIntervalSinceNow: Self.rateLimitBackoff))
+            condition.unlock()
+            if item.attempts < Self.maxRetries {
+                requeue(PendingItem(url: item.url, priority: item.priority,
+                                    attempts: item.attempts + 1))
+            } else {
+                DebugLog.w("dropping after \(Self.maxRetries) rate-limit retries: \(item.url)")
+            }
             return
         }
         if let data = result.data {
@@ -438,6 +458,19 @@ final class SiteCrawler {
         }
         // Politeness delay per worker.
         Thread.sleep(forTimeInterval: delay)
+    }
+
+    /// Sleeps while a shared 429/503 backoff is active so a second worker
+    /// does not hit the server while the first one is being throttled.
+    private func waitForBackoff() {
+        while true {
+            condition.lock()
+            let wait = backoffUntil.timeIntervalSinceNow
+            let active = running
+            condition.unlock()
+            if !active || wait <= 0 { return }
+            Thread.sleep(forTimeInterval: min(wait, 1))
+        }
     }
 
     private func walkCached(_ url: String) {
@@ -505,8 +538,9 @@ final class SiteCrawler {
 
         // Refresh the session cookies from Set-Cookie (also on error
         // responses: that is where servers rotate session cookies).
-        // URLSession follows redirects itself, so this is the final response.
-        learnCookies(from: http, url: requestUrl)
+        // URLSession follows redirects itself, so parse against the final
+        // response URL, not the one we requested (A2-02).
+        learnCookies(from: http, url: http.url ?? requestUrl)
 
         let finalUrl = http.url?.absoluteString ?? url
         if finalUrl.contains("login.microsoftonline") || finalUrl.contains("/log_in") {
@@ -543,20 +577,52 @@ final class SiteCrawler {
     }
 
     /// Parses every Set-Cookie header and hands the cookies to the owner.
-    /// Each header value is parsed on its own: joining repeated Set-Cookie
-    /// fields with commas breaks on the commas inside Expires dates.
+    /// `allHeaderFields` can coalesce repeated Set-Cookie fields into one
+    /// comma-joined value, so split on the commas that start a new cookie
+    /// (`name=`) instead of on every comma: Expires dates contain commas.
     private func learnCookies(from response: HTTPURLResponse, url: URL) {
+        guard let host = url.host?.lowercased() else { return }
         var cookies: [HTTPCookie] = []
         for (key, value) in response.allHeaderFields {
             guard let name = key as? String, name.lowercased() == "set-cookie",
                   let header = value as? String else { continue }
-            cookies += HTTPCookie.cookies(
-                withResponseHeaderFields: ["Set-Cookie": header], for: url)
+            for field in Self.splitSetCookie(header) {
+                for cookie in HTTPCookie.cookies(
+                    withResponseHeaderFields: ["Set-Cookie": field], for: url) {
+                    // Only the host that answered may set the cookie, so a
+                    // redirect to another domain cannot pollute the shared
+                    // WKHTTPCookieStore (A2-02).
+                    guard CookieJar.domainMatches(cookie.domain, host: host) else {
+                        DebugLog.w("cookie rejected \(cookie.name) domain=\(cookie.domain) host=\(host)")
+                        continue
+                    }
+                    cookies.append(cookie)
+                }
+            }
         }
         guard !cookies.isEmpty else { return }
         let names = cookies.map { $0.name }.joined(separator: ",")
         DebugLog.d("cookie update: \(names)")
         onCookiesReceived?(cookies)
+    }
+
+    /// Splits a possibly comma-joined Set-Cookie value: only a comma followed
+    /// by `name=` starts a new cookie, so the comma inside an Expires date
+    /// ("Wed, 21 Oct ...") stays part of the date.
+    private static func splitSetCookie(_ header: String) -> [String] {
+        let ns = header as NSString
+        let range = NSRange(location: 0, length: ns.length)
+        var fields: [String] = []
+        var start = 0
+        for match in setCookieSeparator.matches(in: header, range: range) {
+            fields.append(ns.substring(
+                with: NSRange(location: start, length: match.range.location - start)))
+            start = match.range.location + match.range.length
+        }
+        fields.append(ns.substring(from: start))
+        return fields
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
     }
 
     private func shouldCache(_ url: String, _ mime: String) -> Bool {
@@ -681,39 +747,100 @@ final class SiteCrawler {
 
     // MARK: - Connectivity
 
-    static var hasInternet: Bool { NetworkMonitor.shared.isOnline }
-    static var hasWifiOrWired: Bool { NetworkMonitor.shared.isWifiOrWired }
+    static var hasInternet: Bool { NetworkMonitor.shared.isOnlineNow }
+    static var hasWifiOrWired: Bool { NetworkMonitor.shared.isWifiOrWiredNow }
 }
 
 // MARK: - Cookie jar
 
-/// Thread-safe Cookie header shared by the crawler's workers: Set-Cookie
-/// responses update it while other workers are reading it.
+/// Thread-safe cookie jar shared by the crawler's workers: Set-Cookie
+/// responses update it while other workers are reading it. Cookies keep
+/// their domain, path, expiry and secure flag and are matched against each
+/// request URL (A2-01), so a cookie set for one part of the site is not sent
+/// everywhere.
 final class CookieJar {
     private let lock = NSLock()
-    private var values: [String: String] = [:]
+    private var cookies: [String: HTTPCookie] = [:]
 
-    init(header: String) {
+    /// `url` is the page the Cookie header snapshot came from: the plain
+    /// name=value pairs carry no attributes, so they are scoped to it.
+    init(header: String, url: URL) {
+        let host = url.host ?? ""
         for part in header.split(separator: ";") {
             let pair = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             guard pair.count == 2 else { continue }
             let name = String(pair[0]).trimmingCharacters(in: .whitespaces)
             let value = String(pair[1]).trimmingCharacters(in: .whitespaces)
-            if !name.isEmpty { values[name] = value }
+            guard !name.isEmpty else { continue }
+            var properties: [HTTPCookiePropertyKey: Any] = [
+                .name: name,
+                .value: value,
+                .path: "/"
+            ]
+            if !host.isEmpty {
+                properties[.domain] = host
+                properties[.originURL] = url
+            }
+            if let cookie = HTTPCookie(properties: properties) {
+                cookies[Self.key(cookie)] = cookie
+            }
         }
     }
 
-    var header: String {
+    /// Cookie header for one request: expired cookies are dropped and the
+    /// rest are filtered by domain, path and secure flag for `url`.
+    func header(for url: URL) -> String {
         lock.lock()
         defer { lock.unlock() }
-        return values.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+        let now = Date()
+        cookies = cookies.filter { _, cookie in
+            guard let expires = cookie.expiresDate else { return true }
+            return expires > now
+        }
+        return cookies.values
+            .filter { Self.matches($0, url: url) }
+            .sorted { $0.path.count > $1.path.count }
+            .map { "\($0.name)=\($0.value)" }
+            .joined(separator: "; ")
     }
 
-    func update(_ cookies: [HTTPCookie]) {
+    func update(_ newCookies: [HTTPCookie]) {
         lock.lock()
         defer { lock.unlock() }
-        for cookie in cookies {
-            values[cookie.name] = cookie.value
+        for cookie in newCookies {
+            cookies[Self.key(cookie)] = cookie
         }
+    }
+
+    private static func key(_ cookie: HTTPCookie) -> String {
+        "\(cookie.name)|\(cookie.domain.lowercased())|\(cookie.path)"
+    }
+
+    /// RFC 6265 domain-match, the same rule WebView uses for the initial
+    /// Cookie header.
+    static func domainMatches(_ cookieDomain: String, host: String) -> Bool {
+        let domain = cookieDomain.lowercased()
+        if domain.hasPrefix(".") {
+            let base = String(domain.dropFirst())
+            return host == base || host.hasSuffix("." + base)
+        }
+        return host == domain || host.hasSuffix("." + domain)
+    }
+
+    /// RFC 6265 path-match: prefix, at a "/" boundary.
+    private static func pathMatches(_ cookiePath: String, requestPath: String) -> Bool {
+        let path = cookiePath.isEmpty ? "/" : cookiePath
+        return requestPath == path
+            || (requestPath.hasPrefix(path)
+                && (path.hasSuffix("/") || requestPath.dropFirst(path.count).hasPrefix("/")))
+    }
+
+    private static func matches(_ cookie: HTTPCookie, url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        guard domainMatches(cookie.domain, host: host) else { return false }
+        let requestPath = url.path.isEmpty ? "/" : url.path
+        guard pathMatches(cookie.path, requestPath: requestPath) else { return false }
+        if cookie.isSecure && url.scheme?.lowercased() != "https" { return false }
+        return true
     }
 }

@@ -10,6 +10,10 @@ struct STIeLMSCacheApp: App {
         // URLSession bypasses the HTTP cache (.reloadIgnoringLocalCacheData).
         // Drop preview temp files left behind by a previous run.
         OfflineStore.shared.clearPreviewFiles()
+        // Start the path monitor now: its first update is asynchronous, and
+        // a crawl started before it arrives would otherwise be rejected as
+        // offline (A2-03).
+        _ = NetworkMonitor.shared
         DebugLog.enabled = Settings.debugEnabled
     }
 

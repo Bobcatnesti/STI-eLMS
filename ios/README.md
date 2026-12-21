@@ -50,9 +50,11 @@ files, calendar, to-do, notifications, messages, enrolled courses) are evicted.
 
 Two workers run normally, one on low-memory iOS devices
 (`ProcessInfo.physicalMemory` <= 3 GB), with a ~750 ms politeness delay per
-worker, 30 s back-off on HTTP 429/503, same-site filtering, FNV-1a URL dedupe
-and completed-course learning from `/user/completed/` pages. Paused or
-rate-limited URLs are requeued instead of being lost to the dedupe set.
+worker, a shared 30 s back-off on HTTP 429/503 (both workers wait; each URL is
+retried at most 3 times and then dropped with a log entry), same-site
+filtering, FNV-1a URL dedupe and completed-course learning from
+`/user/completed/` pages. Paused or rate-limited URLs are requeued instead of
+being lost to the dedupe set.
 
 `URLSession` buffers a response body before the MIME/size checks run, so a
 huge file is downloaded once before it is discarded (TODO: cancel from a
@@ -92,12 +94,18 @@ Everything is enabled by default except "Finished course", matching Windows.
 
 - Deployment target: iOS 15. Bundle id: `ph.sti.elmscache`.
 - Wi-Fi detection uses `NWPathMonitor` (Network framework); "Wi-Fi Cache only"
-  requires `.wifi` or `.wiredEthernet`.
+  requires `.wifi` or `.wiredEthernet`. The monitor starts at app launch, so the
+  first crawl already sees the real path state (and auto-crawl retries when the
+  path becomes known).
 - The crawler runs while the app is in the foreground; iOS suspends it when the
   app goes to the background.
-- Cookies are snapshotted from `WKHTTPCookieStore` when a crawl starts;
-  `Set-Cookie` responses during the crawl update both the crawler's jar and
-  `WKHTTPCookieStore`.
+- Cookies are snapshotted from `WKHTTPCookieStore` when a crawl starts; the
+  crawler's jar keeps each cookie's domain, path, expiry and secure flag and
+  only sends it to matching URLs. `Set-Cookie` responses (parsed against the
+  final response URL, and only accepted for the responding host) update both
+  the jar and `WKHTTPCookieStore`.
+- Offline preview files live in a temp directory, are replaced per URL and are
+  capped at 32 files.
 - Saved debug logs go to the app's Documents folder, which is visible in the
   Files app (`UIFileSharingEnabled` + `LSSupportsOpeningDocumentsInPlace`).
 

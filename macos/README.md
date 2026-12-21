@@ -49,9 +49,10 @@ same format as the Android and Windows apps. When the cache exceeds the limit,
 entries with the lowest keep class (finished courses first, then other pages,
 files, calendar, to-do, notifications, messages, enrolled courses) are evicted.
 
-Two workers run normally, with a ~750 ms politeness delay per worker, 30 s
-back-off on HTTP 429/503, same-site filtering, FNV-1a URL dedupe and
-completed-course learning from `/user/completed/` pages. Paused or
+Two workers run normally, with a ~750 ms politeness delay per worker, a shared
+30 s back-off on HTTP 429/503 (both workers wait; each URL is retried at most
+3 times and then dropped with a log entry), same-site filtering, FNV-1a URL
+dedupe and completed-course learning from `/user/completed/` pages. Paused or
 rate-limited URLs are requeued instead of being lost to the dedupe set. (The
 one-worker / 3 GB low-memory fallback in the shared code only applies to iOS
 devices; Macs are never classified as low-memory.)
@@ -93,10 +94,16 @@ Everything is enabled by default except "Finished course", matching Windows.
 
 - Deployment target: macOS 12. Bundle id: `ph.sti.elmscache`.
 - Wi-Fi detection uses `NWPathMonitor` (Network framework); "Wi-Fi Cache only"
-  requires `.wifi` or `.wiredEthernet`.
-- Cookies are snapshotted from `WKHTTPCookieStore` when a crawl starts;
-  `Set-Cookie` responses during the crawl update both the crawler's jar and
-  `WKHTTPCookieStore`.
+  requires `.wifi` or `.wiredEthernet`. The monitor starts at app launch, so the
+  first crawl already sees the real path state (and auto-crawl retries when the
+  path becomes known).
+- Cookies are snapshotted from `WKHTTPCookieStore` when a crawl starts; the
+  crawler's jar keeps each cookie's domain, path, expiry and secure flag and
+  only sends it to matching URLs. `Set-Cookie` responses (parsed against the
+  final response URL, and only accepted for the responding host) update both
+  the jar and `WKHTTPCookieStore`.
+- Offline preview files live in a temp directory, are replaced per URL and are
+  capped at 32 files.
 - The app icon is the STI icon resized into the standard macOS icon sizes and
   checked in under `Assets.xcassets/AppIcon.appiconset`. `scripts/make-icons.ps1`
   regenerates the Android, Linux, iOS and Windows icons only - it does not

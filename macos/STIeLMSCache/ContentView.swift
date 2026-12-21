@@ -4,6 +4,7 @@ import Foundation
 struct ContentView: View {
     @StateObject private var model = AppModel()
     @StateObject private var web = WebController()
+    @ObservedObject private var network = NetworkMonitor.shared
 
     @State private var crawler: SiteCrawler?
     @State private var crawling = false
@@ -90,6 +91,12 @@ struct ContentView: View {
             .onChange(of: web.currentURL) { url in
                 handleNavigation(url)
             }
+            .onChange(of: network.isKnown) { known in
+                if known { retryAutoCrawl() }
+            }
+            .onChange(of: network.isOnline) { online in
+                if online { retryAutoCrawl() }
+            }
     }
 
     // MARK: - Crawling
@@ -99,7 +106,7 @@ struct ContentView: View {
             status = "Caching already running"
             return
         }
-        guard SiteCrawler.hasInternet else {
+        guard !network.isKnown || network.isOnline else {
             status = "No internet connection"
             autoCrawlStarted = false
             return
@@ -122,12 +129,12 @@ struct ContentView: View {
             let startUrl = web.seedURL ?? WebController.homeURL
             web.cookieHeader(for: startUrl) { cookies in
                 crawlPending = false
-                let jar = CookieJar(header: cookies)
+                let jar = CookieJar(header: cookies, url: startUrl)
                 let crawler = SiteCrawler(
                     store: OfflineStore.shared,
                     startUrl: startUrl.absoluteString,
                     userAgent: web.userAgent.isEmpty ? WebController.fallbackUserAgent : web.userAgent,
-                    cookieProvider: { _ in jar.header },
+                    cookieProvider: { url in jar.header(for: URL(string: url) ?? startUrl) },
                     requireWifi: Settings.wifiOnly
                 )
                 crawler.onCookiesReceived = { cookies in
@@ -164,6 +171,17 @@ struct ContentView: View {
             autoCrawlStarted = true
             startCrawl()
         }
+    }
+
+    /// The path monitor delivers its first update asynchronously. If an
+    /// auto-crawl was requested before the state was known, start it now
+    /// instead of silently losing it (A2-03).
+    private func retryAutoCrawl() {
+        guard Settings.autoCrawl, !autoCrawlStarted, network.isOnline,
+              let absolute = web.currentURL?.absoluteString,
+              absolute.contains("user_dashboard") else { return }
+        autoCrawlStarted = true
+        startCrawl()
     }
 
     private func clearCache() {
