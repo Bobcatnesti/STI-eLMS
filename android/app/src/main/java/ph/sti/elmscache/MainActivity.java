@@ -74,6 +74,7 @@ public class MainActivity extends Activity {
     private boolean autoCrawlStarted;
     private long lastNotifMs;
     private String lastNotifText;
+    private long crawlStartMs;
     private TextView menuButton;
     private View edgeHandle;
     private Runnable fadeMenuButton;
@@ -708,6 +709,7 @@ public class MainActivity extends Activity {
 
     private void beginCrawl(boolean requireWifi) {
         requestNotificationPermissionIfNeeded();
+        crawlStartMs = System.currentTimeMillis();
         String startUrl = webView.getUrl() != null ? webView.getUrl() : HOME_URL;
         DebugLog.d("begin crawl seed=" + startUrl + " requireWifi=" + requireWifi);
         crawler = new SiteCrawler(this, offlineStore, startUrl,
@@ -796,7 +798,25 @@ public class MainActivity extends Activity {
         if (!canPostNotifications()) {
             return;
         }
-        String text = paused ? note : cached + " cached, " + queued + " queued";
+        // ETA from the observed rate (pages per ms since this crawl started).
+        String eta = "";
+        if (!paused && cached > 0 && queued > 0 && crawlStartMs > 0) {
+            long elapsed = Math.max(1, System.currentTimeMillis() - crawlStartMs);
+            double pagesPerMs = (double) cached / elapsed;
+            long etaMin = (long) (queued / pagesPerMs / 60000);
+            eta = etaMin >= 60 ? (etaMin / 60) + "h " + (etaMin % 60) + "m" : etaMin + "m";
+        }
+        long usedMb = offlineStore.bytes() / (1024 * 1024);
+        long limitMb = Math.max(1, offlineStore.limitBytes() / (1024 * 1024));
+        long entries = Math.max(1, offlineStore.count());
+        long avgBytes = offlineStore.bytes() / entries;
+        long estMb = Math.min(limitMb,
+                (offlineStore.bytes() + queued * avgBytes) / (1024 * 1024));
+        String storage = "Storage " + usedMb + " / " + limitMb + " MB \u00b7 est. " + estMb + " MB";
+
+        String text = paused ? note
+                : cached + " cached, " + queued + " queued"
+                        + (eta.isEmpty() ? "" : " \u00b7 ETA " + eta);
         long now = System.currentTimeMillis();
         // Throttle: weak hardware shouldn't rebuild the notification per page.
         if (text.equals(lastNotifText) || now - lastNotifMs < 1500) {
@@ -815,9 +835,11 @@ public class MainActivity extends Activity {
         builder.setSmallIcon(android.R.drawable.stat_sys_download)
                 .setContentTitle(paused ? "Caching paused" : "Caching STI eLMS")
                 .setContentText(text)
+                .setSubText(storage)
+                .setStyle(new Notification.BigTextStyle().bigText(text + "\n" + storage))
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
-                .setProgress(0, 0, true);
+                .setProgress((int) limitMb, (int) Math.min(usedMb, limitMb), false);
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         nm.notify(NOTIF_ID, builder.build());
     }
