@@ -53,67 +53,12 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "MSI written to $msi"
 
 $exe = Join-Path $root "out\STIeLMS-setup.exe"
-Write-Host "Building EXE installer (IExpress)..."
-$stage = Join-Path $root "out\iexpress"
-if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-New-Item -ItemType Directory -Force $stage | Out-Null
-Copy-Item $msi $stage
-Set-Content (Join-Path $stage "install.cmd") @"
-@echo off
-msiexec /i "%~dp0STIeLMS-1.0.0.msi" /qn /norestart
-"@ -Encoding Ascii
-$sed = @"
-[Version]
-Class=IEXPRESS
-SEDVersion=3
-[Options]
-PackagePurpose=InstallApp
-ShowInstallProgramWindow=0
-HideExtractAnimation=1
-UseLongFileName=1
-InsideCompressed=0
-CAB_FixedSize=0
-CAB_ResvCodeSigning=0
-RebootMode=N
-InstallPrompt=
-DisplayLicense=
-FinishMessage=
-TargetName=$exe
-FriendlyName=STI eLMS Setup
-AppLaunched=install.cmd
-PostInstallCmd=<None>
-AdminQuietInstCmd=install.cmd
-UserQuietInstCmd=install.cmd
-SourceFiles=SourceFiles
-[Strings]
-FILE0="STIeLMS-1.0.0.msi"
-FILE1="install.cmd"
-[SourceFiles]
-SourceFiles0=$stage
-[SourceFiles0]
-%FILE0%=
-%FILE1%=
-"@
-$sedPath = Join-Path $stage "sti-elms.sed"
-Set-Content $sedPath $sed -Encoding Ascii
-# iexpress is a GUI-subsystem exe: Start-Process -Wait is required to avoid a race.
-# It is bounded because iexpress can show a dialog and never exit on a headless runner.
-$iexpress = "$env:WINDIR\System32\iexpress.exe"
-if (Test-Path $iexpress) {
-    $proc = Start-Process -FilePath $iexpress -ArgumentList '/N', "`"$sedPath`"" -PassThru
-    if (-not $proc.WaitForExit(180000)) {
-        $proc.Kill()
-        Write-Warning "IExpress timed out after 180 s - skipping the EXE installer"
-    }
-    if (-not (Test-Path $exe)) {
-        Write-Warning "IExpress exited with $($proc.ExitCode) and did not produce $exe"
-    }
-} else {
-    Write-Warning "iexpress.exe not found - skipping the EXE installer"
+Write-Host "Building EXE setup..."
+$setupOut = Join-Path $root "out\setup"
+& $dotnet publish (Join-Path $PSScriptRoot "Setup\Setup.csproj") -c Release -o $setupOut `
+    -p:PublishSingleFile=true -p:SelfContained=false
+if ($LASTEXITCODE -ne 0) {
+    throw "setup publish failed with exit code $LASTEXITCODE"
 }
-
-if (Test-Path $exe) {
-    Write-Host "EXE written to $exe"
-} else {
-    Write-Host "EXE installer not produced (MSI is still available)"
-}
+Copy-Item (Join-Path $setupOut "STIeLMS-setup.exe") $exe -Force
+Write-Host "EXE written to $exe"

@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>STIeLMS-setup</AssemblyName>
+    <RootNamespace>STIeLMSSetup</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Version>1.0.0</Version>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The MSI is built first by build-msi.ps1 and embedded in the setup exe. -->
+    <EmbeddedResource Include="..\..\..\out\STIeLMS-1.0.0.msi" LogicalName="STIeLMS.msi" />
+  </ItemGroup>
+
+</Project>
