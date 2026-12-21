@@ -61,6 +61,7 @@ class SiteCrawler {
         boolean styles = true;
         boolean scripts = true;
         boolean docs = true;
+        boolean pdf = true;
         boolean video = true;
         boolean audio = true;
         boolean largeFiles = true;
@@ -517,6 +518,9 @@ class SiteCrawler {
         }
         if (mime.startsWith("video/")) {
             return config.video;
+        }
+        if (mime.contains("pdf")) {
+            return config.pdf;
         }
         if (mime.startsWith("audio/")) {
             return config.audio;
