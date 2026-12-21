@@ -97,9 +97,14 @@ SourceFiles0=$stage
 $sedPath = Join-Path $stage "sti-elms.sed"
 Set-Content $sedPath $sed -Encoding Ascii
 # iexpress is a GUI-subsystem exe: Start-Process -Wait is required to avoid a race.
+# It is bounded because iexpress can show a dialog and never exit on a headless runner.
 $iexpress = "$env:WINDIR\System32\iexpress.exe"
 if (Test-Path $iexpress) {
-    $proc = Start-Process -FilePath $iexpress -ArgumentList '/N', "`"$sedPath`"" -Wait -PassThru
+    $proc = Start-Process -FilePath $iexpress -ArgumentList '/N', "`"$sedPath`"" -PassThru
+    if (-not $proc.WaitForExit(180000)) {
+        $proc.Kill()
+        Write-Warning "IExpress timed out after 180 s - skipping the EXE installer"
+    }
     if (-not (Test-Path $exe)) {
         Write-Warning "IExpress exited with $($proc.ExitCode) and did not produce $exe"
     }
