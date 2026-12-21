@@ -1,34 +1,103 @@
 # Linux app
 
-Native GTK3 + WebKitGTK 4.1 wrapper in C. Build on Linux (cannot be compiled on
-Windows without a cross toolchain and GTK sysroot).
+Native GTK3 + WebKitGTK 4.1 wrapper for <https://elms.sti.edu/> written in C,
+with a persistent profile, an offline page crawler and the same cache controls
+as the Android/Windows apps. Builds only on Linux: the Makefile needs GTK and
+WebKitGTK development packages.
 
 ## Dependencies
 
-- Debian/Ubuntu: `sudo apt install build-essential libgtk-3-dev libwebkit2gtk-4.1-dev`
-- Fedora: `sudo dnf install gcc gtk3-devel webkit2gtk4.1-devel`
-- Arch: `sudo pacman -S base-devel gtk3 webkit2gtk-4.1`
+- Debian/Ubuntu: `sudo apt install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev`
+- Fedora: `sudo dnf install gcc make pkgconf gtk3-devel webkit2gtk4.1-devel libsoup3-devel`
+- Arch: `sudo pacman -S base-devel pkgconf gtk3 webkit2gtk-4.1 libsoup3`
 
-## Build & run
+## Build, run, install
 
 ```bash
 cd linux
-make
+make            # -O3 -flto, -Wall -Wextra
 ./sti-elms
+sudo make install   # binary, .desktop entry and icon (PREFIX=/usr/local)
 ```
 
-Install (binary + desktop entry):
+`make clean` removes the binary.
+
+## Features
+
+- WebView around elms.sti.edu. STI/NeoLMS hosts and the Microsoft Entra ID
+  login domains stay inside the app; everything else opens in the default
+  browser. `target="_blank"` / `window.open()` navigations are folded into the
+  same view so the session stays in one cookie jar.
+- Persistent profile: cookies, local storage and the HTTP cache survive
+  restarts.
+- Toolbar: Back, Refresh, Menu.
+- Menu:
+  - **Cache site** / **Stop caching**
+  - **Cache-first**: switches WebKit's cache model between network-first
+    (`WEB_BROWSER`) and cache-first (`DOCUMENT_VIEWER`).
+  - **Data saver**: blocks images.
+  - **Wi-Fi Cache only**: the crawler pauses while only mobile data is
+    available (wired ethernet counts as allowed).
+  - **What to cache**: per-type switches - enrolled/finished courses,
+    messages, notifications, to-do, calendar, files, other pages, images,
+    styles, scripts, documents, PDF, video, audio, large files (over 10 MB).
+    Finished course and Video are off by default.
+  - **Cache limit...**: 100-8000 MB (default 500 MB).
+  - **Clear cache**
+  - **Debug logging** and **Debug log...** (300-line in-app log, view/save)
+- The crawler starts automatically on the dashboard after login (can be turned
+  off with `auto_crawl=false` in `settings.conf`). It uses a priority queue
+  ordered by content category, dedupes via canonical URL hashes, waits 750 ms
+  between requests, backs off 30 s on HTTP 429/503, skips logout/delete URLs,
+  stops when the session expires, and caps at 20000 pages / 100000 seen URLs.
+  One or two worker threads depending on CPU count.
+- Downloads go to the user's Downloads folder.
+- Status line at the bottom for crawl progress and cache messages.
+
+## Offline serving (limitation)
+
+WebKitGTK 4.1 has no request interception API, so the app cannot serve
+arbitrary HTTP requests from the offline store. Only a failed main-frame
+navigation to an already-cached HTML/XML page falls back: the cached copy is
+written to `<data dir>/offline-render/offline-page.html` and loaded through
+`file://`. Subresources (CSS, images, JS) are not rewritten to cached copies,
+so the fallback page can render without its assets. When nothing is cached,
+the "You're offline" info bar is shown with a Retry button.
+
+## Where data is stored
+
+- `~/.local/share/STIeLMSCache/`
+  - `settings.conf` - menu preferences
+  - `offline-cache/index.tsv` + one file per cached URL (SHA1 of the URL)
+  - `offline-render/offline-page.html` - last offline fallback page
+  - WebKit website data (cookies, local storage, ...)
+- `~/.cache/STIeLMSCache/` - WebKit HTTP cache
+
+`$XDG_DATA_HOME` and `$XDG_CACHE_HOME` are honored.
+
+The offline store is capped (default 500 MB). When it overflows, entries are
+evicted by importance: finished courses first, then other pages, files,
+calendar, to-do, notifications, messages, enrolled courses; oldest first
+within a class.
+
+## Tests
+
+`tests/store_stress.c` is a model-checked stress test of the offline store
+(put/update/evict/reload/clear). It is not part of `make`:
 
 ```bash
-sudo make install
+cd linux
+cc -O1 -g -I src tests/store_stress.c src/offline_store.c \
+    $(pkg-config --cflags --libs glib-2.0) -o store_stress
+./store_stress <seed> <ops> <rounds>
 ```
 
-## Behavior
+Add `-fsanitize=address,undefined` for an ASan/UBSan build.
 
-- Persistent profile in `~/.local/share/STIeLMSCache` and `~/.cache/STIeLMSCache`:
-  cookies, local storage and the HTTP cache survive restarts.
-- Network-first by default (fresh dashboard); the **Cache-first** toolbar toggle
-  switches WebKit to `DOCUMENT_VIEWER` cache model for offline reading.
-- Entra ID login stays in the app; other sites open in the default browser.
-- Downloads go to your Downloads folder.
-- Offline info bar with Retry when a page is not cached.
+`tests/run_stress.sh <binary> <first-seed> <last-seed> <ops> <rounds> <log>`
+runs the stress test over a seed range (invoke it as `bash tests/run_stress.sh`
+if the executable bit was lost, e.g. on a Windows checkout).
+
+`tests/gui_smoke.sh` starts the app for 10 s on a private Xvfb display inside
+a private D-Bus session, prints the window tree and stderr, and cleans up
+afterwards (needs `xvfb-run` and `dbus-run-session`; build the app first).

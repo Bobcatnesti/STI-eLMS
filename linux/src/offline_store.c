@@ -265,9 +265,10 @@ gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *m
     g_hash_table_replace(store->index, g_strdup(url), entry);
     store->total_size += entry->size;
 
-    gboolean evicted = evict_if_needed_locked(store);
+    /* Append while entry is still owned by the index: eviction below may
+     * drop (and free) the entry that was just inserted. */
     append_index_locked(store, url, entry);
-    if (evicted) {
+    if (evict_if_needed_locked(store)) {
         compact_index_locked(store);
     }
     g_mutex_unlock(&store->lock);

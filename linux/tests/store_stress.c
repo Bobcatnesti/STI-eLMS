@@ -1,0 +1,341 @@
+/*
+ * STI eLMS Cache - Linux
+ *
+ * Stress test for OfflineStore: put / update / evict / reload / clear with
+ * an in-memory model of what should be on disk after every operation.
+ * Not part of the main build; compile and run manually:
+ *
+ *   cc -O1 -g -I src tests/store_stress.c src/offline_store.c \
+ *      $(pkg-config --cflags --libs glib-2.0) -o store_stress
+ *   ./store_stress <seed> <ops> <rounds>
+ *
+ * With ASan/UBSan:
+ *   cc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I src \
+ *      tests/store_stress.c src/offline_store.c \
+ *      $(pkg-config --cflags --libs glib-2.0) -o store_stress_asan
+ */
+#include "offline_store.h"
+
+#include <glib/gstdio.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define POOL 160
+
+typedef struct {
+    gboolean live; /* believed to be in the store (index + file) */
+    gint64 size;
+    guint64 hash;
+    gchar *mime;
+} Model;
+
+static Model model[POOL];
+static guint64 rng_state;
+static gint failures;
+
+static guint64 rnd64(void) {
+    guint64 x = rng_state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    rng_state = x;
+    return x;
+}
+
+static guint rnd(guint n) {
+    return n == 0 ? 0 : (guint)(rnd64() % n);
+}
+
+static guint64 hash_bytes(const gchar *data, gsize length) {
+    guint64 hash = G_GUINT64_CONSTANT(0xcbf29ce484222325);
+    for (gsize i = 0; i < length; i++) {
+        hash ^= (guchar)data[i];
+        hash *= G_GUINT64_CONSTANT(0x100000001b3);
+    }
+    return hash;
+}
+
+static gchar *url_for(guint slot) {
+    return g_strdup_printf("https://elms.sti.edu/course/%u/page?section_id=%u",
+                          slot, slot % 7);
+}
+
+#define CHECK(condition, ...)                                       \
+    do {                                                            \
+        if (!(condition)) {                                         \
+            failures++;                                            \
+            fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__);    \
+            fprintf(stderr, __VA_ARGS__);                            \
+            fprintf(stderr, "\n");                                  \
+            if (failures > 20) {                                    \
+                exit(2);                                            \
+            }                                                       \
+        }                                                           \
+    } while (0)
+
+static void model_clear_all(void) {
+    for (guint i = 0; i < POOL; i++) {
+        g_free(model[i].mime);
+        model[i].mime = NULL;
+        model[i].live = FALSE;
+        model[i].size = 0;
+        model[i].hash = 0;
+    }
+}
+
+/* Single put that keeps the model in sync on success. */
+static gboolean do_put(OfflineStore *store, guint slot, const gchar *mime,
+                       const gchar *payload, gsize length, gint keep_class) {
+    GBytes *data = g_bytes_new(payload, length);
+    gchar *url = url_for(slot);
+    gboolean ok = offline_store_put(store, url, mime, data, keep_class);
+    g_bytes_unref(data);
+    g_free(url);
+    if (ok) {
+        g_free(model[slot].mime);
+        model[slot].mime = g_strdup(mime != NULL ? mime : "application/octet-stream");
+        model[slot].size = (gint64)length;
+        model[slot].hash = hash_bytes(payload, length);
+        model[slot].live = TRUE;
+    }
+    return ok;
+}
+
+static void put_random(OfflineStore *store, guint slot, gint keep_class) {
+    gsize length;
+    guint choice = rnd(100);
+    if (choice < 3) {
+        length = 0;
+    } else if (choice < 90) {
+        length = 1 + rnd(8 * 1024);
+    } else if (choice < 98) {
+        length = 8 * 1024 + rnd(200 * 1024);
+    } else {
+        length = 900 * 1024 + rnd(400 * 1024); /* often over the limit */
+    }
+    gchar *payload = g_malloc(length > 0 ? length : 1);
+    for (gsize i = 0; i < length; i++) {
+        payload[i] = (gchar)(rnd64() & 0xff);
+    }
+    static const gchar *mimes[] = {"text/html", "image/png", "text/css",
+                                  "application/javascript", NULL};
+    do_put(store, slot, mimes[rnd(G_N_ELEMENTS(mimes))], payload, length, keep_class);
+    g_free(payload);
+}
+
+/* Cross-check the store against the model. Every URL ever put is in the
+ * model, so the index size must equal the number of live entries and the
+ * byte total must match exactly (no entry may outlive its file or vice
+ * versa). */
+static void check_stats(OfflineStore *store, const gchar *where) {
+    gint has_count = 0;
+    gint64 has_bytes = 0;
+    for (guint i = 0; i < POOL; i++) {
+        gchar *url = url_for(i);
+        gboolean present = offline_store_has(store, url);
+        if (present) {
+            CHECK(model[i].live, "%s: url %u has() but model says evicted", where, i);
+            has_count++;
+            has_bytes += model[i].size;
+        } else if (model[i].live) {
+            /* Evicted behind our back: only legal if a put/set_limit ran. */
+            model[i].live = FALSE;
+            g_free(model[i].mime);
+            model[i].mime = NULL;
+        }
+        g_free(url);
+    }
+    gint count = offline_store_count(store);
+    gint64 bytes = offline_store_bytes(store);
+    CHECK(count == has_count, "%s: count %d != present %d", where, count, has_count);
+    CHECK(bytes == has_bytes, "%s: bytes %" G_GINT64_FORMAT " != present %"
+          G_GINT64_FORMAT, where, bytes, has_bytes);
+}
+
+static void check_read(OfflineStore *store, guint slot, const gchar *where) {
+    gchar *url = url_for(slot);
+    if (offline_store_has(store, url)) {
+        GBytes *data = offline_store_read(store, url);
+        CHECK(data != NULL, "%s: has() but read() NULL for %u", where, slot);
+        if (data != NULL) {
+            gsize length = 0;
+            const gchar *bytes = g_bytes_get_data(data, &length);
+            CHECK((gint64)length == model[slot].size,
+                  "%s: read size %" G_GSIZE_FORMAT " != model %" G_GINT64_FORMAT
+                  " for %u", where, length, model[slot].size, slot);
+            CHECK(hash_bytes(bytes, length) == model[slot].hash,
+                  "%s: read content mismatch for %u", where, slot);
+            g_bytes_unref(data);
+        }
+        gchar *mime = offline_store_mime_of(store, url);
+        CHECK(g_strcmp0(mime, model[slot].mime) == 0,
+              "%s: mime '%s' != model '%s' for %u", where,
+              mime != NULL ? mime : "(null)",
+              model[slot].mime != NULL ? model[slot].mime : "(null)", slot);
+        g_free(mime);
+    }
+    g_free(url);
+}
+
+/* Free + reopen on the same directory: reload must reproduce count/bytes
+ * and every surviving entry's content exactly. */
+static OfflineStore *reload_store(OfflineStore *store, const gchar *base_dir,
+                                  gint64 limit) {
+    check_stats(store, "before reload");
+    gint count_before = offline_store_count(store);
+    gint64 bytes_before = offline_store_bytes(store);
+    guint64 hashes[POOL];
+    gint64 sizes[POOL];
+    for (guint i = 0; i < POOL; i++) {
+        gchar *url = url_for(i);
+        hashes[i] = 0;
+        sizes[i] = -1;
+        if (offline_store_has(store, url)) {
+            sizes[i] = model[i].size;
+            GBytes *data = offline_store_read(store, url);
+            if (data != NULL) {
+                gsize length = 0;
+                const gchar *bytes = g_bytes_get_data(data, &length);
+                hashes[i] = hash_bytes(bytes, length);
+                g_bytes_unref(data);
+            }
+        }
+        g_free(url);
+    }
+    offline_store_free(store);
+    OfflineStore *fresh = offline_store_new(base_dir, limit);
+    CHECK(offline_store_count(fresh) == count_before,
+          "reload: count %d != %d", offline_store_count(fresh), count_before);
+    CHECK(offline_store_bytes(fresh) == bytes_before,
+          "reload: bytes %" G_GINT64_FORMAT " != %" G_GINT64_FORMAT,
+          offline_store_bytes(fresh), bytes_before);
+    for (guint i = 0; i < POOL; i++) {
+        gchar *url = url_for(i);
+        gboolean present = offline_store_has(fresh, url);
+        CHECK(present == (sizes[i] >= 0), "reload: presence changed for %u", i);
+        if (present && sizes[i] >= 0) {
+            GBytes *data = offline_store_read(fresh, url);
+            CHECK(data != NULL, "reload: read NULL for %u", i);
+            if (data != NULL) {
+                gsize length = 0;
+                const gchar *bytes = g_bytes_get_data(data, &length);
+                CHECK((gint64)length == sizes[i], "reload: size changed for %u", i);
+                CHECK(hash_bytes(bytes, length) == hashes[i],
+                      "reload: content changed for %u", i);
+                g_bytes_unref(data);
+            }
+            gchar *mime = offline_store_mime_of(fresh, url);
+            CHECK(g_strcmp0(mime, model[i].mime) == 0, "reload: mime changed for %u", i);
+            g_free(mime);
+        }
+        g_free(url);
+    }
+    return fresh;
+}
+
+static void remove_tree(const gchar *path) {
+    GDir *dir = g_dir_open(path, 0, NULL);
+    if (dir != NULL) {
+        const gchar *name;
+        while ((name = g_dir_read_name(dir)) != NULL) {
+            gchar *child = g_build_filename(path, name, NULL);
+            if (g_file_test(child, G_FILE_TEST_IS_DIR)) {
+                remove_tree(child);
+            } else {
+                g_remove(child);
+            }
+            g_free(child);
+        }
+        g_dir_close(dir);
+    }
+    g_rmdir(path);
+}
+
+/* Deliberate worst case for eviction: an empty store is filled with
+ * high-keep entries and then one big low-keep entry pushes it over the
+ * limit, so eviction has to drop the entry that was just inserted. */
+static void trigger_evict_new_entry(OfflineStore *store) {
+    offline_store_clear(store);
+    model_clear_all();
+    gint64 limit = offline_store_limit(store);
+    gsize fill_length = (gsize)(limit / 8) + 1;
+    gchar *fill = g_malloc(fill_length);
+    memset(fill, 0x5a, fill_length);
+    for (guint i = 0; i < 4; i++) {
+        do_put(store, POOL - 1 - i, "text/html", fill, fill_length, 7);
+    }
+    g_free(fill);
+
+    gsize big_length = (gsize)(limit / 2) + 1024;
+    gchar *big = g_malloc(big_length);
+    memset(big, 0xa5, big_length);
+    do_put(store, 0, "text/html", big, big_length, 0);
+    g_free(big);
+}
+
+static void run_round(guint seed, guint round, guint ops) {
+    gchar *base_dir = g_strdup_printf("%s/sti-store-stress-%u-%u",
+                                     g_get_tmp_dir(), seed, round);
+    remove_tree(base_dir);
+    gint64 limit = 128 * 1024 + (gint64)rnd(512 * 1024);
+    OfflineStore *store = offline_store_new(base_dir, limit);
+    model_clear_all();
+
+    for (guint op = 0; op < ops; op++) {
+        guint roll = rnd(100);
+        if (roll < 60) {
+            put_random(store, rnd(POOL), (gint)rnd(8));
+        } else if (roll < 72) {
+            check_read(store, rnd(POOL), "read");
+        } else if (roll < 80) {
+            check_stats(store, "stats");
+        } else if (roll < 86) {
+            /* A previous put may have evicted entries behind the model's
+             * back; resync first, then has()/read() must agree with it. */
+            check_stats(store, "has");
+            check_read(store, rnd(POOL), "has");
+        } else if (roll < 90) {
+            /* Shrink the limit: eviction from inside set_limit. */
+            gint64 new_limit = 16 * 1024 + (gint64)rnd(64 * 1024);
+            offline_store_set_limit(store, new_limit);
+            check_stats(store, "set_limit");
+        } else if (roll < 92) {
+            offline_store_clear(store);
+            model_clear_all();
+            check_stats(store, "clear");
+        } else if (roll < 94) {
+            store = reload_store(store, base_dir, offline_store_limit(store));
+        } else if (roll < 96) {
+            trigger_evict_new_entry(store);
+            check_stats(store, "evict-new");
+        } else {
+            put_random(store, rnd(POOL), (gint)rnd(8));
+            check_read(store, rnd(POOL), "put+read");
+        }
+    }
+    store = reload_store(store, base_dir, offline_store_limit(store));
+    check_stats(store, "final");
+    offline_store_free(store);
+    remove_tree(base_dir);
+    g_free(base_dir);
+}
+
+int main(int argc, char **argv) {
+    guint seed = argc > 1 ? (guint)g_ascii_strtoull(argv[1], NULL, 10) : 1;
+    guint ops = argc > 2 ? (guint)g_ascii_strtoull(argv[2], NULL, 10) : 3000;
+    guint rounds = argc > 3 ? (guint)g_ascii_strtoull(argv[3], NULL, 10) : 3;
+    rng_state = (guint64)seed * G_GUINT64_CONSTANT(2654435761) + 1;
+    if (rng_state == 0) {
+        rng_state = 1;
+    }
+    for (guint round = 0; round < rounds; round++) {
+        run_round(seed, round, ops);
+    }
+    if (failures != 0) {
+        fprintf(stderr, "seed %u: %d failure(s)\n", seed, failures);
+        return 1;
+    }
+    printf("seed %u: ok (%u rounds x %u ops)\n", seed, rounds, ops);
+    return 0;
+}
