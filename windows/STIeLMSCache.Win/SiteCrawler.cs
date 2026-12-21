@@ -33,11 +33,11 @@ internal sealed class SiteCrawler
         public bool Scripts = true;
         public bool Docs = true;
         public bool Pdf = true;
-        public bool Video;
+        public bool Video = true;
         public bool Audio = true;
         public bool LargeFiles = true;
 
-        public static bool DefaultFor(string key) => key is not ("cache_video" or "cache_finished");
+        public static bool DefaultFor(string key) => key != "cache_finished";
 
         public static Config FromSettings() => new()
         {
@@ -99,6 +99,18 @@ internal sealed class SiteCrawler
         public long Seq;
     }
 
+    /// <summary>Orders by category priority, then FIFO. Seq is unique, so no ties.</summary>
+    private sealed class PendingOrder : IComparer<PendingItem>
+    {
+        public static readonly PendingOrder Instance = new();
+
+        public int Compare(PendingItem? x, PendingItem? y)
+        {
+            int byPriority = x!.Priority.CompareTo(y!.Priority);
+            return byPriority != 0 ? byPriority : x.Seq.CompareTo(y.Seq);
+        }
+    }
+
     private readonly OfflineStore _store;
     private readonly string _startUrl;
     private readonly string _userAgent;
@@ -108,7 +120,7 @@ internal sealed class SiteCrawler
     private readonly bool _weak;
 
     private readonly object _queueLock = new();
-    private readonly List<PendingItem> _queue = new();
+    private readonly SortedSet<PendingItem> _queue = new(PendingOrder.Instance);
     private readonly HashSet<ulong> _seen = new();
     private readonly HashSet<string> _completedIds = new();
     private long _seq;
@@ -167,7 +179,7 @@ internal sealed class SiteCrawler
         await Task.WhenAll(tasks);
         _running = false;
         string reason = _stopReason
-                        ?? (_queue.Count == 0 && _inFlight == 0 ? "Finished" : "Stopped");
+                        ?? (QueueSize() == 0 && _inFlight == 0 ? "Finished" : "Stopped");
         DebugLog.D($"crawl end: {reason} cached={_cached} queue={QueueSize()} seen={_seen.Count}");
         Finished?.Invoke(reason, _cached);
     }
@@ -233,18 +245,25 @@ internal sealed class SiteCrawler
                 }
                 if (result.Data != null)
                 {
-                    string text = Encoding.UTF8.GetString(result.Data);
+                    bool markup = IsMarkup(result.Mime);
+                    bool css = !markup && result.Mime.Contains("css");
                     if (_store.Put(item.Url, result.Mime, result.Data, KeepClassOf(item.Priority)))
                     {
                         Interlocked.Increment(ref _cached);
-                        if (IsMarkup(result.Mime))
+                        // Only markup and CSS get parsed - decoding an image or
+                        // video to a string just to discard it is pure waste.
+                        if (markup || css)
                         {
-                            LearnCompletedCourses(item.Url, text);
-                            Extract(LinkPattern, text, item.Url);
-                        }
-                        else if (result.Mime.Contains("css"))
-                        {
-                            Extract(CssUrlPattern, text, item.Url);
+                            string text = Encoding.UTF8.GetString(result.Data);
+                            if (markup)
+                            {
+                                LearnCompletedCourses(item.Url, text);
+                                Extract(LinkPattern, text, item.Url);
+                            }
+                            else
+                            {
+                                Extract(CssUrlPattern, text, item.Url);
+                            }
                         }
                     }
                 }
@@ -269,10 +288,9 @@ internal sealed class SiteCrawler
             {
                 if (_queue.Count > 0)
                 {
-                    PendingItem best = _queue
-                        .OrderBy(i => i.Priority)
-                        .ThenBy(i => i.Seq)
-                        .First();
+                    // SortedSet: Min + Remove are O(log n); the old
+                    // OrderBy/ThenBy/First sorted the whole queue per item.
+                    PendingItem best = _queue.Min!;
                     _queue.Remove(best);
                     return best;
                 }
@@ -414,9 +432,10 @@ internal sealed class SiteCrawler
         return _config.Docs;
     }
 
-    private int CategoryOf(string url)
+    private int CategoryOf(string url) => CategoryOf(url, PathOf(url));
+
+    private int CategoryOf(string url, string path)
     {
-        string path = PathOf(url);
         if (path.Contains("/inbox") || path.Contains("/message")) return CatMessages;
         if (path.Contains("/notification")) return CatNotifications;
         if (path.Contains("to_do") || path.Contains("todo")) return CatTodo;
@@ -463,9 +482,11 @@ internal sealed class SiteCrawler
 
     private void Extract(Regex pattern, string text, string baseUrl)
     {
+        // Parse the page URL once instead of per extracted link.
+        Uri? baseUri = Uri.TryCreate(baseUrl, UriKind.Absolute, out Uri? parsed) ? parsed : null;
         foreach (Match match in pattern.Matches(text))
         {
-            string? resolved = Resolve(baseUrl, match.Groups[1].Value);
+            string? resolved = Resolve(baseUri, baseUrl, match.Groups[1].Value);
             if (resolved != null)
             {
                 Enqueue(resolved);
@@ -473,11 +494,11 @@ internal sealed class SiteCrawler
         }
     }
 
-    private static string? Resolve(string baseUrl, string reference)
+    private static string? Resolve(Uri? baseUri, string baseUrl, string reference)
     {
         try
         {
-            return new Uri(new Uri(baseUrl), reference.Trim()).ToString();
+            return new Uri(baseUri ?? new Uri(baseUrl), reference.Trim()).ToString();
         }
         catch (Exception)
         {
@@ -513,6 +534,7 @@ internal sealed class SiteCrawler
             return;
         }
         ulong hash = Hash64(Canonicalize(url));
+        int priority = CategoryOf(url, path);
         lock (_queueLock)
         {
             if (_seen.Count >= MaxSeen || !_seen.Add(hash))
@@ -522,7 +544,7 @@ internal sealed class SiteCrawler
             _queue.Add(new PendingItem
             {
                 Url = url,
-                Priority = CategoryOf(url),
+                Priority = priority,
                 Seq = ++_seq
             });
             Monitor.PulseAll(_queueLock);
@@ -595,7 +617,23 @@ internal sealed class SiteCrawler
         return hash >= 0 ? url[..hash] : url;
     }
 
-    public static bool HasInternet() => NetworkInterface.GetIsNetworkAvailable();
+    // NetworkInterface.GetIsNetworkAvailable() walks the adapter list, and the
+    // WebView interception path asks on every request - memoize for a second.
+    private static long _netCheckedAt = -10000;
+    private static int _netAvailable = 1;
+
+    public static bool HasInternet()
+    {
+        long now = Environment.TickCount64;
+        if (now - Interlocked.Read(ref _netCheckedAt) < 1000)
+        {
+            return Volatile.Read(ref _netAvailable) != 0;
+        }
+        bool available = NetworkInterface.GetIsNetworkAvailable();
+        Volatile.Write(ref _netAvailable, available ? 1 : 0);
+        Interlocked.Exchange(ref _netCheckedAt, now);
+        return available;
+    }
 
     /// <summary>Wi-Fi (or wired) - desktop equivalent of "not mobile data".</summary>
     public static bool HasWifiOrWired()

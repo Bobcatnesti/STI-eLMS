@@ -282,6 +282,10 @@ public class MainActivity extends Activity {
             public void onPageFinished(WebView view, String url) {
                 progress.setVisibility(View.GONE);
                 flushCookiesIfDue();
+                // Logged out by the user: the session is gone, so caching makes no sense.
+                if (url != null && url.contains("/log_in")) {
+                    CrawlService.stop();
+                }
                 if (!autoCrawlStarted && url != null && url.contains("user_dashboard")
                         && prefs.getBoolean("auto_crawl", true)
                         && SiteCrawler.isBatteryOk(MainActivity.this)) {

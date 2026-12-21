@@ -31,7 +31,7 @@ internal sealed class OfflineStore
     private readonly string _indexPath;
     private readonly Dictionary<string, OfflineEntry> _index = new();
     private long _totalSize;
-    private bool _loaded;
+    private volatile bool _loaded;
 
     private OfflineStore()
     {
@@ -46,56 +46,65 @@ internal sealed class OfflineStore
 
     private void EnsureLoaded()
     {
+        if (_loaded)
+        {
+            return;
+        }
         lock (_lock)
         {
             if (_loaded)
             {
                 return;
             }
-            _loaded = true;
-            if (!File.Exists(_indexPath))
+            if (File.Exists(_indexPath))
             {
-                return;
-            }
-            foreach (string line in File.ReadLines(_indexPath))
-            {
-                string[] parts = line.Split('\t');
-                if (parts.Length < 5)
+                foreach (string line in File.ReadLines(_indexPath))
                 {
-                    continue;
-                }
-                try
-                {
-                    var entry = new OfflineEntry
+                    string[] parts = line.Split('\t');
+                    if (parts.Length < 5)
                     {
-                        File = parts[1],
-                        Mime = parts[2],
-                        Time = long.Parse(parts[3]),
-                        Size = long.Parse(parts[4]),
-                        KeepClass = parts.Length > 5 ? int.Parse(parts[5]) : 0
-                    };
-                    if (_index.TryGetValue(parts[0], out OfflineEntry? old))
-                    {
-                        _totalSize -= old.Size;
+                        continue;
                     }
-                    _index[parts[0]] = entry;
-                    _totalSize += entry.Size;
-                }
-                catch (FormatException)
-                {
+                    try
+                    {
+                        var entry = new OfflineEntry
+                        {
+                            File = parts[1],
+                            Mime = parts[2],
+                            Time = long.Parse(parts[3]),
+                            Size = long.Parse(parts[4]),
+                            KeepClass = parts.Length > 5 ? int.Parse(parts[5]) : 0
+                        };
+                        if (_index.TryGetValue(parts[0], out OfflineEntry? old))
+                        {
+                            _totalSize -= old.Size;
+                        }
+                        _index[parts[0]] = entry;
+                        _totalSize += entry.Size;
+                    }
+                    catch (FormatException)
+                    {
+                    }
                 }
             }
+            // Only flag a complete load: a failed read is retried next time.
+            _loaded = true;
         }
     }
 
     public bool Has(string url)
     {
         EnsureLoaded();
+        string file;
         lock (_lock)
         {
-            return _index.TryGetValue(url, out OfflineEntry? entry)
-                   && File.Exists(Path.Combine(_dir, entry.File));
+            if (!_index.TryGetValue(url, out OfflineEntry? entry))
+            {
+                return false;
+            }
+            file = entry.File;
         }
+        return File.Exists(Path.Combine(_dir, file));
     }
 
     public int Count
@@ -125,32 +134,60 @@ internal sealed class OfflineStore
     public (Stream Stream, string Mime)? Open(string url)
     {
         EnsureLoaded();
+        string file;
+        string mime;
         lock (_lock)
         {
             if (!_index.TryGetValue(url, out OfflineEntry? entry))
             {
                 return null;
             }
-            string path = Path.Combine(_dir, entry.File);
-            if (!File.Exists(path))
-            {
-                return null;
-            }
-            return (File.OpenRead(path), entry.Mime);
+            file = entry.File;
+            mime = entry.Mime;
+        }
+        // Open outside the lock: the crawler must not stall the UI thread
+        // while it writes or compacts the index. FileShare.Delete lets
+        // eviction delete the file while it is being served.
+        try
+        {
+            var stream = new FileStream(Path.Combine(_dir, file), FileMode.Open,
+                FileAccess.Read, FileShare.Read | FileShare.Delete,
+                64 * 1024, FileOptions.SequentialScan);
+            return (stream, mime);
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
         }
     }
 
     public byte[]? Read(string url)
     {
         EnsureLoaded();
+        string file;
         lock (_lock)
         {
             if (!_index.TryGetValue(url, out OfflineEntry? entry))
             {
                 return null;
             }
-            string path = Path.Combine(_dir, entry.File);
-            return File.Exists(path) ? File.ReadAllBytes(path) : null;
+            file = entry.File;
+        }
+        try
+        {
+            return File.ReadAllBytes(Path.Combine(_dir, file));
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
         }
     }
 
@@ -166,14 +203,17 @@ internal sealed class OfflineStore
     public bool Put(string url, string mime, byte[] data, int keepClass)
     {
         EnsureLoaded();
+        if (data.Length > LimitBytes)
+        {
+            return false;
+        }
+        // Write the payload outside the lock: a multi-MB write must not stall
+        // cache reads on the UI thread. A concurrent Clear can at worst leave
+        // an orphaned file, never a broken index.
+        string name = Sha1(url);
+        File.WriteAllBytes(Path.Combine(_dir, name), data);
         lock (_lock)
         {
-            if (data.Length > LimitBytes)
-            {
-                return false;
-            }
-            string name = Sha1(url);
-            File.WriteAllBytes(Path.Combine(_dir, name), data);
             if (_index.TryGetValue(url, out OfflineEntry? old))
             {
                 _totalSize -= old.Size;
@@ -194,8 +234,8 @@ internal sealed class OfflineStore
             {
                 CompactIndex();
             }
-            return true;
         }
+        return true;
     }
 
     private bool EvictIfNeeded()
@@ -214,7 +254,18 @@ internal sealed class OfflineStore
                 break;
             }
             _index.Remove(victim.Key);
-            File.Delete(Path.Combine(_dir, victim.Value.File));
+            try
+            {
+                File.Delete(Path.Combine(_dir, victim.Value.File));
+            }
+            catch (IOException)
+            {
+                // Still open for reading; the index entry is gone, so the
+                // file is just orphaned until the next Clear().
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
             _totalSize -= victim.Value.Size;
         }
         return true;
@@ -258,7 +309,16 @@ internal sealed class OfflineStore
             _totalSize = 0;
             foreach (string file in Directory.GetFiles(_dir))
             {
-                File.Delete(file);
+                try
+                {
+                    File.Delete(file);
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
             }
         }
     }

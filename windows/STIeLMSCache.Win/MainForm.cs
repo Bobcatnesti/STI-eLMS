@@ -274,6 +274,19 @@ public sealed class MainForm : Form
     {
         base.OnLoad(e);
         DebugLog.Enabled = AppSettings.DebugEnabled;
+        // Parse the offline index on a worker so the first intercepted
+        // request doesn't pay for it on the UI thread.
+        _ = System.Threading.Tasks.Task.Run(() =>
+        {
+            try
+            {
+                _ = OfflineStore.Instance.Count;
+            }
+            catch
+            {
+                // A failed warm-up is retried lazily by the next store call.
+            }
+        });
         await InitializeWebViewAsync();
     }
 
@@ -384,6 +397,13 @@ public sealed class MainForm : Form
         _offlinePanel.Visible = !e.IsSuccess;
 
         string? url = _webView.Source?.ToString();
+        // Logged out by the user: the session is gone, so caching makes no sense.
+        if (url != null && (url.Contains("/log_in") || url.Contains("login.microsoftonline")))
+        {
+            _crawler?.Stop();
+            Text = "STI eLMS";
+        }
+
         if (!_autoCrawlStarted && url != null && url.Contains("user_dashboard")
             && AppSettings.AutoCrawl && HasBatteryForCrawl())
         {
@@ -621,10 +641,11 @@ public sealed class MainForm : Form
         {
             return false;
         }
-        string host = uri.Host.ToLowerInvariant();
+        string host = uri.Host; // Uri already normalizes DNS names to lowercase.
         foreach (string suffix in InternalHostSuffixes)
         {
-            if (host == suffix || host.EndsWith("." + suffix, StringComparison.Ordinal))
+            if (host.Equals(suffix, StringComparison.OrdinalIgnoreCase)
+                || host.EndsWith("." + suffix, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
