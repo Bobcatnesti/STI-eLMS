@@ -11,6 +11,7 @@ import android.content.SharedPreferences;
 import android.os.Build;
 import android.os.IBinder;
 import android.webkit.WebSettings;
+import android.widget.Toast;
 
 /**
  * Keeps the offline crawl alive in the background (foreground service), so
@@ -33,20 +34,32 @@ public class CrawlService extends Service {
     private long crawlStartMs;
     private long lastNotifMs;
     private String lastNotifText;
+    /** Set when the crawl is over: late progress posts must not resurrect the notification. */
+    private boolean finished;
 
     static boolean isRunning() {
         return crawler != null && crawler.isRunning();
     }
 
-    static void start(Context context, String startUrl, boolean requireWifi) {
+    /** @return false when the system refused to start the service. */
+    static boolean start(Context context, String startUrl, boolean requireWifi) {
         Intent intent = new Intent(context, CrawlService.class)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_URL, startUrl)
                 .putExtra(EXTRA_REQUIRE_WIFI, requireWifi);
-        if (Build.VERSION.SDK_INT >= 26) {
-            context.startForegroundService(intent);
-        } else {
-            context.startService(intent);
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                context.startForegroundService(intent);
+            } else {
+                context.startService(intent);
+            }
+            return true;
+        } catch (RuntimeException e) {
+            // Android 12+ refuses foreground-service starts from the background.
+            DebugLog.w("crawl service start failed: " + e);
+            Toast.makeText(context, "Could not start caching in the background",
+                    Toast.LENGTH_LONG).show();
+            return false;
         }
     }
 
@@ -87,12 +100,23 @@ public class CrawlService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             stop();
+            // No crawl to finish (e.g. the process was restarted): the service
+            // itself must go, or it lingers in the foreground forever.
+            if (!isRunning()) {
+                if (Build.VERSION.SDK_INT >= 24) {
+                    stopForeground(STOP_FOREGROUND_REMOVE);
+                } else {
+                    stopForeground(true);
+                }
+                stopSelf();
+            }
             return START_NOT_STICKY;
         }
         if (isRunning()) {
             return START_NOT_STICKY;
         }
 
+        finished = false;
         ensureChannel();
         startForeground(NOTIF_ID, buildNotification("Starting...", storageLine(0), true, false));
 
@@ -116,6 +140,7 @@ public class CrawlService extends Service {
                     }
                 });
         crawler.start();
+        // TODO F-38: no wake lock; the crawl can stall while the device deep-sleeps.
         return START_NOT_STICKY;
     }
 
@@ -193,6 +218,9 @@ public class CrawlService extends Service {
     }
 
     private void updateNotification(int cached, int queued, boolean paused, String note) {
+        if (finished) {
+            return; // a late onProgress after onFinished must not re-post
+        }
         // ETA from the observed rate (pages per ms since this crawl started).
         String eta = "";
         if (!paused && cached > 0 && queued > 0 && crawlStartMs > 0) {
@@ -215,6 +243,9 @@ public class CrawlService extends Service {
     }
 
     private void finishNotification(String reason, int cached) {
+        finished = true;
+        // The crawler is done: don't keep the Service reachable from a static.
+        crawler = null;
         String pages = cached + (cached == 1 ? " page cached" : " pages cached");
         notificationManager.notify(NOTIF_ID, buildNotification(
                 reason + " - " + pages, storageLine(0), false, false));
@@ -224,5 +255,14 @@ public class CrawlService extends Service {
             stopForeground(false);
         }
         stopSelf();
+    }
+
+    @Override
+    public void onDestroy() {
+        if (crawler != null) {
+            crawler.stop();
+            crawler = null;
+        }
+        super.onDestroy();
     }
 }

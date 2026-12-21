@@ -13,10 +13,11 @@ import java.io.InputStream;
 import java.io.PrintWriter;
 import java.security.MessageDigest;
 import java.util.ArrayList;
-import java.util.Iterator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -48,8 +49,9 @@ class OfflineStore {
     private final File dir;
     private final File indexPath;
     private final Map<String, Entry> index = new ConcurrentHashMap<>();
-    private long totalSize;
-    private long maxTotalBytes;
+    // Read outside the lock (bytes(), limitBytes()), written under it.
+    private volatile long totalSize;
+    private volatile long maxTotalBytes;
     private boolean loaded;
 
     private static OfflineStore instance;
@@ -115,6 +117,22 @@ class OfflineStore {
                 }
             }
         } catch (IOException ignored) {
+        }
+        // Drop files left behind by a crash between writing the data file and
+        // its index line (or by an interrupted eviction): the index is truth.
+        Set<String> referenced = new HashSet<>();
+        for (Entry entry : index.values()) {
+            referenced.add(entry.file);
+        }
+        File[] files = dir.listFiles();
+        if (files != null) {
+            for (File file : files) {
+                if (file.isFile() && !file.getName().equals(indexPath.getName())
+                        && !referenced.contains(file.getName())) {
+                    //noinspection ResultOfMethodCallIgnored
+                    file.delete();
+                }
+            }
         }
     }
 
@@ -207,8 +225,68 @@ class OfflineStore {
         appendIndex(url);
         if (evicted) {
             compactIndex();
+        } else {
+            compactIndexIfBloated();
         }
         return true;
+    }
+
+    /**
+     * Streams a response body straight to disk instead of buffering it in the
+     * heap: safe for multi-hundred-MB PDFs and videos on weak phones.
+     * The stream is consumed but not closed: the caller owns it.
+     *
+     * @param maxBytes cap for this response (e.g. the large-file limit), <= 0 = store limit.
+     * @return true when the response was stored.
+     */
+    boolean putStream(String url, String mime, InputStream in, long maxBytes, int keepClass) {
+        ensureLoaded();
+        long limit = maxBytes <= 0 ? maxTotalBytes : Math.min(maxBytes, maxTotalBytes);
+        String name = sha1(url);
+        File file = new File(dir, name);
+        long written = 0;
+        // Stream to the final file outside the lock: a big download must not
+        // stall the notification or a concurrent settings change.
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                written += read;
+                if (written > limit) {
+                    out.close();
+                    //noinspection ResultOfMethodCallIgnored
+                    file.delete();
+                    DebugLog.d("skip oversized stream " + url);
+                    return false;
+                }
+                out.write(buffer, 0, read);
+            }
+        } catch (IOException e) {
+            //noinspection ResultOfMethodCallIgnored
+            file.delete();
+            return false;
+        }
+        synchronized (this) {
+            if (written > maxTotalBytes) {
+                //noinspection ResultOfMethodCallIgnored
+                file.delete();
+                return false;
+            }
+            Entry old = index.put(url,
+                    new Entry(name, mime, System.currentTimeMillis(), written, keepClass));
+            if (old != null) {
+                totalSize -= old.size;
+            }
+            totalSize += written;
+            boolean evicted = evictIfNeeded();
+            appendIndex(url);
+            if (evicted) {
+                compactIndex();
+            } else {
+                compactIndexIfBloated();
+            }
+            return true;
+        }
     }
 
     private boolean evictIfNeeded() {
@@ -253,6 +331,18 @@ class OfflineStore {
                         + entry.time + "\t" + entry.size + "\t" + entry.keepClass);
             }
         } catch (IOException ignored) {
+        }
+    }
+
+    /**
+     * The index is append-only between compactions, so it grows with every
+     * put. Compact once it holds roughly twice the live entries (or 512 KB),
+     * keeping load time bounded.
+     */
+    private void compactIndexIfBloated() {
+        long liveThreshold = Math.max(512 * 1024, index.size() * 256L);
+        if (indexPath.length() > 2 * liveThreshold) {
+            compactIndex();
         }
     }
 

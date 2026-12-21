@@ -11,6 +11,7 @@ import java.util.Locale;
  * Tiny in-app debug log: a 300-line ring buffer mirrored to logcat, shown by
  * the "Debug log" menu entry. Disabled by default - every write is a no-op
  * until the user turns "Debug logging" on.
+ * Messages can contain URLs and titles verbatim: redact before sharing (F-30).
  */
 final class DebugLog {
 
@@ -49,14 +50,6 @@ final class DebugLog {
         append("W", message);
     }
 
-    static void e(String message) {
-        if (!enabled) {
-            return;
-        }
-        Log.e(TAG, message);
-        append("E", message);
-    }
-
     private static synchronized void append(String level, String message) {
         LINES.addLast(TIME.format(new Date()) + " " + level + " " + message);
         while (LINES.size() > MAX_LINES) {
@@ -70,9 +63,5 @@ final class DebugLog {
             sb.append(line).append('\n');
         }
         return sb.toString();
-    }
-
-    static synchronized void clear() {
-        LINES.clear();
     }
 }

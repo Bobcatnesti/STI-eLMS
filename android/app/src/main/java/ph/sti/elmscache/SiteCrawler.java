@@ -50,48 +50,75 @@ class SiteCrawler {
 
     /** Which kinds of content the crawler is allowed to store. */
     static final class Config {
-        boolean enrolled = true;
-        boolean finished = false;
-        boolean messages = true;
-        boolean notifications = true;
-        boolean todo = true;
-        boolean calendar = true;
-        boolean files = true;
-        boolean otherPages = true;
-        boolean images = true;
-        boolean styles = true;
-        boolean scripts = true;
-        boolean docs = true;
-        boolean pdf = true;
-        boolean video = false;
-        boolean audio = true;
-        boolean largeFiles = true;
+        boolean enrolled = defaultFor("cache_enrolled");
+        boolean finished = defaultFor("cache_finished");
+        boolean messages = defaultFor("cache_messages");
+        boolean notifications = defaultFor("cache_notifications");
+        boolean todo = defaultFor("cache_todo");
+        boolean calendar = defaultFor("cache_calendar");
+        boolean files = defaultFor("cache_files");
+        boolean otherPages = defaultFor("cache_other_pages");
+        boolean images = defaultFor("cache_images");
+        boolean styles = defaultFor("cache_styles");
+        boolean scripts = defaultFor("cache_scripts");
+        boolean docs = defaultFor("cache_docs");
+        boolean pdf = defaultFor("cache_pdf");
+        boolean video = defaultFor("cache_video");
+        boolean audio = defaultFor("cache_audio");
+        boolean largeFiles = defaultFor("cache_large_files");
     }
 
-    /** Category defaults: everything on except Video and Finished course. */
+    /**
+     * The one place cache-type defaults live: everything on except Video and
+     * Finished course. Used by Config, fromPrefs and the menu.
+     */
+    private static final Map<String, Boolean> CACHE_DEFAULTS;
+
+    static {
+        Map<String, Boolean> defaults = new java.util.HashMap<>();
+        defaults.put("cache_enrolled", true);
+        defaults.put("cache_finished", false);
+        defaults.put("cache_messages", true);
+        defaults.put("cache_notifications", true);
+        defaults.put("cache_todo", true);
+        defaults.put("cache_calendar", true);
+        defaults.put("cache_files", true);
+        defaults.put("cache_other_pages", true);
+        defaults.put("cache_images", true);
+        defaults.put("cache_styles", true);
+        defaults.put("cache_scripts", true);
+        defaults.put("cache_docs", true);
+        defaults.put("cache_pdf", true);
+        defaults.put("cache_video", false);
+        defaults.put("cache_audio", true);
+        defaults.put("cache_large_files", true);
+        CACHE_DEFAULTS = Collections.unmodifiableMap(defaults);
+    }
+
     static boolean defaultFor(String key) {
-        return !("cache_video".equals(key) || "cache_finished".equals(key));
+        Boolean value = CACHE_DEFAULTS.get(key);
+        return value == null || value;
     }
 
     /** Reads the "What to cache" selections from preferences. */
     static Config fromPrefs(SharedPreferences prefs) {
         Config config = new Config();
-        config.enrolled = prefs.getBoolean("cache_enrolled", true);
+        config.enrolled = prefs.getBoolean("cache_enrolled", defaultFor("cache_enrolled"));
         config.finished = prefs.getBoolean("cache_finished", defaultFor("cache_finished"));
-        config.messages = prefs.getBoolean("cache_messages", true);
-        config.notifications = prefs.getBoolean("cache_notifications", true);
-        config.todo = prefs.getBoolean("cache_todo", true);
-        config.calendar = prefs.getBoolean("cache_calendar", true);
-        config.files = prefs.getBoolean("cache_files", true);
-        config.otherPages = prefs.getBoolean("cache_other_pages", true);
-        config.images = prefs.getBoolean("cache_images", true);
-        config.styles = prefs.getBoolean("cache_styles", true);
-        config.scripts = prefs.getBoolean("cache_scripts", true);
-        config.docs = prefs.getBoolean("cache_docs", true);
-        config.pdf = prefs.getBoolean("cache_pdf", true);
+        config.messages = prefs.getBoolean("cache_messages", defaultFor("cache_messages"));
+        config.notifications = prefs.getBoolean("cache_notifications", defaultFor("cache_notifications"));
+        config.todo = prefs.getBoolean("cache_todo", defaultFor("cache_todo"));
+        config.calendar = prefs.getBoolean("cache_calendar", defaultFor("cache_calendar"));
+        config.files = prefs.getBoolean("cache_files", defaultFor("cache_files"));
+        config.otherPages = prefs.getBoolean("cache_other_pages", defaultFor("cache_other_pages"));
+        config.images = prefs.getBoolean("cache_images", defaultFor("cache_images"));
+        config.styles = prefs.getBoolean("cache_styles", defaultFor("cache_styles"));
+        config.scripts = prefs.getBoolean("cache_scripts", defaultFor("cache_scripts"));
+        config.docs = prefs.getBoolean("cache_docs", defaultFor("cache_docs"));
+        config.pdf = prefs.getBoolean("cache_pdf", defaultFor("cache_pdf"));
         config.video = prefs.getBoolean("cache_video", defaultFor("cache_video"));
-        config.audio = prefs.getBoolean("cache_audio", true);
-        config.largeFiles = prefs.getBoolean("cache_large_files", true);
+        config.audio = prefs.getBoolean("cache_audio", defaultFor("cache_audio"));
+        config.largeFiles = prefs.getBoolean("cache_large_files", defaultFor("cache_large_files"));
         return config;
     }
 
@@ -113,6 +140,8 @@ class SiteCrawler {
     private static final int MAX_SEEN_NORMAL = 100000;
     private static final int MAX_SEEN_WEAK = 15000;
     private static final long PAUSE_POLL_MS = 5000;
+    /** After a minute under memory pressure, resume anyway: the signal may never clear. */
+    private static final long MEMORY_PAUSE_TIMEOUT_MS = 60000;
     private static final int MIN_BATTERY = 15;
     private static final long LARGE_FILE_BYTES = 10L * 1024 * 1024;
 
@@ -167,6 +196,7 @@ class SiteCrawler {
 
     private volatile boolean running = true;
     private volatile boolean memoryPaused;
+    private volatile long memoryPausedSince;
     private volatile boolean background;
 
     void setBackground(boolean value) {
@@ -253,15 +283,11 @@ class SiteCrawler {
             return;
         }
         Config config = config();
-        java.util.List<Task> kept = new java.util.ArrayList<>();
-        Task task;
-        while ((task = queue.poll()) != null) {
-            if (shouldCache(task.url, guessMime(task.url), config)) {
-                kept.add(task);
-            }
-        }
-        queue.addAll(kept);
-        DebugLog.d("pruned queue, " + kept.size() + " kept");
+        // Best effort: removeIf reaches every element already in the queue
+        // without draining it, so workers polling concurrently can never be
+        // starved by a prune that empties the queue and re-adds it later.
+        queue.removeIf(task -> !shouldCache(task.url, guessMime(task.url), config));
+        DebugLog.d("pruned queue, " + queue.size() + " left");
     }
 
     boolean isRunning() {
@@ -272,12 +298,18 @@ class SiteCrawler {
         running = false;
     }
 
-    /** Pause while the system reports memory pressure; resumes when cleared. */
+    /** Pause while the system reports memory pressure; resumes when cleared or after a minute. */
     void setMemoryPaused(boolean paused) {
-        if (memoryPaused != paused) {
-            DebugLog.d(paused ? "crawl paused: memory pressure" : "crawl resumed: memory ok");
+        if (paused == memoryPaused) {
+            return;
+        }
+        if (paused) {
+            memoryPausedSince = System.currentTimeMillis();
+        } else {
+            memoryPausedSince = 0;
         }
         memoryPaused = paused;
+        DebugLog.d(paused ? "crawl paused: memory pressure" : "crawl resumed: memory ok");
     }
 
     void start() {
@@ -293,7 +325,12 @@ class SiteCrawler {
         final AtomicInteger processed = new AtomicInteger();
         final AtomicReference<String> stopReason = new AtomicReference<>();
 
-        String first = stripFragment(startUrl);
+        String first = allowedUrl(startUrl);
+        if (first == null) {
+            // Same rules as every enqueued link: https on an STI host only.
+            DebugLog.w("seed rejected, falling back to home: " + startUrl);
+            first = "https://elms.sti.edu/";
+        }
         seen.add(hash64(first));
         queue.add(newTask(first));
 
@@ -323,6 +360,7 @@ class SiteCrawler {
         }
 
         while (running && cached.get() < maxPages) {
+            // TODO F-39: the limit counts only stored pages; skipped pages don't count.
             if (stopReason.get() != null) {
                 break;
             }
@@ -376,10 +414,17 @@ class SiteCrawler {
                     return;
                 }
                 if (memoryPaused) {
-                    queue.add(task);
-                    report(cached.get(), queue.size(), true, "Paused - low memory");
-                    sleep(2000);
-                    continue;
+                    if (memoryPausedSince > 0 && System.currentTimeMillis() - memoryPausedSince
+                            > MEMORY_PAUSE_TIMEOUT_MS) {
+                        // Android may never send a matching "memory ok" trim level;
+                        // don't let the crawl stay paused forever.
+                        setMemoryPaused(false);
+                    } else {
+                        queue.add(task);
+                        report(cached.get(), queue.size(), true, "Paused - low memory");
+                        sleep(2000);
+                        continue;
+                    }
                 }
                 // Already cached: still walk its links so a resumed crawl does
                 // not miss pages reachable only through cached pages.
@@ -416,7 +461,7 @@ class SiteCrawler {
                 }
                 report(cached.get(), queue.size() + 1, false, null);
 
-                Fetch fetch = fetch(url);
+                Fetch fetch = fetch(url, keepClassOf(task.priority));
                 if (fetch.stopReason != null) {
                     stopReason.compareAndSet(null, fetch.stopReason);
                     running = false;
@@ -428,15 +473,22 @@ class SiteCrawler {
                     sleep(30000);
                     continue;
                 }
-                if (fetch.data != null
+                if (fetch.stored) {
+                    // Binary responses were streamed straight to disk by fetch().
+                    cached.incrementAndGet();
+                } else if (fetch.data != null
                         && store.put(url, fetch.mime, fetch.data, keepClassOf(task.priority))) {
                     cached.incrementAndGet();
+                    // TODO F-26: decode with the Content-Type charset instead of assuming UTF-8.
                     String text = new String(fetch.data, StandardCharsets.UTF_8);
+                    // Links resolve against the final URL after redirects, even
+                    // though the copy is stored under the original URL.
+                    String base = fetch.baseUrl != null ? fetch.baseUrl : url;
                     if (isMarkup(fetch.mime)) {
                         learnCompletedCourses(url, text);
-                        extract(LINK, text, url, queue, seen);
+                        extract(LINK, text, base, queue, seen);
                     } else if (fetch.mime.contains("css")) {
-                        extract(CSS_URL, text, url, queue, seen);
+                        extract(CSS_URL, text, base, queue, seen);
                     }
                 }
                 sleep(background ? delayMs * 3 : delayMs); // politeness delay per worker
@@ -453,6 +505,7 @@ class SiteCrawler {
     }
 
     /** Learns finished-course ids from the user's "Completed" page. */
+    // TODO F-42: regex heuristic on the completed page; structured data would be exact.
     private void learnCompletedCourses(String url, String html) {
         if (!pathOf(url).contains("/user/completed/")) {
             return;
@@ -470,11 +523,15 @@ class SiteCrawler {
     private static final class Fetch {
         String mime;
         byte[] data;
+        /** Final URL after redirects: the base for link extraction. */
+        String baseUrl;
+        /** The body was streamed straight to the store, nothing kept in memory. */
+        boolean stored;
         String stopReason;
         boolean rateLimited;
     }
 
-    private Fetch fetch(String url) {
+    private Fetch fetch(String url, int keepClass) {
         Config config = config();
         Fetch result = new Fetch();
         HttpURLConnection connection = null;
@@ -486,14 +543,19 @@ class SiteCrawler {
             connection.setRequestProperty("User-Agent", userAgent);
             // Transfer compressed: much less data for HTML/CSS/JS.
             connection.setRequestProperty("Accept-Encoding", "gzip");
-            String cookie = CookieManager.getInstance().getCookie(url);
-            if (cookie != null) {
-                connection.setRequestProperty("Cookie", cookie);
+            // Only hand session cookies to STI hosts: redirects must never
+            // carry them to another domain.
+            if (isStiHost(hostOf(url))) {
+                String cookie = CookieManager.getInstance().getCookie(url);
+                if (cookie != null) {
+                    connection.setRequestProperty("Cookie", cookie);
+                }
             }
 
             int code = connection.getResponseCode();
 
             // Persist refreshed session cookies (WebView's jar is not fed automatically).
+            // TODO F-15: HttpURLConnection hides some raw response headers; a socket-level client would expose them all.
             Map<String, List<String>> headers = connection.getHeaderFields();
             for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
                 if (entry.getKey() != null && entry.getKey().equalsIgnoreCase("set-cookie")) {
@@ -504,6 +566,7 @@ class SiteCrawler {
             }
 
             String finalUrl = connection.getURL().toString();
+            result.baseUrl = finalUrl;
             if (finalUrl.contains("login.microsoftonline") || finalUrl.contains("/log_in")) {
                 result.stopReason = "Session expired - log in again";
                 DebugLog.w("session expired at " + finalUrl);
@@ -536,12 +599,25 @@ class SiteCrawler {
                 return result;
             }
             try (InputStream in = openStream(connection)) {
-                int hint = length > 0 ? (int) Math.min(length, 8L * 1024 * 1024) : 8192;
-                byte[] data = readAll(in, config.largeFiles ? Long.MAX_VALUE : LARGE_FILE_BYTES, hint);
-                if (data != null) {
+                long maxBytes = config.largeFiles ? Long.MAX_VALUE : LARGE_FILE_BYTES;
+                if (isMarkup(mime) || mime.contains("css")) {
+                    // Markup and CSS are small and needed as text for link
+                    // extraction, so they stay in memory.
+                    int hint = length > 0 ? (int) Math.min(length, 8L * 1024 * 1024) : 8192;
+                    byte[] data = readAll(in, maxBytes, hint);
+                    if (data != null) {
+                        result.mime = mime;
+                        result.data = data;
+                        DebugLog.d("200 " + mime + " " + data.length + "B " + url);
+                    }
+                } else if (store.putStream(url, mime, in, maxBytes, keepClass)) {
+                    // Everything else (images, PDFs, video, audio, files) is
+                    // streamed straight to disk: big responses never sit in
+                    // the heap and can't OOM the app.
                     result.mime = mime;
-                    result.data = data;
-                    DebugLog.d("200 " + mime + " " + data.length + "B " + url);
+                    result.stored = true;
+                    DebugLog.d("200 " + mime + " streamed "
+                            + (length > 0 ? length + "B " : "") + url);
                 }
             }
         } catch (IOException e) {
@@ -707,35 +783,8 @@ class SiteCrawler {
     }
 
     private void enqueue(String url, BlockingQueue<Task> queue, Set<Long> seen) {
+        url = allowedUrl(url);
         if (url == null) {
-            return;
-        }
-        url = stripFragment(url);
-        if (!url.startsWith("http://") && !url.startsWith("https://")) {
-            return;
-        }
-        String lower = url.toLowerCase(Locale.US);
-        // Redirect helpers: they just bounce to a target that is crawled anyway.
-        if (lower.contains("select_language") || lower.contains("/account/configure")) {
-            return;
-        }
-        URI uri;
-        try {
-            uri = new URI(url);
-        } catch (Exception e) {
-            return;
-        }
-        String host = uri.getHost();
-        if (host == null) {
-            return;
-        }
-        host = host.toLowerCase(Locale.US);
-        if (!host.equals("elms.sti.edu") && !host.endsWith(".sti.edu")) {
-            return;
-        }
-        String path = uri.getPath() == null ? "" : uri.getPath().toLowerCase(Locale.US);
-        if (path.contains("log_out") || path.contains("logout") || path.contains("sign_out")
-                || path.contains("/delete") || path.contains("/auth/")) {
             return;
         }
         if (seen.size() >= maxSeen) {
@@ -746,7 +795,67 @@ class SiteCrawler {
         }
     }
 
+    /**
+     * The one URL policy for seeds and discovered links: https on STI hosts
+     * only, no redirect helpers, no destructive/auth paths.
+     *
+     * @return the cleaned URL when it is safe to crawl, else null.
+     */
+    private static String allowedUrl(String url) {
+        if (url == null) {
+            return null;
+        }
+        url = stripFragment(url);
+        if (!url.startsWith("https://")) {
+            return null;
+        }
+        String lower = url.toLowerCase(Locale.US);
+        // Redirect helpers: they just bounce to a target that is crawled anyway.
+        if (lower.contains("select_language") || lower.contains("/account/configure")) {
+            return null;
+        }
+        URI uri;
+        try {
+            uri = new URI(url);
+        } catch (Exception e) {
+            return null;
+        }
+        String host = uri.getHost();
+        if (host == null) {
+            return null;
+        }
+        host = host.toLowerCase(Locale.US);
+        if (!host.equals("elms.sti.edu") && !host.endsWith(".sti.edu")) {
+            return null;
+        }
+        String path = uri.getPath() == null ? "" : uri.getPath().toLowerCase(Locale.US);
+        // TODO F-17: GET can still have side effects; this deny-list is best effort.
+        if (path.contains("log_out") || path.contains("logout") || path.contains("sign_out")
+                || path.contains("/delete") || path.contains("/auth/")) {
+            return null;
+        }
+        return url;
+    }
+
+    private static String hostOf(String url) {
+        try {
+            return new URI(url).getHost();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** True for sti.edu or any *.sti.edu host. */
+    private static boolean isStiHost(String host) {
+        if (host == null) {
+            return false;
+        }
+        host = host.toLowerCase(Locale.US);
+        return host.equals("sti.edu") || host.endsWith(".sti.edu");
+    }
+
     /** 64-bit FNV-1a: URLs cost ~8 bytes instead of a whole string each. */
+    // TODO F-33: 64-bit FNV can collide; a Set of URLs would be exact at a memory cost.
     private static long hash64(String value) {
         long hash = 0xcbf29ce484222325L;
         for (int i = 0; i < value.length(); i++) {
@@ -810,9 +919,9 @@ class SiteCrawler {
         return hash >= 0 ? url.substring(0, hash) : url;
     }
 
-    private long lastReportMs;
-    private int lastReportCached = -1;
-    private boolean lastReportPaused;
+    private volatile long lastReportMs;
+    private volatile int lastReportCached = -1;
+    private volatile boolean lastReportPaused;
 
     private void report(int cached, int queued, boolean paused, String note) {
         long now = System.currentTimeMillis();

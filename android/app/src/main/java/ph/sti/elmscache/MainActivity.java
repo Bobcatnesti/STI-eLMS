@@ -30,7 +30,6 @@ import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
-import android.webkit.WebStorage;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
@@ -74,6 +73,8 @@ public class MainActivity extends Activity {
     private TextView menuButton;
     private View edgeHandle;
     private Runnable fadeMenuButton;
+    /** URL of the last main-frame navigation, for the legacy error callback. */
+    private String mainFrameUrl;
 
     private String pendingDownloadUrl;
     private String pendingDownloadDisposition;
@@ -119,8 +120,11 @@ public class MainActivity extends Activity {
         menuLp.gravity = Gravity.TOP | Gravity.START;
         int screenW = getResources().getDisplayMetrics().widthPixels;
         int screenH = getResources().getDisplayMetrics().heightPixels;
-        menuLp.leftMargin = prefs.getInt("menu_x", screenW - buttonSize - dp(16));
-        menuLp.topMargin = prefs.getInt("menu_y", screenH - buttonSize - dp(80));
+        // A saved position may predate a rotation or a smaller screen: clamp it.
+        int menuX = prefs.getInt("menu_x", screenW - buttonSize - dp(16));
+        int menuY = prefs.getInt("menu_y", screenH - buttonSize - dp(80));
+        menuLp.leftMargin = Math.max(0, Math.min(menuX, screenW - buttonSize));
+        menuLp.topMargin = Math.max(0, Math.min(menuY, screenH - buttonSize));
         menuButton.setOnClickListener(v -> openOptionsMenu());
         menuButton.setOnTouchListener(new View.OnTouchListener() {
             float downX;
@@ -163,6 +167,8 @@ public class MainActivity extends Activity {
                     case MotionEvent.ACTION_UP:
                         if (!dragging) {
                             v.performClick();
+                            // ACTION_DOWN cancelled the pending fade: re-post it.
+                            scheduleMenuFade(v);
                         } else {
                             View parent = (View) v.getParent();
                             // Snap to the nearest side edge.
@@ -222,7 +228,6 @@ public class MainActivity extends Activity {
         s.setLoadWithOverviewMode(true);
         s.setBuiltInZoomControls(true);
         s.setDisplayZoomControls(false);
-        s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         s.setSupportMultipleWindows(true);
         s.setJavaScriptCanOpenWindowsAutomatically(true);
         s.setMediaPlaybackRequiresUserGesture(true);
@@ -231,10 +236,7 @@ public class MainActivity extends Activity {
         webView.setVerticalScrollBarEnabled(false);
         webView.setHorizontalScrollBarEnabled(false);
         // Lean + secure: no file/content access, no geolocation, no form saving.
-        s.setAllowFileAccess(false);
-        s.setAllowContentAccess(false);
-        s.setGeolocationEnabled(false);
-        s.setSaveFormData(false);
+        harden(s);
 
         // Look like a normal Chrome browser instead of an embedded WebView,
         // otherwise Microsoft Entra ID refuses the sign-in.
@@ -283,8 +285,9 @@ public class MainActivity extends Activity {
                 progress.setVisibility(View.GONE);
                 flushCookiesIfDue();
                 if (url != null && url.contains("user_dashboard")) {
-                    // Another account on this install? Wipe the offline cache so
-                    // one user's cached pages are never readable by the next.
+                    // Another account on this install? The old user's entries are
+                    // demoted, not wiped (override instead of delete, by choice):
+                    // they stay readable until eviction replaces them.
                     view.evaluateJavascript(
                             "(function(){var m=document.documentElement.innerHTML.match(/\\/user\\/(?:show|information|enrolled|completed)\\/(\\d+)/);return m?m[1]:''})()",
                             value -> {
@@ -294,9 +297,12 @@ public class MainActivity extends Activity {
                                 }
                                 String last = prefs.getString("last_user_id", "");
                                 if (!last.isEmpty() && !last.equals(id)) {
-                                    // Override instead of delete: the old user's
-                                    // entries drop to lowest priority and are
-                                    // replaced as the new user caches.
+                                    // Override instead of delete: demoteAll(-1)
+                                    // drops the old user's entries to the lowest
+                                    // keep class, so the new user's crawl replaces
+                                    // them first. Trade-off: those pages remain on
+                                    // disk (and readable) until eviction removes
+                                    // them.
                                     offlineStore.demoteAll(-1);
                                     Toast.makeText(MainActivity.this,
                                             "New account - old cached pages will be replaced",
@@ -328,6 +334,11 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                mainFrameUrl = url;
+            }
+
+            @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (request.isForMainFrame()) {
                     showOffline();
@@ -337,8 +348,14 @@ public class MainActivity extends Activity {
             @SuppressWarnings("deprecation")
             @Override
             public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+                // Legacy callback (< API 23) also fires for subresources: only a
+                // failed main frame means the page itself is unavailable.
                 if (Build.VERSION.SDK_INT < 23) {
-                    showOffline();
+                    String current = view.getUrl();
+                    if (failingUrl != null
+                            && (failingUrl.equals(mainFrameUrl) || failingUrl.equals(current))) {
+                        showOffline();
+                    }
                 }
             }
         });
@@ -361,16 +378,46 @@ public class MainActivity extends Activity {
                 WebSettings ps = popup.getSettings();
                 ps.setJavaScriptEnabled(true);
                 ps.setDomStorageEnabled(true);
+                ps.setSupportMultipleWindows(false);
                 ps.setUserAgentString(webView.getSettings().getUserAgentString());
+                harden(ps);
                 CookieManager.getInstance().setAcceptThirdPartyCookies(popup, true);
 
                 popup.setWebViewClient(new WebViewClient() {
-                    private void take(String url) {
-                        if (url == null || url.equals("about:blank")) {
+                    private boolean closed;
+
+                    /** Detaches and destroys the popup exactly once. */
+                    private void cleanup() {
+                        if (closed) {
                             return;
                         }
-                        webView.loadUrl(url);
-                        popup.destroy();
+                        closed = true;
+                        popup.stopLoading();
+                        // Destroy after the callback returns: never inside it.
+                        popup.post(() -> {
+                            ViewGroup parent = popup.getParent() instanceof ViewGroup
+                                    ? (ViewGroup) popup.getParent() : null;
+                            if (parent != null) {
+                                parent.removeView(popup);
+                            }
+                            popup.destroy();
+                        });
+                    }
+
+                    private void take(String url) {
+                        if (closed) {
+                            return;
+                        }
+                        // Forward only real web pages: no javascript:, file:,
+                        // intent: or other schemes from a popup.
+                        if (url != null && !url.equals("about:blank")) {
+                            Uri uri = Uri.parse(url);
+                            String scheme = uri.getScheme();
+                            if ("http".equals(scheme) || "https".equals(scheme)) {
+                                webView.loadUrl(url);
+                            }
+                        }
+                        cleanup();
                     }
 
                     @Override
@@ -389,6 +436,13 @@ public class MainActivity extends Activity {
                     @Override
                     public void onPageStarted(WebView v, String url, android.graphics.Bitmap favicon) {
                         take(url);
+                    }
+
+                    @Override
+                    public void onReceivedError(WebView v, WebResourceRequest request, WebResourceError error) {
+                        if (request.isForMainFrame()) {
+                            cleanup();
+                        }
                     }
                 });
 
@@ -414,6 +468,15 @@ public class MainActivity extends Activity {
         s.setBlockNetworkImage(blockImages);
     }
 
+    /** Security-relevant settings shared by the main WebView and popups. */
+    private static void harden(WebSettings s) {
+        s.setAllowFileAccess(false);
+        s.setAllowContentAccess(false);
+        s.setGeolocationEnabled(false);
+        s.setSaveFormData(false);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+    }
+
     /** @return true when the URL was handled outside the WebView. */
     private boolean handleUrl(String url) {
         if (url == null) {
@@ -437,11 +500,22 @@ public class MainActivity extends Activity {
         if (scheme.equals("intent")) {
             try {
                 Intent intent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME);
+                Uri data = intent.getData();
+                String dataScheme = data == null ? null : data.getScheme();
+                // Only ever open a web/mail link: a crafted intent: URL must not
+                // be able to launch arbitrary components.
+                if (!Intent.ACTION_VIEW.equals(intent.getAction()) || dataScheme == null
+                        || !(dataScheme.equals("http") || dataScheme.equals("https")
+                        || dataScheme.equals("mailto"))) {
+                    Toast.makeText(this, "Unsupported link", Toast.LENGTH_SHORT).show();
+                    return true;
+                }
                 intent.addCategory(Intent.CATEGORY_BROWSABLE);
                 intent.setComponent(null);
                 intent.setSelector(null);
                 startActivity(intent);
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                Toast.makeText(this, "No app can open this link", Toast.LENGTH_SHORT).show();
             }
             return true;
         }
@@ -449,6 +523,8 @@ public class MainActivity extends Activity {
             openExternal(uri);
             return true;
         }
+        // Unknown scheme: tell the user instead of swallowing the tap.
+        Toast.makeText(this, "Unsupported link: " + scheme, Toast.LENGTH_SHORT).show();
         return true;
     }
 
@@ -490,7 +566,8 @@ public class MainActivity extends Activity {
             dm.enqueue(request);
             Toast.makeText(this, "Downloading " + fileName, Toast.LENGTH_SHORT).show();
         } catch (Exception e) {
-            openExternal(Uri.parse(url));
+            // No cookie-less fallback: the file would just fail in another app.
+            Toast.makeText(this, "Download failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
     }
 
@@ -668,8 +745,12 @@ public class MainActivity extends Activity {
             }
             case 5:
                 webView.clearCache(true);
-                offlineStore.clear();
-                Toast.makeText(this, "Cache cleared", Toast.LENGTH_SHORT).show();
+                // Disk work (index + file deletes) off the main thread.
+                new Thread(() -> {
+                    offlineStore.clear();
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                            "Cache cleared", Toast.LENGTH_SHORT).show());
+                }, "clear-cache").start();
                 return true;
             case 7:
                 startCrawl(true);
@@ -763,8 +844,9 @@ public class MainActivity extends Activity {
                 + " limit=" + prefs.getInt("cache_limit_mb", 500) + "MB");
         DebugLog.d("store before crawl: " + offlineStore.count() + " entries, "
                 + offlineStore.bytes() / (1024 * 1024) + " MB");
-        CrawlService.start(this, startUrl, requireWifi);
-        Toast.makeText(this, "Caching site", Toast.LENGTH_SHORT).show();
+        if (CrawlService.start(this, startUrl, requireWifi)) {
+            Toast.makeText(this, "Caching site", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private static final int[] CACHE_IDS = {20, 27, 28, 29, 30, 31, 32, 33, 21, 22, 25, 23, 35, 24, 26, 34};
@@ -843,14 +925,27 @@ public class MainActivity extends Activity {
                 .setPositiveButton("OK", (dialog, which) -> {
                     int mb = 100 + bar.getProgress() * 100;
                     prefs.edit().putInt("cache_limit_mb", mb).apply();
-                    offlineStore.setLimitMb(mb);
-                    Toast.makeText(this, "Cache limit: " + mb + " MB", Toast.LENGTH_SHORT).show();
+                    // Eviction touches the disk: do it in the background.
+                    new Thread(() -> {
+                        offlineStore.setLimitMb(mb);
+                        runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                                "Cache limit: " + mb + " MB", Toast.LENGTH_SHORT).show());
+                    }, "cache-limit").start();
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
     }
 
     private void showDebugDialog() {
+        // Reading the index and the log touches the disk: gather it off the UI
+        // thread, then show the dialog.
+        new Thread(() -> {
+            final String text = buildDebugText();
+            runOnUiThread(() -> showDebugDialogUi(text));
+        }, "debug-log").start();
+    }
+
+    private String buildDebugText() {
         StringBuilder sb = new StringBuilder(DebugLog.dump());
         if (sb.length() == 0) {
             sb.append("(no log entries yet)\n");
@@ -873,10 +968,12 @@ public class MainActivity extends Activity {
             sb.append(key.replace("cache_", "")).append('=')
                     .append(prefs.getBoolean(key, SiteCrawler.defaultFor(key))).append(' ');
         }
-        sb.append('\n');
+        return sb.append('\n').toString();
+    }
 
+    private void showDebugDialogUi(String text) {
         TextView view = new TextView(this);
-        view.setText(sb.toString());
+        view.setText(text);
         view.setTextSize(10);
         view.setTypeface(Typeface.MONOSPACE);
         view.setPadding(dp(12), dp(12), dp(12), dp(12));
@@ -912,18 +1009,23 @@ public class MainActivity extends Activity {
     }
 
     private void saveDebugLog(String text) {
-        File dir = getExternalFilesDir(null);
+        final File dir = getExternalFilesDir(null);
         if (dir == null) {
             Toast.makeText(this, "No storage available", Toast.LENGTH_SHORT).show();
             return;
         }
-        File file = new File(dir, "debug-log.txt");
-        try (FileOutputStream out = new FileOutputStream(file)) {
-            out.write(text.getBytes("UTF-8"));
-            Toast.makeText(this, "Saved: " + file.getAbsolutePath(), Toast.LENGTH_LONG).show();
-        } catch (IOException e) {
-            Toast.makeText(this, "Save failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
-        }
+        final File file = new File(dir, "debug-log.txt");
+        // Writing the log is disk work: keep it off the main thread.
+        new Thread(() -> {
+            try (FileOutputStream out = new FileOutputStream(file)) {
+                out.write(text.getBytes("UTF-8"));
+                runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                        "Saved: " + file.getAbsolutePath(), Toast.LENGTH_LONG).show());
+            } catch (IOException e) {
+                runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                        "Save failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        }, "save-debug-log").start();
     }
 
     @Override

@@ -11,7 +11,7 @@
         android:maxSdkVersion="28" />
 
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
@@ -36,6 +36,7 @@
             android:name=".CrawlService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <!-- TODO F-37: dataSync foreground services have a time limit on newer Android. -->
     </application>
 
 </manifest>

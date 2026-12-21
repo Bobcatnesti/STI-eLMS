@@ -5,6 +5,7 @@ Native WebView wrapper, no third-party runtime dependencies.
 - Package: `ph.sti.elmscache`
 - minSdk 21 (Android 5.0), targetSdk 34, compileSdk 35
 - Single activity: `app/src/main/java/ph/sti/elmscache/MainActivity.java`
+- `allowBackup` is off: the offline cache and prefs never leave the device via Auto Backup.
 
 ## Build
 
@@ -26,25 +27,48 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 
 ## Behavior
 
-- Menu: Refresh, Open in browser, Cache-first mode, Data saver (block images),
-  Clear cache, Log out, Cache site (Wi-Fi only), Stop caching, Clear offline
-  cache, Auto-crawl on Wi-Fi.
+- Floating, draggable menu button (snaps to the nearest side, fades when idle,
+  can be hidden and brought back with the side handle). The menu has:
+  Refresh, Cache site, Stop caching, Cache-first mode, Data saver (block
+  images), Auto-crawl, Wi-Fi Cache only, "What to cache" (Enrolled course,
+  Finished course, Messages, Notifications, To-do, Calendar, Files and
+  uploads, Other pages, Images, Styles, Scripts, Documents, PDF, Video, Audio,
+  Large files (over 10 MB)), Cache limit, Clear cache, Hide menu button and
+  Debug log.
+- Cache-type defaults: everything on except Video and Finished course.
 - Microsoft Entra ID login is kept inside the app (normal Chrome user agent,
-  third-party cookies, popup handling), so the session lands in the WebView
-  cookie jar and persists.
-- Offline fallback screen with Retry when the page is not cached.
+  third-party cookies, popup handling that forwards only http/https URLs into
+  the main view), so the session lands in the WebView cookie jar and persists.
+- Offline fallback screen with Retry when the page is not cached and the
+  network is down.
 
 ## Offline crawler
 
-- Crawls `elms.sti.edu` breadth-first using the logged-in session and stores
-  pages/assets in `filesDir/offline-cache` (500 MB cap, oldest-first eviction).
-- **Wi-Fi only**: every request re-checks that the active network is Wi-Fi, so
-  it never downloads over mobile data or a phone hotspot; it pauses and waits
-  for Wi-Fi instead.
-- Starts automatically after the dashboard loads on Wi-Fi (toggleable), or from
-  the menu. Incremental: URLs already cached are skipped.
+- Breadth-first crawl of `elms.sti.edu` using the logged-in session. Only
+  `https://` URLs on STI hosts are queued (seeds included); session cookies are
+  only attached to `*.sti.edu` requests. Pages and assets are stored in
+  `filesDir/offline-cache` with a 500 MB default cap (Cache limit: 100 MB to
+  8 GB).
+- Eviction uses keep classes, not plain age: when the store is full, finished
+  courses go first, then other pages, files, calendar, to-do, notifications,
+  messages, and enrolled-course pages last; ties are broken oldest-first.
+  Entries demoted after an account switch are evicted before everything else.
+- **Wi-Fi only** (auto-crawl): every request re-checks that the active network
+  is Wi-Fi with internet. A phone hotspot counts as Wi-Fi (it is a Wi-Fi
+  transport), and metered Wi-Fi is not distinguished - the check is transport
+  based. If the network drops it pauses and waits. A manual "Cache site" start
+  ignores the Wi-Fi-only setting (explicit user consent).
+- Starts automatically after the dashboard loads (toggleable) when the battery
+  is charging or at least 15%, or from the menu. Incremental: URLs already
+  cached are not downloaded again, but their links are still walked.
+- Crawl limits: normal devices 20000 pages / 100000 seen URLs / 750 ms
+  politeness delay / 2 workers; weak hardware (low-RAM device or memory class
+  <= 192 MB) 4000 / 15000 / 1500 ms / 1 worker. The delay triples while the app
+  is in the background.
+- Memory-pressure aware: the crawl pauses when Android reports low memory and
+  resumes when it clears, or automatically after at most 60 s.
+- Markup and CSS stay in memory (they are small and needed for link
+  extraction); everything else - images, PDFs, video, audio, files - is
+  streamed straight to disk, so large files never sit in the heap.
 - Cached copies are served back to the WebView when offline or in cache-first
   mode, so previously crawled parts of the site stay browsable.
-- Weak hardware aware: low-RAM devices get a slower crawl (750 ms delay,
-  800 pages instead of 2000); the crawl stops when Android signals memory
-  pressure; auto-crawl waits unless charging or battery ≥ 15%.
