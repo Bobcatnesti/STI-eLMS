@@ -47,6 +47,12 @@ jobs:
           dotnet-version: 8.0.x
           cache: true
           cache-dependency-path: windows/STIeLMSCache.Win/packages.lock.json
+      - name: Install WiX
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2 2>$null
+          if ($LASTEXITCODE -ne 0) { dotnet tool update --global wix --version 5.0.2 }
+          & "$env:USERPROFILE\.dotnet\tools\wix.exe" extension add -g WixToolset.BootstrapperApplications.wixext/5.0.2
       - name: Publish
         run: dotnet publish windows/STIeLMSCache.Win -c Release -o out/windows
       - name: Build MSI installer
@@ -57,8 +63,11 @@ jobs:
             New-Item -ItemType Directory -Force out/windows-msi | Out-Null
             $msi = Get-ChildItem -Recurse -Filter *.msi |
               Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            $setup = Get-ChildItem -Recurse -Filter *setup.exe |
+              Sort-Object LastWriteTime -Descending | Select-Object -First 1
             if ($msi) { Copy-Item $msi.FullName out/windows-msi/STIeLMS.msi -Force }
-            else { Write-Error 'No MSI produced' }
+            if ($setup) { Copy-Item $setup.FullName out/windows-msi/STIeLMS-setup.exe -Force }
+            if (-not $msi) { Write-Error 'No MSI produced' }
           } else {
             Write-Warning 'packaging/windows/build-msi.ps1 not found - skipping MSI'
           }
@@ -187,6 +196,9 @@ jobs:
           if [ -f artifacts/windows-msi/STIeLMS.msi ]; then
             cp artifacts/windows-msi/STIeLMS.msi "dist/STIeLMS-${V}-windows-x64.msi"
           fi
+          if [ -f artifacts/windows-msi/STIeLMS-setup.exe ]; then
+            cp artifacts/windows-msi/STIeLMS-setup.exe "dist/STIeLMS-${V}-windows-x64-setup.exe"
+          fi
           if [ -f artifacts/linux/sti-elms ]; then
             cp artifacts/linux/sti-elms "dist/STIeLMS-${V}-linux-x86_64"
           fi
@@ -212,7 +224,7 @@ jobs:
 
             | Architecture | Windows | Ubuntu | Android | iOS | macOS |
             | --- | --- | --- | --- | --- | --- |
-            | x86-64 (64-bit) | [MSI](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64.msi) [ZIP](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64.zip) | [DEB](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-amd64.deb) [Binary](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-x86_64) | [APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) [Debug](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-debug.apk) | [IPA](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-unsigned.ipa) [Simulator](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-simulator.zip) | - |
+            | x86-64 (64-bit) | [EXE](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64-setup.exe) [MSI](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64.msi) [ZIP](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64.zip) | [DEB](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-amd64.deb) [Binary](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-x86_64) | [APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) [Debug](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-debug.apk) | [IPA](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-unsigned.ipa) [Simulator](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-simulator.zip) | - |
             | ARM64 (ARM64) | - | - | [APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) | - | [DMG](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-macos.dmg) |
             | ARMv7 (32-bit) | - | - | [APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) | - | - |
 

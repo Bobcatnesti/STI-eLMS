@@ -13,7 +13,11 @@
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+# Prefer the user-local SDK; CI runners have dotnet on PATH instead.
 $dotnet = Join-Path $env:USERPROFILE ".dotnet\dotnet.exe"
+if (-not (Test-Path $dotnet)) {
+    $dotnet = "dotnet"
+}
 $env:PATH = (Join-Path $env:USERPROFILE ".dotnet\tools") + ";" + $env:PATH
 
 $project = Join-Path $root "windows\STIeLMSCache.Win"
@@ -47,3 +51,21 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "MSI written to $msi"
+
+$exe = Join-Path $root "out\STIeLMS-setup.exe"
+Write-Host "Building EXE bundle..."
+Push-Location $PSScriptRoot
+try
+{
+    & wix build "bundle.wxs" -arch x64 `
+        -ext WixToolset.BootstrapperApplications.wixext -o $exe
+}
+finally
+{
+    Pop-Location
+}
+if ($LASTEXITCODE -ne 0) {
+    throw "wix bundle build failed with exit code $LASTEXITCODE"
+}
+
+Write-Host "EXE written to $exe"
