@@ -3,7 +3,7 @@
 Native WebView wrapper, no third-party runtime dependencies.
 
 - Package: `ph.sti.elmscache`
-- minSdk 24 (Android 7.0), targetSdk 34, compileSdk 35
+- minSdk 21 (Android 5.0), targetSdk 34, compileSdk 35
 - Single activity: `app/src/main/java/ph/sti/elmscache/MainActivity.java`
 
 ## Build

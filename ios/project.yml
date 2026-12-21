@@ -2,7 +2,7 @@ name: STIeLMSCache
 options:
   bundleIdPrefix: ph.sti
   deploymentTarget:
-    iOS: "15.0"
+    iOS: "13.0"
   createIntermediateGroups: true
 settings:
   base:

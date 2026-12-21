@@ -307,14 +307,15 @@ public class MainActivity extends Activity {
     }
 
     private void startDownload(String url, String contentDisposition, String mimetype) {
-        if (Build.VERSION.SDK_INT < 29
-                && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+        if (Build.VERSION.SDK_INT >= 23 && Build.VERSION.SDK_INT < 29
+                && checkCallingOrSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
             pendingDownloadUrl = url;
             pendingDownloadDisposition = contentDisposition;
             pendingDownloadMime = mimetype;
             requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_WRITE);
             return;
         }
+        // Below API 23 the permission is granted at install time.
         enqueueDownload(url, contentDisposition, mimetype);
     }
 

@@ -5,7 +5,9 @@ import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.NetworkInfo;
 import android.os.BatteryManager;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.webkit.CookieManager;
@@ -89,11 +91,17 @@ class SiteCrawler {
         if (cm == null) {
             return false;
         }
-        Network network = cm.getActiveNetwork();
-        NetworkCapabilities caps = cm.getNetworkCapabilities(network);
-        return caps != null
-                && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        if (Build.VERSION.SDK_INT >= 23) {
+            Network network = cm.getActiveNetwork();
+            NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+            return caps != null
+                    && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        }
+        @SuppressWarnings("deprecation")
+        NetworkInfo info = cm.getActiveNetworkInfo();
+        return info != null && info.isConnected()
+                && info.getType() == ConnectivityManager.TYPE_WIFI;
     }
 
     static boolean isBatteryOk(Context context) {
@@ -103,7 +111,8 @@ class SiteCrawler {
         }
         try {
             int level = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
-            return bm.isCharging() || level <= 0 || level >= MIN_BATTERY;
+            boolean charging = Build.VERSION.SDK_INT >= 23 && bm.isCharging();
+            return charging || level <= 0 || level >= MIN_BATTERY;
         } catch (Exception e) {
             return true;
         }
@@ -206,7 +215,7 @@ class SiteCrawler {
             if (mime.isEmpty()) {
                 mime = guessMime(url);
             }
-            long length = connection.getContentLengthLong();
+            long length = connection.getContentLength();
             if (length > maxBytes || mime.startsWith("video/") || mime.startsWith("audio/")) {
                 return result;
             }
