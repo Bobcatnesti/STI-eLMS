@@ -15,6 +15,14 @@
     <InvariantGlobalization>true</InvariantGlobalization>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <!-- Declared so restore records the win-x64 graph in packages.lock.json
+         even for a plain build; otherwise every RID publish rewrites it. -->
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
+    <!-- The shipped artifact is always the single-file exe (the MSI installs
+         one exe), so declare it here: restore then resolves the same graph
+         for plain and RID publishes and packages.lock.json stays stable. -->
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
   </PropertyGroup>
 
   <ItemGroup>

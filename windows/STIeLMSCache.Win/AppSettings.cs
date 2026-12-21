@@ -36,22 +36,32 @@ internal static class AppSettings
     {
         lock (Lock)
         {
-            var lines = new List<string>();
-            foreach (KeyValuePair<string, string> kv in Values)
+            try
             {
-                lines.Add(kv.Key + "=" + kv.Value);
+                var lines = new List<string>();
+                foreach (KeyValuePair<string, string> kv in Values)
+                {
+                    lines.Add(kv.Key + "=" + kv.Value);
+                }
+                // Write to a temp file and swap it in: a crash mid-write must not
+                // leave a truncated settings file behind.
+                string temp = _path + ".tmp";
+                File.WriteAllLines(temp, lines);
+                if (File.Exists(_path))
+                {
+                    File.Replace(temp, _path, null);
+                }
+                else
+                {
+                    File.Move(temp, _path);
+                }
             }
-            // Write to a temp file and swap it in: a crash mid-write must not
-            // leave a truncated settings file behind.
-            string temp = _path + ".tmp";
-            File.WriteAllLines(temp, lines);
-            if (File.Exists(_path))
+            catch (Exception ex)
             {
-                File.Replace(temp, _path, null);
-            }
-            else
-            {
-                File.Move(temp, _path);
+                // Called from menu handlers: a read-only profile or a full
+                // disk must not take the app down. The value stays in memory
+                // for this session and the failure is logged.
+                DebugLog.E("settings save failed: " + ex.Message);
             }
         }
     }

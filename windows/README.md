@@ -19,12 +19,32 @@ Output: `windows/STIeLMSCache.Win/bin/Release/net8.0-windows/`.
 `packaging/windows/` holds the WiX authoring and a build script:
 
 ```powershell
-.\packaging\windows\build-msi.ps1
+.\packaging\windows\build-msi.ps1 -Version 0.1.42   # -Version defaults to 0.1.0
 ```
 
-It publishes the single-file exe to `out/win-single/` and produces
-`out/STIeLMS-1.0.0.msi` (per-machine install into `C:\Program Files\STI eLMS`,
-Start menu shortcut, Apps & features entry with the app icon).
+It publishes the single-file exe to `out/win-single/`, builds
+`out/STIeLMS-<Version>.msi` (per-machine install into
+`C:\Program Files\STI eLMS`, Start menu shortcut, Apps & features entry with
+the app icon), copies the MSI to the fixed `out/setup-payload/STIeLMS.msi`
+path and produces `out/STIeLMS-setup.exe`, which embeds that MSI and forwards
+its arguments to `msiexec` (e.g. `/quiet`).
+
+`-Version` becomes the MSI ProductVersion, so each release must use a higher
+number (CI passes `0.1.<run_number>`): the MSI blocks downgrades with
+"A newer version is already installed".
+
+### Prerequisites
+
+The MSI checks for the **.NET 8 Desktop Runtime (x64)** with a registry
+search (HKLM for machine-wide installs, HKCU for per-user ones) and refuses
+to install with a clear message when it is missing - the app is
+framework-dependent (`--self-contained false`), not self-contained. The
+**Microsoft Edge WebView2 Runtime** is also required, but it ships with
+Windows 10/11, so it is only mentioned in the message and the app shows a
+clear error if it is really missing.
+
+The setup exe itself is a .NET app too, so it needs the same desktop runtime
+to start.
 
 ## Behavior
 
@@ -41,9 +61,11 @@ Start menu shortcut, Apps & features entry with the app icon).
 - The site crawler runs in the background with a few workers, a polite delay
   between requests, and backs off when the server rate-limits it. Completed
   courses can be excluded from caching.
-- Offline fallback: when a navigation fails, a panel with the reason and a
-  **Retry** button is shown. Pages already cached can still be served from the
-  offline store (always in cache-first mode, or whenever there is no network).
+- Offline fallback: when a navigation fails (a canceled navigation is not a
+  failure), a panel reading "You're offline and this page isn't cached yet."
+  with a **Retry** button is shown. Pages already cached can still be served
+  from the offline store (always in cache-first mode, or whenever there is no
+  network).
 - External links open in the default browser. Only `http`, `https` and
   `mailto` links are allowed; anything else is ignored.
 - The window is suspended while minimized to save CPU and memory.
@@ -51,3 +73,9 @@ Start menu shortcut, Apps & features entry with the app icon).
   (same keys as the Android app).
 - Debug logging is off by default; enable it from the system menu and view or
   save the log there.
+
+## Known limitations
+
+The cycle-2 Windows re-audit left these items open on purpose
+(documented as known limitations, not fixed): W2-07, W2-08, W2-11,
+W2-14, W2-15, W2-20 and W2-21.

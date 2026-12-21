@@ -88,13 +88,13 @@ internal sealed class OfflineStore
         {
             return;
         }
-        lock (_lock)
+        // Parse the index without holding _lock: a cold, multi-MB index must
+        // not stall UI-thread cache lookups behind the file read. The parsed
+        // entries are swapped in under the lock afterwards.
+        var loaded = new Dictionary<string, OfflineEntry>();
+        if (File.Exists(_indexPath))
         {
-            if (_loaded)
-            {
-                return;
-            }
-            if (File.Exists(_indexPath))
+            try
             {
                 foreach (string line in File.ReadLines(_indexPath))
                 {
@@ -115,17 +115,36 @@ internal sealed class OfflineStore
                             Size = long.Parse(parts[4]),
                             KeepClass = parts.Length > 5 ? int.Parse(parts[5]) : 0
                         };
-                        if (_index.TryGetValue(parts[0], out OfflineEntry? old))
-                        {
-                            _totalSize -= old.Size;
-                        }
-                        _index[parts[0]] = entry;
-                        _totalSize += entry.Size;
+                        loaded[parts[0]] = entry;
                     }
                     catch (FormatException)
                     {
                     }
+                    catch (OverflowException)
+                    {
+                    }
                 }
+            }
+            catch (IOException)
+            {
+                // A failed read is retried by the next store call.
+                return;
+            }
+        }
+        lock (_lock)
+        {
+            if (_loaded)
+            {
+                return;
+            }
+            foreach (KeyValuePair<string, OfflineEntry> item in loaded)
+            {
+                if (_index.TryGetValue(item.Key, out OfflineEntry? old))
+                {
+                    _totalSize -= old.Size;
+                }
+                _index[item.Key] = item.Value;
+                _totalSize += item.Value.Size;
             }
             // Only flag a complete load: a failed read is retried next time.
             _loaded = true;
@@ -348,8 +367,10 @@ internal sealed class OfflineStore
     /// <summary>Appends one index line; the caller holds _ioLock.</summary>
     private void AppendIndex(string url, OfflineEntry entry)
     {
+        // FileShare.Read: the store's readers may open the index while the
+        // crawler appends to it.
         using var writer = new StreamWriter(
-            new FileStream(_indexPath, FileMode.Append, FileAccess.Write));
+            new FileStream(_indexPath, FileMode.Append, FileAccess.Write, FileShare.Read));
         writer.WriteLine($"{url}\t{entry.File}\t{entry.Mime}\t{entry.Time}\t{entry.Size}\t{entry.KeepClass}");
     }
 

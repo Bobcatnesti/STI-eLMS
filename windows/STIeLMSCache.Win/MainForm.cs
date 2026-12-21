@@ -287,43 +287,54 @@ public sealed class MainForm : Form
 
     private async void StartCrawl()
     {
-        // The guard must span the await below: two quick starts (auto crawl
+        // The guard spans every await below: two quick starts (auto crawl
         // plus the menu) would otherwise both pass the IsRunning check before
-        // the first crawler exists.
+        // the first crawler exists. It is set before the first await and
+        // reset in the finally.
         if (_crawlStarting || _crawler?.IsRunning == true)
         {
             ShowStatus("Caching already running");
             return;
         }
-        if (!SiteCrawler.HasInternet())
-        {
-            ShowStatus("No internet connection");
-            return;
-        }
-        // Never crawl the anonymous portal: require an eLMS session first.
-        string loginCheck = await _webView.CoreWebView2.ExecuteScriptAsync(
-            "document.querySelector('a[href=\"/log_in/form\"]') ? 'loggedout' : 'loggedin'");
-        if (loginCheck.Contains("loggedout"))
-        {
-            ShowStatus("Log in to eLMS first");
-            MessageBox.Show(this,
-                "Log in to eLMS first - caching only runs while logged in.",
-                "STI eLMS", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
-        }
         _crawlStarting = true;
         try
         {
+            CoreWebView2? core = _webView.CoreWebView2;
+            if (core == null)
+            {
+                ShowStatus("Browser not ready");
+                return;
+            }
+            if (!SiteCrawler.HasInternet())
+            {
+                ShowStatus("No internet connection");
+                return;
+            }
+            // Never crawl the anonymous portal: require an eLMS session first.
+            string loginCheck = await core.ExecuteScriptAsync(
+                "document.querySelector('a[href=\"/log_in/form\"]') ? 'loggedout' : 'loggedin'");
+            if (loginCheck.Contains("loggedout"))
+            {
+                ShowStatus("Log in to eLMS first");
+                MessageBox.Show(this,
+                    "Log in to eLMS first - caching only runs while logged in.",
+                    "STI eLMS", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
             await RefreshCookiesAsync();
             string startUrl = _webView.Source?.ToString() ?? HomeUrl;
             DebugLog.D("begin crawl seed=" + startUrl);
             DebugLog.D($"store before crawl: {OfflineStore.Instance.Count} entries, "
                        + $"{OfflineStore.Instance.Bytes / (1024 * 1024)} MB");
 
-            _crawler = new SiteCrawler(OfflineStore.Instance, startUrl,
-                _webView.CoreWebView2?.Settings.UserAgent ?? "",
-                _ => _cookieHeader, SiteCrawler.Config.FromSettings(), AppSettings.WifiOnly);
-            _crawler.Progress += (cached, queued, paused, note) =>
+            var crawler = new SiteCrawler(OfflineStore.Instance, startUrl,
+                core.Settings.UserAgent,
+                // Session cookies only go to STI hosts, never to a redirect
+                // target on another domain.
+                url => IsStiCookieHost(url) ? _cookieHeader : null,
+                SiteCrawler.Config.FromSettings(), AppSettings.WifiOnly);
+            _crawler = crawler;
+            crawler.Progress += (cached, queued, paused, note) =>
             {
                 if (IsDisposed || !IsHandleCreated)
                 {
@@ -337,7 +348,7 @@ public sealed class MainForm : Form
                     }
                 });
             };
-            _crawler.Finished += (reason, cached) =>
+            crawler.Finished += (reason, cached) =>
             {
                 // The crawler may finish after the form is gone.
                 if (IsDisposed || !IsHandleCreated)
@@ -350,12 +361,19 @@ public sealed class MainForm : Form
                     {
                         return;
                     }
+                    // A newer crawl may have replaced this crawler while the
+                    // event was queued: it must not reset the new title or
+                    // report the old crawl's result.
+                    if (!ReferenceEquals(_crawler, crawler))
+                    {
+                        return;
+                    }
                     Text = "STI eLMS";
                     MessageBox.Show(this, $"{reason} - {cached} pages cached", "STI eLMS",
                         MessageBoxButtons.OK, MessageBoxIcon.Information);
                 });
             };
-            _crawler.Start();
+            crawler.Start();
             ShowStatus("Caching site...");
         }
         catch (Exception ex)
@@ -382,10 +400,21 @@ public sealed class MainForm : Form
         {
             return;
         }
-        // TODO(F05/F13): cookies are only read for the home URL and sent to
-        // every host; scoping them per request host would be more correct.
+        // Cookies are read for the home URL (where the eLMS session lives);
+        // the crawler only attaches them to *.sti.edu request hosts.
         var cookies = await _webView.CoreWebView2.CookieManager.GetCookiesAsync(HomeUrl);
         _cookieHeader = string.Join("; ", cookies.Select(c => c.Name + "=" + c.Value));
+    }
+
+    /// <summary>sti.edu or a subdomain - the only hosts session cookies go to.</summary>
+    private static bool IsStiCookieHost(string? url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri))
+        {
+            return false;
+        }
+        return uri.Host.Equals("sti.edu", StringComparison.OrdinalIgnoreCase)
+               || uri.Host.EndsWith(".sti.edu", StringComparison.OrdinalIgnoreCase);
     }
 
     // ------------------------------------------------------------ webview
@@ -484,10 +513,9 @@ public sealed class MainForm : Form
                 break;
             default:
                 // GPU/utility/helper processes are usually recovered by
-                // WebView2 itself, so only a non-fatal notice is shown.
-                MessageBox.Show(this,
-                    $"A browser component failed ({e.ProcessFailedKind}). STI eLMS will try to recover.",
-                    "STI eLMS", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                // WebView2 itself; log instead of blocking the user with a
+                // modal box for something they cannot act on.
+                DebugLog.W($"browser component failed ({e.ProcessFailedKind}) - WebView2 will try to recover");
                 break;
         }
     }
@@ -577,7 +605,10 @@ public sealed class MainForm : Form
 
     private async System.Threading.Tasks.Task HandleNavigationCompletedAsync(CoreWebView2NavigationCompletedEventArgs e)
     {
-        _offlinePanel.Visible = !e.IsSuccess;
+        // A canceled navigation (redirect, stop, a newer navigation) is not
+        // an offline error - never cover the page with the offline panel.
+        _offlinePanel.Visible = !e.IsSuccess
+            && e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled;
         if (_offlinePanel.Visible)
         {
             _offlinePanel.BringToFront();
