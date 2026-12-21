@@ -81,42 +81,51 @@ struct ContentView: View {
             autoCrawlStarted = false
             return
         }
-        // Seed from the last real page: after an offline preview the web view
-        // shows a file:// URL, which the crawler would reject (0 pages).
-        let startUrl = web.seedURL ?? WebController.homeURL
-        // Set synchronously: `crawling` only flips inside the async cookie
-        // callback, so a double tap could otherwise start two crawlers.
+        // Set synchronously: the flags only flip in async callbacks, so a
+        // double tap could otherwise start two crawlers.
         crawlPending = true
         // TODO(A11): these closures capture the view's state wrappers; audit
         // for retain cycles if the crawler can outlive the view.
-        web.cookieHeader(for: startUrl) { cookies in
-            crawlPending = false
-            let jar = CookieJar(header: cookies)
-            let crawler = SiteCrawler(
-                store: OfflineStore.shared,
-                startUrl: startUrl.absoluteString,
-                userAgent: web.userAgent.isEmpty ? WebController.fallbackUserAgent : web.userAgent,
-                cookieProvider: { _ in jar.header },
-                requireWifi: Settings.wifiOnly
-            )
-            crawler.onCookiesReceived = { cookies in
-                jar.update(cookies)
-                WebController.storeCookies(cookies)
-            }
-            crawler.onProgress = { cached, queued, paused, note in
-                status = paused ? note : "Caching: \(cached) cached, \(queued) queued"
-            }
-            crawler.onFinished = { reason, cached in
-                status = "\(reason) - \(cached) pages cached"
-                crawling = false
+        // Never crawl the anonymous portal: require an eLMS session first.
+        web.isLoggedOut { loggedOut in
+            if loggedOut {
                 crawlPending = false
                 autoCrawlStarted = false
-                self.crawler = nil
+                status = "Log in to eLMS first - caching only runs while logged in"
+                return
             }
-            self.crawler = crawler
-            crawling = true
-            crawler.start()
-            status = "Caching site..."
+            // Seed from the last real page: after an offline preview the web
+            // view shows a file:// URL, which the crawler would reject (0 pages).
+            let startUrl = web.seedURL ?? WebController.homeURL
+            web.cookieHeader(for: startUrl) { cookies in
+                crawlPending = false
+                let jar = CookieJar(header: cookies)
+                let crawler = SiteCrawler(
+                    store: OfflineStore.shared,
+                    startUrl: startUrl.absoluteString,
+                    userAgent: web.userAgent.isEmpty ? WebController.fallbackUserAgent : web.userAgent,
+                    cookieProvider: { _ in jar.header },
+                    requireWifi: Settings.wifiOnly
+                )
+                crawler.onCookiesReceived = { cookies in
+                    jar.update(cookies)
+                    WebController.storeCookies(cookies)
+                }
+                crawler.onProgress = { cached, queued, paused, note in
+                    status = paused ? note : "Caching: \(cached) cached, \(queued) queued"
+                }
+                crawler.onFinished = { reason, cached in
+                    status = "\(reason) - \(cached) pages cached"
+                    crawling = false
+                    crawlPending = false
+                    autoCrawlStarted = false
+                    self.crawler = nil
+                }
+                self.crawler = crawler
+                crawling = true
+                crawler.start()
+                status = "Caching site..."
+            }
         }
     }
 

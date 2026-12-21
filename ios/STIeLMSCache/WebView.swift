@@ -135,6 +135,24 @@ final class WebController: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - Session check
+
+    /// eLMS shows a "log in" link on the anonymous portal; no link means a
+    /// session is present.
+    static let loginCheckScript =
+        "document.querySelector('a[href=\"/log_in/form\"]') ? 'loggedout' : 'loggedin'"
+
+    /// Reports whether the current page looks logged out. Evaluation errors
+    /// count as logged in: the crawler stops itself if the session is expired.
+    func isLoggedOut(completion: @escaping (Bool) -> Void) {
+        webView.evaluateJavaScript(Self.loginCheckScript) { value, error in
+            if let error = error {
+                DebugLog.w("login check failed: \(error.localizedDescription)")
+            }
+            completion(((value as? String) ?? "").contains("loggedout"))
+        }
+    }
+
     // MARK: - Cookies
 
     /// Builds the Cookie header for the crawler from WKHTTPCookieStore.

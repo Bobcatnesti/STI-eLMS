@@ -238,10 +238,46 @@ static void refresh_cookies(const gchar *uri) {
     webkit_cookie_manager_get_cookies(manager, uri, NULL, on_cookies_fetched, NULL);
 }
 
+/* Never crawl the anonymous portal: require an eLMS session first. */
+typedef struct {
+    gboolean require_wifi;
+} LoginGate;
+
+static void on_login_checked(GObject *source, GAsyncResult *result, gpointer user_data) {
+    LoginGate *gate = user_data;
+    GError *error = NULL;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(source),
+                                                                 result, &error);
+    gboolean logged_out = FALSE;
+    if (value != NULL) {
+        gchar *answer = jsc_value_to_string(value);
+        logged_out = answer != NULL && strstr(answer, "loggedout") != NULL;
+        g_free(answer);
+        g_object_unref(value);
+    }
+    if (error != NULL) {
+        debug_log_w("login check failed: %s", error->message);
+        g_error_free(error);
+    }
+    if (logged_out) {
+        set_status("Log in to eLMS first - caching only runs while logged in");
+    } else if (app.web_view != NULL && app.context != NULL) {
+        app.pending_crawl_starts++;
+        app.pending_crawl_wifi = gate->require_wifi;
+        refresh_cookies(HOME_URL);
+    }
+    g_free(gate);
+}
+
 static void request_cookies_then_start_crawl(gboolean require_wifi) {
-    app.pending_crawl_starts++;
-    app.pending_crawl_wifi = require_wifi;
-    refresh_cookies(HOME_URL);
+    if (app.web_view == NULL) {
+        return;
+    }
+    LoginGate *gate = g_new0(LoginGate, 1);
+    gate->require_wifi = require_wifi;
+    webkit_web_view_evaluate_javascript(app.web_view,
+        "document.querySelector('a[href=\"/log_in/form\"]') ? 'loggedout' : 'loggedin'",
+        -1, NULL, NULL, NULL, on_login_checked, gate);
 }
 
 static gchar *crawler_cookie_provider(const gchar *url, gpointer user_data) {
