@@ -96,9 +96,19 @@ SourceFiles0=$stage
 "@
 $sedPath = Join-Path $stage "sti-elms.sed"
 Set-Content $sedPath $sed -Encoding Ascii
-& iexpress /N $sedPath
-if (-not (Test-Path $exe)) {
-    throw "IExpress did not produce $exe"
+# iexpress is a GUI-subsystem exe: Start-Process -Wait is required to avoid a race.
+$iexpress = "$env:WINDIR\System32\iexpress.exe"
+if (Test-Path $iexpress) {
+    $proc = Start-Process -FilePath $iexpress -ArgumentList '/N', "`"$sedPath`"" -Wait -PassThru
+    if (-not (Test-Path $exe)) {
+        Write-Warning "IExpress exited with $($proc.ExitCode) and did not produce $exe"
+    }
+} else {
+    Write-Warning "iexpress.exe not found - skipping the EXE installer"
 }
 
-Write-Host "EXE written to $exe"
+if (Test-Path $exe) {
+    Write-Host "EXE written to $exe"
+} else {
+    Write-Host "EXE installer not produced (MSI is still available)"
+}
