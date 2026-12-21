@@ -230,6 +230,22 @@ class SiteCrawler {
                 if (cached.get() >= maxPages) {
                     return;
                 }
+                // Already cached: still walk its links so a resumed crawl does
+                // not miss pages reachable only through cached pages.
+                if (store.has(url)) {
+                    String mime = store.mimeOf(url);
+                    if (mime != null && (isMarkup(mime) || mime.contains("css"))) {
+                        byte[] cachedData = store.read(url);
+                        if (cachedData != null) {
+                            String text = new String(cachedData, StandardCharsets.UTF_8);
+                            extract(LINK, text, url, queue, seen);
+                            if (mime.contains("css")) {
+                                extract(CSS_URL, text, url, queue, seen);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 boolean networkOk = requireWifi ? isWifi(context) : hasInternet(context);
                 if (!networkOk) {
                     queue.add(url);

@@ -111,6 +111,33 @@ class OfflineStore {
         }
     }
 
+    String mimeOf(String url) {
+        Entry entry = index.get(url);
+        return entry == null ? null : entry.mime;
+    }
+
+    byte[] read(String url) {
+        Entry entry = index.get(url);
+        if (entry == null) {
+            return null;
+        }
+        File file = new File(dir, entry.file);
+        if (!file.isFile()) {
+            return null;
+        }
+        try (InputStream in = new FileInputStream(file)) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buffer = new byte[16 * 1024];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                out.write(buffer, 0, read);
+            }
+            return out.toByteArray();
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
     /** @return true when the response was stored. */
     synchronized boolean put(String url, String mime, byte[] data) {
         if (data.length > MAX_TOTAL_BYTES) {
