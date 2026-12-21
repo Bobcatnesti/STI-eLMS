@@ -24,6 +24,7 @@ import android.webkit.URLUtil;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebStorage;
 import android.webkit.WebView;
@@ -55,6 +56,9 @@ public class MainActivity extends Activity {
     private ProgressBar progress;
     private View offlineView;
     private SharedPreferences prefs;
+    private OfflineStore offlineStore;
+    private SiteCrawler crawler;
+    private boolean autoCrawlStarted;
 
     private String pendingDownloadUrl;
     private String pendingDownloadDisposition;
@@ -65,6 +69,7 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
         prefs = getSharedPreferences("settings", MODE_PRIVATE);
+        offlineStore = new OfflineStore(this);
 
         FrameLayout root = new FrameLayout(this);
 
@@ -139,9 +144,33 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                if (!"GET".equalsIgnoreCase(request.getMethod())) {
+                    return null;
+                }
+                String scheme = request.getUrl().getScheme();
+                if (scheme == null || !(scheme.equals("http") || scheme.equals("https"))) {
+                    return null;
+                }
+                boolean cacheFirst = prefs.getBoolean("cache_first", false);
+                if (cacheFirst || !isOnline()) {
+                    // Serve the crawled copy when offline or in cache-first mode.
+                    return offlineStore.open(request.getUrl().toString());
+                }
+                return null;
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 progress.setVisibility(View.GONE);
                 CookieManager.getInstance().flush();
+                if (!autoCrawlStarted && url != null && url.contains("user_dashboard")
+                        && prefs.getBoolean("auto_crawl", true)
+                        && SiteCrawler.isWifi(MainActivity.this)
+                        && SiteCrawler.isBatteryOk(MainActivity.this)) {
+                    autoCrawlStarted = true;
+                    startCrawl();
+                }
             }
 
             @Override
@@ -382,6 +411,10 @@ public class MainActivity extends Activity {
         menu.add(Menu.NONE, 4, 3, "Data saver (block images)").setCheckable(true);
         menu.add(Menu.NONE, 5, 4, "Clear cache");
         menu.add(Menu.NONE, 6, 5, "Log out");
+        menu.add(Menu.NONE, 7, 6, "Cache site (Wi-Fi only)");
+        menu.add(Menu.NONE, 8, 7, "Stop caching");
+        menu.add(Menu.NONE, 9, 8, "Clear offline cache");
+        menu.add(Menu.NONE, 10, 9, "Auto-crawl on Wi-Fi").setCheckable(true);
         return true;
     }
 
@@ -394,6 +427,10 @@ public class MainActivity extends Activity {
         MenuItem blockImages = menu.findItem(4);
         if (blockImages != null) {
             blockImages.setChecked(prefs.getBoolean("block_images", false));
+        }
+        MenuItem autoCrawl = menu.findItem(10);
+        if (autoCrawl != null) {
+            autoCrawl.setChecked(prefs.getBoolean("auto_crawl", true));
         }
         return super.onPrepareOptionsMenu(menu);
     }
@@ -436,9 +473,63 @@ public class MainActivity extends Activity {
                 webView.loadUrl(HOME_URL);
                 Toast.makeText(this, "Logged out", Toast.LENGTH_SHORT).show();
                 return true;
+            case 7:
+                startCrawl();
+                return true;
+            case 8:
+                if (crawler != null) {
+                    crawler.stop();
+                }
+                return true;
+            case 9:
+                offlineStore.clear();
+                Toast.makeText(this, "Offline cache cleared", Toast.LENGTH_SHORT).show();
+                return true;
+            case 10: {
+                boolean value = !prefs.getBoolean("auto_crawl", true);
+                prefs.edit().putBoolean("auto_crawl", value).apply();
+                item.setChecked(value);
+                Toast.makeText(this, value ? "Auto-crawl on Wi-Fi enabled" : "Auto-crawl disabled", Toast.LENGTH_SHORT).show();
+                return true;
+            }
             default:
                 return super.onOptionsItemSelected(item);
         }
+    }
+
+    private void startCrawl() {
+        if (crawler != null && crawler.isRunning()) {
+            Toast.makeText(this, "Caching is already running", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!SiteCrawler.isWifi(this)) {
+            Toast.makeText(this, "Connect to Wi-Fi first - caching never runs on mobile data or hotspot",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        String startUrl = webView.getUrl() != null ? webView.getUrl() : HOME_URL;
+        crawler = new SiteCrawler(this, offlineStore, startUrl,
+                webView.getSettings().getUserAgentString(), new SiteCrawler.Listener() {
+            @Override
+            public void onProgress(int cached, int queued, boolean paused, String note) {
+                if (getActionBar() != null) {
+                    getActionBar().setSubtitle(paused
+                            ? note
+                            : "Caching: " + cached + " cached, " + queued + " queued");
+                }
+            }
+
+            @Override
+            public void onFinished(String reason, int cached) {
+                if (getActionBar() != null) {
+                    getActionBar().setSubtitle(null);
+                }
+                Toast.makeText(MainActivity.this,
+                        reason + " - " + cached + " pages cached", Toast.LENGTH_LONG).show();
+            }
+        });
+        crawler.start();
+        Toast.makeText(this, "Caching site - Wi-Fi only", Toast.LENGTH_SHORT).show();
     }
 
     @Override
@@ -467,6 +558,11 @@ public class MainActivity extends Activity {
         super.onTrimMemory(level);
         if (level >= TRIM_MEMORY_RUNNING_LOW) {
             webView.freeMemory();
+            // Weak hardware: give up caching rather than fight the system for RAM.
+            if (crawler != null && crawler.isRunning()) {
+                crawler.stop();
+                Toast.makeText(this, "Caching stopped (low memory)", Toast.LENGTH_SHORT).show();
+            }
         }
     }
 
@@ -487,6 +583,9 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (crawler != null) {
+            crawler.stop();
+        }
         webView.destroy();
         super.onDestroy();
     }
