@@ -775,7 +775,8 @@ public class MainActivity extends Activity {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         nm.cancel(NOTIF_ID);
         lastNotifText = null;
-        Toast.makeText(this, reason + " - " + cached + " pages cached", Toast.LENGTH_LONG).show();
+        String pages = cached + (cached == 1 ? " page cached" : " pages cached");
+        Toast.makeText(this, reason + " - " + pages, Toast.LENGTH_LONG).show();
     }
 
     @Override

@@ -20,10 +20,19 @@ import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayDeque;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -74,6 +83,7 @@ class SiteCrawler {
     private final int maxPages;
     private final Config config;
     private final boolean requireWifi;
+    private final boolean weak;
 
     private volatile boolean running = true;
 
@@ -87,10 +97,10 @@ class SiteCrawler {
         this.requireWifi = requireWifi;
         this.listener = listener;
 
-        // Weak hardware: be gentle - one request at a time, longer pauses,
-        // smaller files, fewer pages.
+        // Weak hardware: be gentle - fewer parallel downloads, longer pauses,
+        // fewer pages.
         ActivityManager am = (ActivityManager) this.context.getSystemService(Context.ACTIVITY_SERVICE);
-        boolean weak = am != null && (am.isLowRamDevice() || am.getMemoryClass() <= 192);
+        weak = am != null && (am.isLowRamDevice() || am.getMemoryClass() <= 192);
         delayMs = weak ? DELAY_WEAK_MS : DELAY_NORMAL_MS;
         maxPages = weak ? MAX_PAGES_WEAK : MAX_PAGES_NORMAL;
     }
@@ -158,53 +168,99 @@ class SiteCrawler {
     }
 
     private void run() {
-        ArrayDeque<String> queue = new ArrayDeque<>();
-        Set<String> seen = new HashSet<>();
+        final BlockingQueue<String> queue = new LinkedBlockingQueue<>();
+        final Set<String> seen = Collections.synchronizedSet(new HashSet<>());
+        final AtomicInteger cached = new AtomicInteger();
+        final AtomicInteger inFlight = new AtomicInteger();
+        final AtomicReference<String> stopReason = new AtomicReference<>();
+
         String first = stripFragment(startUrl);
-        queue.add(first);
         seen.add(first);
+        queue.add(first);
 
-        int cached = 0;
-        String stopReason = null;
+        // Parallel downloads: 4 workers normally, 2 on weak hardware.
+        int workers = weak ? 2 : 4;
+        ExecutorService pool = Executors.newFixedThreadPool(workers);
+        for (int i = 0; i < workers; i++) {
+            pool.execute(() -> worker(queue, seen, cached, inFlight, stopReason));
+        }
 
-        while (running && !queue.isEmpty() && cached < maxPages) {
-            boolean networkOk = requireWifi ? isWifi(context) : hasInternet(context);
-            if (!networkOk) {
-                report(cached, queue.size(), true, requireWifi
-                        ? "Paused - waiting for Wi-Fi"
-                        : "Paused - waiting for connection");
-                sleep(PAUSE_POLL_MS);
-                continue;
-            }
-            String url = queue.poll();
-            report(cached, queue.size() + 1, false, null);
-
-            Fetch fetch = fetch(url);
-            if (fetch.stopReason != null) {
-                stopReason = fetch.stopReason;
+        while (running && cached.get() < maxPages) {
+            if (stopReason.get() != null) {
                 break;
             }
-            if (fetch.data != null && store.put(url, fetch.mime, fetch.data)) {
-                cached++;
-                String text = new String(fetch.data, StandardCharsets.UTF_8);
-                if (isMarkup(fetch.mime)) {
-                    extract(LINK, text, url, queue, seen);
-                } else if (fetch.mime.contains("css")) {
-                    extract(CSS_URL, text, url, queue, seen);
-                }
+            if (queue.isEmpty() && inFlight.get() == 0) {
+                break;
             }
-            sleep(delayMs);
+            sleep(250);
         }
-
         running = false;
-        String reason = stopReason;
+        pool.shutdownNow();
+
+        String reason = stopReason.get();
         if (reason == null) {
-            reason = queue.isEmpty() ? "Finished"
-                    : (cached >= maxPages ? "Page limit reached" : "Stopped");
+            reason = queue.isEmpty() && inFlight.get() == 0
+                    ? "Finished"
+                    : (cached.get() >= maxPages ? "Page limit reached" : "Stopped");
         }
         final String finalReason = reason;
-        final int total = cached;
+        final int total = cached.get();
         main.post(() -> listener.onFinished(finalReason, total));
+    }
+
+    private void worker(BlockingQueue<String> queue, Set<String> seen,
+                        AtomicInteger cached, AtomicInteger inFlight,
+                        AtomicReference<String> stopReason) {
+        while (running) {
+            String url;
+            try {
+                url = queue.poll(500, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (url == null) {
+                if (inFlight.get() == 0) {
+                    return; // nothing queued and nothing running
+                }
+                continue;
+            }
+            inFlight.incrementAndGet();
+            try {
+                if (cached.get() >= maxPages) {
+                    return;
+                }
+                boolean networkOk = requireWifi ? isWifi(context) : hasInternet(context);
+                if (!networkOk) {
+                    queue.add(url);
+                    report(cached.get(), queue.size(), true, requireWifi
+                            ? "Paused - waiting for Wi-Fi"
+                            : "Paused - waiting for connection");
+                    sleep(PAUSE_POLL_MS);
+                    continue;
+                }
+                report(cached.get(), queue.size() + 1, false, null);
+
+                Fetch fetch = fetch(url);
+                if (fetch.stopReason != null) {
+                    stopReason.compareAndSet(null, fetch.stopReason);
+                    running = false;
+                    return;
+                }
+                if (fetch.data != null && store.put(url, fetch.mime, fetch.data)) {
+                    cached.incrementAndGet();
+                    String text = new String(fetch.data, StandardCharsets.UTF_8);
+                    if (isMarkup(fetch.mime)) {
+                        extract(LINK, text, url, queue, seen);
+                    } else if (fetch.mime.contains("css")) {
+                        extract(CSS_URL, text, url, queue, seen);
+                    }
+                }
+                sleep(delayMs); // politeness delay per worker
+            } finally {
+                inFlight.decrementAndGet();
+            }
+        }
     }
 
     private static final class Fetch {
@@ -228,6 +284,17 @@ class SiteCrawler {
             }
 
             int code = connection.getResponseCode();
+
+            // Persist refreshed session cookies (WebView's jar is not fed automatically).
+            Map<String, List<String>> headers = connection.getHeaderFields();
+            for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
+                if (entry.getKey() != null && entry.getKey().equalsIgnoreCase("set-cookie")) {
+                    for (String value : entry.getValue()) {
+                        CookieManager.getInstance().setCookie(url, value);
+                    }
+                }
+            }
+
             String finalUrl = connection.getURL().toString();
             if (finalUrl.contains("login.microsoftonline") || finalUrl.contains("/log_in")) {
                 result.stopReason = "Session expired - log in again";
@@ -296,7 +363,7 @@ class SiteCrawler {
     }
 
     private void extract(Pattern pattern, String text, String base,
-                         ArrayDeque<String> queue, Set<String> seen) {
+                         BlockingQueue<String> queue, Set<String> seen) {
         Matcher matcher = pattern.matcher(text);
         while (matcher.find()) {
             enqueue(resolve(base, matcher.group(1)), queue, seen);
@@ -311,7 +378,7 @@ class SiteCrawler {
         }
     }
 
-    private void enqueue(String url, ArrayDeque<String> queue, Set<String> seen) {
+    private void enqueue(String url, BlockingQueue<String> queue, Set<String> seen) {
         if (url == null) {
             return;
         }
