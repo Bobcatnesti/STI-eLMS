@@ -1,0 +1,614 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.NetworkInformation;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace STIeLMSCache;
+
+/// <summary>
+/// Crawler that fills <see cref="OfflineStore"/> using the logged-in WebView2
+/// cookies. Gentle on the server, weak hardware and the user's data.
+/// </summary>
+internal sealed class SiteCrawler
+{
+    public sealed class Config
+    {
+        public bool Enrolled = true;
+        public bool Finished;
+        public bool Messages = true;
+        public bool Notifications = true;
+        public bool Todo = true;
+        public bool Calendar = true;
+        public bool Files = true;
+        public bool OtherPages = true;
+        public bool Images = true;
+        public bool Styles = true;
+        public bool Scripts = true;
+        public bool Docs = true;
+        public bool Pdf = true;
+        public bool Video;
+        public bool Audio = true;
+        public bool LargeFiles = true;
+
+        public static bool DefaultFor(string key) => key is not ("cache_video" or "cache_finished");
+
+        public static Config FromSettings() => new()
+        {
+            Enrolled = AppSettings.GetBool("cache_enrolled", true),
+            Finished = AppSettings.GetBool("cache_finished", DefaultFor("cache_finished")),
+            Messages = AppSettings.GetBool("cache_messages", true),
+            Notifications = AppSettings.GetBool("cache_notifications", true),
+            Todo = AppSettings.GetBool("cache_todo", true),
+            Calendar = AppSettings.GetBool("cache_calendar", true),
+            Files = AppSettings.GetBool("cache_files", true),
+            OtherPages = AppSettings.GetBool("cache_other_pages", true),
+            Images = AppSettings.GetBool("cache_images", true),
+            Styles = AppSettings.GetBool("cache_styles", true),
+            Scripts = AppSettings.GetBool("cache_scripts", true),
+            Docs = AppSettings.GetBool("cache_docs", true),
+            Pdf = AppSettings.GetBool("cache_pdf", true),
+            Video = AppSettings.GetBool("cache_video", DefaultFor("cache_video")),
+            Audio = AppSettings.GetBool("cache_audio", true),
+            LargeFiles = AppSettings.GetBool("cache_large_files", true)
+        };
+    }
+
+    private const int CatEnrolled = 0;
+    private const int CatMessages = 1;
+    private const int CatNotifications = 2;
+    private const int CatTodo = 3;
+    private const int CatCalendar = 4;
+    private const int CatFiles = 5;
+    private const int CatFinished = 6;
+    private const int CatOther = 7;
+
+    private const long DelayMs = 750;
+    private const int MaxPages = 20000;
+    private const int MaxSeen = 100000;
+    private const long LargeFileBytes = 10L * 1024 * 1024;
+
+    private static readonly Regex LinkPattern = new(
+        "(?:href|src|action|data-src)\\s*=\\s*[\"']([^\"'#][^\"']*)[\"']",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex CssUrlPattern = new(
+        "url\\(\\s*[\"']?([^\"')]+)[\"']?\\s*\\)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex CompletedCourseId = new(
+        "href=\"[^\"]*(?:course|classes|lesson)[^\"]*?(\\d{5,})\"",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex UrlId = new("(\\d{5,})", RegexOptions.Compiled);
+
+    private static readonly HttpClient Http = new(new HttpClientHandler
+    {
+        AutomaticDecompression = DecompressionMethods.All,
+        AllowAutoRedirect = true,
+        UseCookies = false
+    });
+
+    private sealed class PendingItem
+    {
+        public string Url = "";
+        public int Priority;
+        public long Seq;
+    }
+
+    private readonly OfflineStore _store;
+    private readonly string _startUrl;
+    private readonly string _userAgent;
+    private readonly Func<string, string?> _cookieProvider;
+    private readonly Config _config;
+    private readonly bool _requireWifi;
+    private readonly bool _weak;
+
+    private readonly object _queueLock = new();
+    private readonly List<PendingItem> _queue = new();
+    private readonly HashSet<ulong> _seen = new();
+    private readonly HashSet<string> _completedIds = new();
+    private long _seq;
+    private int _cached;
+    private int _inFlight;
+    private string? _stopReason;
+    private volatile bool _running;
+
+    public event Action<int, int, bool, string>? Progress;
+    public event Action<string, int>? Finished;
+
+    public SiteCrawler(OfflineStore store, string startUrl, string userAgent,
+        Func<string, string?> cookieProvider, Config config, bool requireWifi)
+    {
+        _store = store;
+        _startUrl = startUrl;
+        _userAgent = userAgent;
+        _cookieProvider = cookieProvider;
+        _config = config;
+        _requireWifi = requireWifi;
+        _weak = Environment.ProcessorCount <= 2;
+    }
+
+    public bool IsRunning
+    {
+        get
+        {
+            lock (_queueLock)
+            {
+                return _running;
+            }
+        }
+    }
+
+    public void Stop()
+    {
+        _running = false;
+        lock (_queueLock)
+        {
+            Monitor.PulseAll(_queueLock);
+        }
+    }
+
+    public void Start()
+    {
+        _running = true;
+        Task.Run(RunAsync);
+    }
+
+    private async Task RunAsync()
+    {
+        Enqueue(StripFragment(_startUrl));
+        int workers = _weak ? 1 : 2;
+        DebugLog.D($"crawl start seed={_startUrl} workers={workers}");
+        Task[] tasks = Enumerable.Range(0, workers).Select(_ => Task.Run(WorkerAsync)).ToArray();
+        await Task.WhenAll(tasks);
+        _running = false;
+        string reason = _stopReason
+                        ?? (_queue.Count == 0 && _inFlight == 0 ? "Finished" : "Stopped");
+        DebugLog.D($"crawl end: {reason} cached={_cached} queue={QueueSize()} seen={_seen.Count}");
+        Finished?.Invoke(reason, _cached);
+    }
+
+    private int QueueSize()
+    {
+        lock (_queueLock)
+        {
+            return _queue.Count;
+        }
+    }
+
+    private async Task WorkerAsync()
+    {
+        while (_running)
+        {
+            PendingItem? item = Take();
+            if (item == null)
+            {
+                return;
+            }
+            Interlocked.Increment(ref _inFlight);
+            try
+            {
+                if (_cached >= MaxPages)
+                {
+                    return;
+                }
+                if (_store.Has(item.Url))
+                {
+                    WalkCached(item.Url);
+                    continue;
+                }
+                if (_requireWifi && !HasWifiOrWired())
+                {
+                    Enqueue(item.Url);
+                    Progress?.Invoke(_cached, QueueSize(), true, "Paused - waiting for Wi-Fi");
+                    await Task.Delay(5000);
+                    continue;
+                }
+                if (!HasInternet())
+                {
+                    Enqueue(item.Url);
+                    Progress?.Invoke(_cached, QueueSize(), true, "Paused - waiting for connection");
+                    await Task.Delay(5000);
+                    continue;
+                }
+                Progress?.Invoke(_cached, QueueSize() + 1, false, "");
+
+                FetchResult result = await FetchAsync(item.Url);
+                if (result.StopReason != null)
+                {
+                    _stopReason = result.StopReason;
+                    Stop();
+                    return;
+                }
+                if (result.RateLimited)
+                {
+                    Enqueue(item.Url);
+                    DebugLog.W("backing off 30s after rate limit");
+                    await Task.Delay(30000);
+                    continue;
+                }
+                if (result.Data != null)
+                {
+                    string text = Encoding.UTF8.GetString(result.Data);
+                    if (_store.Put(item.Url, result.Mime, result.Data, KeepClassOf(item.Priority)))
+                    {
+                        Interlocked.Increment(ref _cached);
+                        if (IsMarkup(result.Mime))
+                        {
+                            LearnCompletedCourses(item.Url, text);
+                            Extract(LinkPattern, text, item.Url);
+                        }
+                        else if (result.Mime.Contains("css"))
+                        {
+                            Extract(CssUrlPattern, text, item.Url);
+                        }
+                    }
+                }
+                await Task.Delay((int)DelayMs);
+            }
+            catch (Exception e)
+            {
+                DebugLog.W($"worker error: {e.Message}");
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _inFlight);
+            }
+        }
+    }
+
+    private PendingItem? Take()
+    {
+        lock (_queueLock)
+        {
+            while (_running)
+            {
+                if (_queue.Count > 0)
+                {
+                    PendingItem best = _queue
+                        .OrderBy(i => i.Priority)
+                        .ThenBy(i => i.Seq)
+                        .First();
+                    _queue.Remove(best);
+                    return best;
+                }
+                if (_inFlight == 0)
+                {
+                    return null;
+                }
+                Monitor.Wait(_queueLock, 500);
+            }
+            return null;
+        }
+    }
+
+    private void WalkCached(string url)
+    {
+        string? mime = _store.MimeOf(url);
+        if (mime == null || !(IsMarkup(mime) || mime.Contains("css")))
+        {
+            return;
+        }
+        byte[]? data = _store.Read(url);
+        if (data == null)
+        {
+            return;
+        }
+        string text = Encoding.UTF8.GetString(data);
+        if (IsMarkup(mime))
+        {
+            LearnCompletedCourses(url, text);
+            Extract(LinkPattern, text, url);
+        }
+        if (mime.Contains("css"))
+        {
+            Extract(CssUrlPattern, text, url);
+        }
+    }
+
+    private void LearnCompletedCourses(string url, string html)
+    {
+        if (!PathOf(url).Contains("/user/completed/"))
+        {
+            return;
+        }
+        int before = _completedIds.Count;
+        foreach (Match match in CompletedCourseId.Matches(html))
+        {
+            _completedIds.Add(match.Groups[1].Value);
+        }
+        if (_completedIds.Count != before)
+        {
+            DebugLog.D($"learned completed course ids: {_completedIds.Count}");
+        }
+    }
+
+    private sealed class FetchResult
+    {
+        public byte[]? Data;
+        public string Mime = "";
+        public bool RateLimited;
+        public string? StopReason;
+    }
+
+    private async Task<FetchResult> FetchAsync(string url)
+    {
+        var result = new FetchResult();
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.TryAddWithoutValidation("User-Agent", _userAgent);
+        string? cookie = _cookieProvider(url);
+        if (!string.IsNullOrEmpty(cookie))
+        {
+            request.Headers.TryAddWithoutValidation("Cookie", cookie);
+        }
+
+        using HttpResponseMessage response = await Http.SendAsync(
+            request, HttpCompletionOption.ResponseHeadersRead);
+        int code = (int)response.StatusCode;
+        string finalUrl = response.RequestMessage?.RequestUri?.ToString() ?? url;
+        if (finalUrl.Contains("login.microsoftonline") || finalUrl.Contains("/log_in"))
+        {
+            DebugLog.W($"session expired at {finalUrl}");
+            result.StopReason = "Session expired - log in again";
+            return result;
+        }
+        if (code == 429 || code == 503)
+        {
+            DebugLog.W($"rate limited ({code}) {url}");
+            result.RateLimited = true;
+            return result;
+        }
+        if (code != 200)
+        {
+            DebugLog.D($"{code} {url}");
+            return result;
+        }
+        string mime = response.Content.Headers.ContentType?.MediaType?.ToLowerInvariant() ?? "";
+        if (mime.Length == 0)
+        {
+            mime = GuessMime(url);
+        }
+        if (!ShouldCache(url, mime))
+        {
+            DebugLog.D($"skip type {mime} {url}");
+            return result;
+        }
+        byte[] data = await response.Content.ReadAsByteArrayAsync();
+        if (!_config.LargeFiles && data.Length > LargeFileBytes)
+        {
+            DebugLog.D($"skip large ({data.Length}B) {url}");
+            return result;
+        }
+        result.Data = data;
+        result.Mime = mime;
+        DebugLog.D($"200 {mime} {data.Length}B {url}");
+        return result;
+    }
+
+    private bool ShouldCache(string url, string mime)
+    {
+        if (mime.Contains("html") || mime.Contains("xml") || mime.Contains("json"))
+        {
+            switch (CategoryOf(url))
+            {
+                case CatEnrolled: return _config.Enrolled;
+                case CatFinished: return _config.Finished;
+                case CatMessages: return _config.Messages;
+                case CatNotifications: return _config.Notifications;
+                case CatTodo: return _config.Todo;
+                case CatCalendar: return _config.Calendar;
+                case CatFiles: return _config.Files;
+                default: return _config.OtherPages;
+            }
+        }
+        if (mime.StartsWith("image/")) return _config.Images;
+        if (mime.Contains("css") || mime.Contains("font") || mime.Contains("woff")) return _config.Styles;
+        if (mime.Contains("javascript")) return _config.Scripts;
+        if (mime.StartsWith("video/")) return _config.Video;
+        if (mime.StartsWith("audio/")) return _config.Audio;
+        if (mime.Contains("pdf")) return _config.Pdf;
+        return _config.Docs;
+    }
+
+    private int CategoryOf(string url)
+    {
+        string path = PathOf(url);
+        if (path.Contains("/inbox") || path.Contains("/message")) return CatMessages;
+        if (path.Contains("/notification")) return CatNotifications;
+        if (path.Contains("to_do") || path.Contains("todo")) return CatTodo;
+        if (path.Contains("calendar")) return CatCalendar;
+        if (path.Contains("/files/") || path.Contains("/uploads/")
+            || path.Contains("/download") || path.Contains("/documents/")) return CatFiles;
+        if (path.Contains("/student_") || path.Contains("/course") || path.Contains("dashboard"))
+        {
+            return IsFinishedCourse(url) ? CatFinished : CatEnrolled;
+        }
+        return CatOther;
+    }
+
+    private bool IsFinishedCourse(string url)
+    {
+        if (_completedIds.Count == 0)
+        {
+            return false;
+        }
+        lock (_completedIds)
+        {
+            foreach (Match match in UrlId.Matches(url))
+            {
+                if (_completedIds.Contains(match.Groups[1].Value))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static int KeepClassOf(int category) => category switch
+    {
+        CatEnrolled => 7,
+        CatMessages => 6,
+        CatNotifications => 5,
+        CatTodo => 4,
+        CatCalendar => 3,
+        CatFiles => 2,
+        CatFinished => 0,
+        _ => 1
+    };
+
+    private void Extract(Regex pattern, string text, string baseUrl)
+    {
+        foreach (Match match in pattern.Matches(text))
+        {
+            string? resolved = Resolve(baseUrl, match.Groups[1].Value);
+            if (resolved != null)
+            {
+                Enqueue(resolved);
+            }
+        }
+    }
+
+    private static string? Resolve(string baseUrl, string reference)
+    {
+        try
+        {
+            return new Uri(new Uri(baseUrl), reference.Trim()).ToString();
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private void Enqueue(string url)
+    {
+        url = StripFragment(url);
+        if (!url.StartsWith("http://") && !url.StartsWith("https://"))
+        {
+            return;
+        }
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri))
+        {
+            return;
+        }
+        string host = uri.Host.ToLowerInvariant();
+        if (host != "elms.sti.edu" && !host.EndsWith(".sti.edu"))
+        {
+            return;
+        }
+        string path = uri.AbsolutePath.ToLowerInvariant();
+        if (path.Contains("log_out") || path.Contains("logout") || path.Contains("sign_out")
+            || path.Contains("/delete") || path.Contains("/auth/"))
+        {
+            return;
+        }
+        string lower = url.ToLowerInvariant();
+        if (lower.Contains("select_language") || lower.Contains("/account/configure"))
+        {
+            return;
+        }
+        ulong hash = Hash64(Canonicalize(url));
+        lock (_queueLock)
+        {
+            if (_seen.Count >= MaxSeen || !_seen.Add(hash))
+            {
+                return;
+            }
+            _queue.Add(new PendingItem
+            {
+                Url = url,
+                Priority = CategoryOf(url),
+                Seq = ++_seq
+            });
+            Monitor.PulseAll(_queueLock);
+        }
+    }
+
+    /// <summary>Dedup key ignoring cosmetic / per-section query variants.</summary>
+    private static string Canonicalize(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) || string.IsNullOrEmpty(uri.Query))
+        {
+            return url;
+        }
+        var kept = new List<string>();
+        foreach (string part in uri.Query.TrimStart('?').Split('&'))
+        {
+            string name = part.Split('=')[0].ToLowerInvariant();
+            if (name is "section_id" or "excalibur-click")
+            {
+                continue;
+            }
+            kept.Add(part);
+        }
+        var builder = new UriBuilder(uri) { Query = string.Join("&", kept) };
+        return builder.Uri.ToString();
+    }
+
+    private static ulong Hash64(string value)
+    {
+        ulong hash = 14695981039346656037UL;
+        foreach (char c in value)
+        {
+            hash ^= c;
+            hash *= 1099511628211UL;
+        }
+        return hash;
+    }
+
+    private static bool IsMarkup(string mime) => mime.Contains("html") || mime.Contains("xml");
+
+    private static string GuessMime(string url)
+    {
+        string ext = Path.GetExtension(url.Split('?')[0]).TrimStart('.').ToLowerInvariant();
+        return ext switch
+        {
+            "css" => "text/css",
+            "js" => "application/javascript",
+            "png" => "image/png",
+            "jpg" or "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "svg" => "image/svg+xml",
+            "webp" => "image/webp",
+            "pdf" => "application/pdf",
+            "mp4" => "video/mp4",
+            "mp3" => "audio/mpeg",
+            _ => "application/octet-stream"
+        };
+    }
+
+    private static string PathOf(string url)
+    {
+        return Uri.TryCreate(url, UriKind.Absolute, out Uri? uri)
+            ? uri.AbsolutePath.ToLowerInvariant()
+            : url.ToLowerInvariant();
+    }
+
+    private static string StripFragment(string url)
+    {
+        int hash = url.IndexOf('#');
+        return hash >= 0 ? url[..hash] : url;
+    }
+
+    public static bool HasInternet() => NetworkInterface.GetIsNetworkAvailable();
+
+    /// <summary>Wi-Fi (or wired) - desktop equivalent of "not mobile data".</summary>
+    public static bool HasWifiOrWired()
+    {
+        foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (ni.OperationalStatus == OperationalStatus.Up
+                && ni.NetworkInterfaceType is NetworkInterfaceType.Wireless80211
+                    or NetworkInterfaceType.Ethernet)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+}

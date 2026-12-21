@@ -2,6 +2,7 @@ package ph.sti.elmscache;
 
 import android.app.ActivityManager;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
 import android.net.NetworkInfo;
@@ -67,6 +68,33 @@ class SiteCrawler {
         boolean largeFiles = true;
     }
 
+    /** Category defaults: everything on except Video and Finished course. */
+    static boolean defaultFor(String key) {
+        return !("cache_video".equals(key) || "cache_finished".equals(key));
+    }
+
+    /** Reads the "What to cache" selections from preferences. */
+    static Config fromPrefs(SharedPreferences prefs) {
+        Config config = new Config();
+        config.enrolled = prefs.getBoolean("cache_enrolled", true);
+        config.finished = prefs.getBoolean("cache_finished", defaultFor("cache_finished"));
+        config.messages = prefs.getBoolean("cache_messages", true);
+        config.notifications = prefs.getBoolean("cache_notifications", true);
+        config.todo = prefs.getBoolean("cache_todo", true);
+        config.calendar = prefs.getBoolean("cache_calendar", true);
+        config.files = prefs.getBoolean("cache_files", true);
+        config.otherPages = prefs.getBoolean("cache_other_pages", true);
+        config.images = prefs.getBoolean("cache_images", true);
+        config.styles = prefs.getBoolean("cache_styles", true);
+        config.scripts = prefs.getBoolean("cache_scripts", true);
+        config.docs = prefs.getBoolean("cache_docs", true);
+        config.pdf = prefs.getBoolean("cache_pdf", true);
+        config.video = prefs.getBoolean("cache_video", defaultFor("cache_video"));
+        config.audio = prefs.getBoolean("cache_audio", true);
+        config.largeFiles = prefs.getBoolean("cache_large_files", true);
+        return config;
+    }
+
     // Content categories, in crawl order: what the user sees first is fetched
     // first. The value doubles as the queue priority.
     private static final int CAT_ENROLLED = 0;
@@ -127,9 +155,11 @@ class SiteCrawler {
     private final long delayMs;
     private final int maxPages;
     private final int maxSeen;
-    private final Config config;
+    private final SharedPreferences prefs;
     private final boolean requireWifi;
     private final boolean weak;
+
+    private volatile BlockingQueue<Task> queueRef;
 
     /** Course ids seen on the user's "Completed" page; such courses are finished. */
     private final Set<String> completedIds = Collections.synchronizedSet(new HashSet<>());
@@ -137,14 +167,19 @@ class SiteCrawler {
 
     private volatile boolean running = true;
     private volatile boolean memoryPaused;
+    private volatile boolean background;
+
+    void setBackground(boolean value) {
+        background = value;
+    }
 
     SiteCrawler(Context context, OfflineStore store, String startUrl,
-                 String userAgent, Config config, boolean requireWifi, Listener listener) {
+                 String userAgent, boolean requireWifi, SharedPreferences prefs, Listener listener) {
         this.context = context.getApplicationContext();
         this.store = store;
         this.startUrl = startUrl;
         this.userAgent = userAgent;
-        this.config = config;
+        this.prefs = prefs;
         this.requireWifi = requireWifi;
         this.listener = listener;
 
@@ -206,6 +241,29 @@ class SiteCrawler {
         }
     }
 
+    /** Live settings: menu toggles take effect immediately, even mid-crawl. */
+    private Config config() {
+        return fromPrefs(prefs);
+    }
+
+    /** Drops queued URLs whose type the user just disabled. */
+    void pruneQueue() {
+        BlockingQueue<Task> queue = queueRef;
+        if (queue == null) {
+            return;
+        }
+        Config config = config();
+        java.util.List<Task> kept = new java.util.ArrayList<>();
+        Task task;
+        while ((task = queue.poll()) != null) {
+            if (shouldCache(task.url, guessMime(task.url), config)) {
+                kept.add(task);
+            }
+        }
+        queue.addAll(kept);
+        DebugLog.d("pruned queue, " + kept.size() + " kept");
+    }
+
     boolean isRunning() {
         return running;
     }
@@ -229,19 +287,20 @@ class SiteCrawler {
 
     private void run() {
         final BlockingQueue<Task> queue = new PriorityBlockingQueue<>();
-        final Set<String> seen = Collections.synchronizedSet(new HashSet<>());
+        queueRef = queue;        final Set<Long> seen = Collections.synchronizedSet(new HashSet<>());
         final AtomicInteger cached = new AtomicInteger();
         final AtomicInteger inFlight = new AtomicInteger();
         final AtomicInteger processed = new AtomicInteger();
         final AtomicReference<String> stopReason = new AtomicReference<>();
 
         String first = stripFragment(startUrl);
-        seen.add(first);
+        seen.add(hash64(first));
         queue.add(newTask(first));
 
         // Parallel downloads: 2 workers normally, 1 on weak hardware.
         // The server rate-limits, so we stay deliberately gentle.
         int workers = weak ? 1 : 2;
+        Config config = config();
         DebugLog.d("crawl start seed=" + first + " workers=" + workers
                 + (requireWifi ? " wifi-only" : "")
                 + " types=" + (config.enrolled ? "enrolled " : "")
@@ -273,6 +332,7 @@ class SiteCrawler {
             sleep(250);
         }
         running = false;
+        queueRef = null;
         pool.shutdownNow();
 
         String reason = stopReason.get();
@@ -292,7 +352,7 @@ class SiteCrawler {
         return new Task(url, categoryOf(url), sequence.incrementAndGet());
     }
 
-    private void worker(BlockingQueue<Task> queue, Set<String> seen,
+    private void worker(BlockingQueue<Task> queue, Set<Long> seen,
                         AtomicInteger cached, AtomicInteger inFlight,
                         AtomicInteger processed, AtomicReference<String> stopReason) {
         while (running) {
@@ -379,7 +439,7 @@ class SiteCrawler {
                         extract(CSS_URL, text, url, queue, seen);
                     }
                 }
-                sleep(delayMs); // politeness delay per worker
+                sleep(background ? delayMs * 3 : delayMs); // politeness delay per worker
             } finally {
                 inFlight.decrementAndGet();
                 // Periodic snapshot of the frontier: size and next URL.
@@ -415,6 +475,7 @@ class SiteCrawler {
     }
 
     private Fetch fetch(String url) {
+        Config config = config();
         Fetch result = new Fetch();
         HttpURLConnection connection = null;
         try {
@@ -465,7 +526,7 @@ class SiteCrawler {
             if (mime.isEmpty()) {
                 mime = guessMime(url);
             }
-            if (!shouldCache(url, mime)) {
+            if (!shouldCache(url, mime, config)) {
                 DebugLog.d("skip type " + mime + " " + url);
                 return result;
             }
@@ -493,7 +554,7 @@ class SiteCrawler {
         return result;
     }
 
-    private boolean shouldCache(String url, String mime) {
+    private boolean shouldCache(String url, String mime, Config config) {
         if (mime.contains("html") || mime.contains("xml") || mime.contains("json")) {
             switch (categoryOf(url)) {
                 case CAT_ENROLLED:
@@ -630,7 +691,7 @@ class SiteCrawler {
     }
 
     private void extract(Pattern pattern, String text, String base,
-                         BlockingQueue<Task> queue, Set<String> seen) {
+                         BlockingQueue<Task> queue, Set<Long> seen) {
         Matcher matcher = pattern.matcher(text);
         while (matcher.find()) {
             enqueue(resolve(base, matcher.group(1)), queue, seen);
@@ -645,7 +706,7 @@ class SiteCrawler {
         }
     }
 
-    private void enqueue(String url, BlockingQueue<Task> queue, Set<String> seen) {
+    private void enqueue(String url, BlockingQueue<Task> queue, Set<Long> seen) {
         if (url == null) {
             return;
         }
@@ -680,9 +741,19 @@ class SiteCrawler {
         if (seen.size() >= maxSeen) {
             return;
         }
-        if (seen.add(canonicalize(url))) {
+        if (seen.add(hash64(canonicalize(url)))) {
             queue.add(newTask(url));
         }
+    }
+
+    /** 64-bit FNV-1a: URLs cost ~8 bytes instead of a whole string each. */
+    private static long hash64(String value) {
+        long hash = 0xcbf29ce484222325L;
+        for (int i = 0; i < value.length(); i++) {
+            hash ^= value.charAt(i);
+            hash *= 0x100000001b3L;
+        }
+        return hash;
     }
 
     /**

@@ -4,9 +4,6 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DownloadManager;
-import android.app.Notification;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -37,6 +34,7 @@ import android.webkit.WebStorage;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -71,11 +69,7 @@ public class MainActivity extends Activity {
     private View offlineView;
     private SharedPreferences prefs;
     private OfflineStore offlineStore;
-    private SiteCrawler crawler;
     private boolean autoCrawlStarted;
-    private long lastNotifMs;
-    private String lastNotifText;
-    private long crawlStartMs;
     private long lastFlushMs;
     private TextView menuButton;
     private View edgeHandle;
@@ -90,7 +84,8 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
         prefs = getSharedPreferences("settings", MODE_PRIVATE);
-        offlineStore = new OfflineStore(this);
+        DebugLog.setEnabled(prefs.getBoolean("debug_log", false));
+        offlineStore = OfflineStore.getInstance(this);
 
         FrameLayout root = new FrameLayout(this);
 
@@ -595,12 +590,12 @@ public class MainActivity extends Activity {
             MenuItem item = menu.findItem(id);
             if (item != null) {
                 String key = cacheKey(id);
-                item.setChecked(prefs.getBoolean(key, cacheDefault(key)));
+                item.setChecked(prefs.getBoolean(key, SiteCrawler.defaultFor(key)));
             }
         }
         MenuItem stopCaching = menu.findItem(8);
         if (stopCaching != null) {
-            stopCaching.setVisible(crawler != null && crawler.isRunning());
+            stopCaching.setVisible(CrawlService.isRunning());
         }
         MenuItem wifiOnly = menu.findItem(14);
         if (wifiOnly != null) {
@@ -643,16 +638,14 @@ public class MainActivity extends Activity {
                 startCrawl(true);
                 return true;
             case 8:
-                if (crawler != null) {
-                    crawler.stop();
-                }
+                CrawlService.stop();
                 return true;
             case 10: {
                 boolean value = !prefs.getBoolean("auto_crawl", true);
                 prefs.edit().putBoolean("auto_crawl", value).apply();
                 item.setChecked(value);
                 Toast.makeText(this, value ? "Auto-crawl enabled" : "Auto-crawl disabled", Toast.LENGTH_SHORT).show();
-                if (value && (crawler == null || !crawler.isRunning())) {
+                if (value && !CrawlService.isRunning()) {
                     // Turning it on means "start caching now", not "next launch".
                     startCrawl(false);
                 }
@@ -682,9 +675,10 @@ public class MainActivity extends Activity {
             case 34:
             case 35: {
                 String key = cacheKey(item.getItemId());
-                boolean value = !prefs.getBoolean(key, cacheDefault(key));
+                boolean value = !prefs.getBoolean(key, SiteCrawler.defaultFor(key));
                 prefs.edit().putBoolean(key, value).apply();
                 item.setChecked(value);
+                CrawlService.pruneQueue(); // drop queued URLs of a type just disabled
                 Toast.makeText(this, item.getTitle() + (value ? ": cached" : ": skipped"),
                         Toast.LENGTH_SHORT).show();
                 return true;
@@ -709,12 +703,10 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static final String CHANNEL_ID = "crawl";
-    private static final int NOTIF_ID = 1001;
     private static final int REQ_NOTIF = 43;
 
     private void startCrawl(boolean manual) {
-        if (crawler != null && crawler.isRunning()) {
+        if (CrawlService.isRunning()) {
             Toast.makeText(this, "Caching is already running", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -724,12 +716,7 @@ public class MainActivity extends Activity {
         }
         // Wi-Fi Cache only gates the automatic crawl; a manual start is consent.
         boolean requireWifi = !manual && prefs.getBoolean("wifi_only", true);
-        beginCrawl(requireWifi);
-    }
-
-    private void beginCrawl(boolean requireWifi) {
         requestNotificationPermissionIfNeeded();
-        crawlStartMs = System.currentTimeMillis();
         String startUrl = webView.getUrl() != null ? webView.getUrl() : HOME_URL;
         DebugLog.d("begin crawl seed=" + startUrl + " requireWifi=" + requireWifi);
         DebugLog.d("settings: cache-first=" + prefs.getBoolean("cache_first", false)
@@ -739,30 +726,11 @@ public class MainActivity extends Activity {
                 + " limit=" + prefs.getInt("cache_limit_mb", 500) + "MB");
         DebugLog.d("store before crawl: " + offlineStore.count() + " entries, "
                 + offlineStore.bytes() / (1024 * 1024) + " MB");
-        crawler = new SiteCrawler(this, offlineStore, startUrl,
-                webView.getSettings().getUserAgentString(), crawlConfig(),
-                requireWifi, new SiteCrawler.Listener() {
-            @Override
-            public void onProgress(int cached, int queued, boolean paused, String note) {
-                updateCrawlNotification(cached, queued, paused, note);
-            }
-
-            @Override
-            public void onFinished(String reason, int cached) {
-                DebugLog.d("finished: " + reason + " cached=" + cached);
-                finishCrawlNotification(reason, cached);
-            }
-        });
-        crawler.start();
+        CrawlService.start(this, startUrl, requireWifi);
         Toast.makeText(this, "Caching site", Toast.LENGTH_SHORT).show();
     }
 
     private static final int[] CACHE_IDS = {20, 27, 28, 29, 30, 31, 32, 33, 21, 22, 25, 23, 35, 24, 26, 34};
-
-    /** Category defaults: everything on except Video and Finished course. */
-    private static boolean cacheDefault(String key) {
-        return !("cache_video".equals(key) || "cache_finished".equals(key));
-    }
 
     private static String cacheKey(int id) {
         switch (id) {
@@ -786,38 +754,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private SiteCrawler.Config crawlConfig() {
-        SiteCrawler.Config config = new SiteCrawler.Config();
-        config.enrolled = prefs.getBoolean("cache_enrolled", true);
-        config.finished = prefs.getBoolean("cache_finished", cacheDefault("cache_finished"));
-        config.messages = prefs.getBoolean("cache_messages", true);
-        config.notifications = prefs.getBoolean("cache_notifications", true);
-        config.todo = prefs.getBoolean("cache_todo", true);
-        config.calendar = prefs.getBoolean("cache_calendar", true);
-        config.files = prefs.getBoolean("cache_files", true);
-        config.otherPages = prefs.getBoolean("cache_other_pages", true);
-        config.images = prefs.getBoolean("cache_images", true);
-        config.styles = prefs.getBoolean("cache_styles", true);
-        config.scripts = prefs.getBoolean("cache_scripts", true);
-        config.docs = prefs.getBoolean("cache_docs", true);
-        config.pdf = prefs.getBoolean("cache_pdf", true);
-        config.video = prefs.getBoolean("cache_video", cacheDefault("cache_video"));
-        config.audio = prefs.getBoolean("cache_audio", true);
-        config.largeFiles = prefs.getBoolean("cache_large_files", true);
-        return config;
-    }
-
-    private void ensureNotificationChannel() {        if (Build.VERSION.SDK_INT >= 26) {
-            NotificationManager nm = getSystemService(NotificationManager.class);
-            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
-                NotificationChannel channel = new NotificationChannel(CHANNEL_ID,
-                        "Offline caching", NotificationManager.IMPORTANCE_LOW);
-                channel.setDescription("Progress of the offline site crawler");
-                nm.createNotificationChannel(channel);
-            }
-        }
-    }
-
     private boolean canPostNotifications() {
         return Build.VERSION.SDK_INT < 33
                 || checkCallingOrSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
@@ -828,78 +764,6 @@ public class MainActivity extends Activity {
         if (!canPostNotifications()) {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
         }
-    }
-
-    private void updateCrawlNotification(int cached, int queued, boolean paused, String note) {
-        if (!canPostNotifications()) {
-            return;
-        }
-        // ETA from the observed rate (pages per ms since this crawl started).
-        String eta = "";
-        if (!paused && cached > 0 && queued > 0 && crawlStartMs > 0) {
-            long elapsed = Math.max(1, System.currentTimeMillis() - crawlStartMs);
-            double pagesPerMs = (double) cached / elapsed;
-            long etaMin = (long) (queued / pagesPerMs / 60000);
-            eta = etaMin >= 60 ? (etaMin / 60) + "h " + (etaMin % 60) + "m" : etaMin + "m";
-        }
-        long usedMb = offlineStore.bytes() / (1024 * 1024);
-        long limitMb = Math.max(1, offlineStore.limitBytes() / (1024 * 1024));
-        long entries = Math.max(1, offlineStore.count());
-        long avgBytes = offlineStore.bytes() / entries;
-        long estMb = Math.min(limitMb,
-                (offlineStore.bytes() + queued * avgBytes) / (1024 * 1024));
-        String storage = "Storage " + usedMb + " / " + limitMb + " MB \u00b7 est. " + estMb + " MB";
-
-        String text = paused ? note
-                : cached + " cached, " + queued + " queued"
-                        + (eta.isEmpty() ? "" : " \u00b7 ETA " + eta);
-        long now = System.currentTimeMillis();
-        // Throttle: weak hardware shouldn't rebuild the notification per page.
-        if (text.equals(lastNotifText) || now - lastNotifMs < 1500) {
-            return;
-        }
-        lastNotifMs = now;
-        lastNotifText = text;
-
-        ensureNotificationChannel();
-        Notification.Builder builder;
-        if (Build.VERSION.SDK_INT >= 26) {
-            builder = new Notification.Builder(this, CHANNEL_ID);
-        } else {
-            builder = new Notification.Builder(this);
-        }
-        builder.setSmallIcon(android.R.drawable.stat_sys_download)
-                .setContentTitle(paused ? "Caching paused" : "Caching STI eLMS")
-                .setContentText(text)
-                .setSubText(storage)
-                .setStyle(new Notification.BigTextStyle().bigText(text + "\n" + storage))
-                .setOngoing(true)
-                .setOnlyAlertOnce(true)
-                .setProgress((int) limitMb, (int) Math.min(usedMb, limitMb), false);
-        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        nm.notify(NOTIF_ID, builder.build());
-    }
-
-    private void finishCrawlNotification(String reason, int cached) {
-        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        String pages = cached + (cached == 1 ? " page cached" : " pages cached");
-        if (canPostNotifications()) {
-            ensureNotificationChannel();
-            Notification.Builder builder;
-            if (Build.VERSION.SDK_INT >= 26) {
-                builder = new Notification.Builder(this, CHANNEL_ID);
-            } else {
-                builder = new Notification.Builder(this);
-            }
-            builder.setSmallIcon(android.R.drawable.stat_sys_download_done)
-                    .setContentTitle("Caching finished")
-                    .setContentText(reason + " - " + pages)
-                    .setAutoCancel(true)
-                    .setOnlyAlertOnce(true);
-            nm.notify(NOTIF_ID, builder.build());
-        }
-        lastNotifText = null;
-        Toast.makeText(this, reason + " - " + pages, Toast.LENGTH_LONG).show();
     }
 
     private void showCacheLimitDialog() {
@@ -958,7 +822,8 @@ public class MainActivity extends Activity {
                 .append("offline entries: ").append(offlineStore.count()).append('\n')
                 .append("offline bytes: ").append(offlineStore.bytes()).append('\n')
                 .append("offline limit: ").append(offlineStore.limitBytes() / (1024 * 1024)).append(" MB\n")
-                .append("crawler running: ").append(crawler != null && crawler.isRunning()).append('\n');
+                .append("crawler running: ").append(CrawlService.isRunning()).append('\n')
+                .append("debug logging: ").append(DebugLog.isEnabled()).append('\n');
         sb.append("\n--- settings ---\n")
                 .append("cache-first: ").append(prefs.getBoolean("cache_first", false)).append('\n')
                 .append("data saver: ").append(prefs.getBoolean("block_images", false)).append('\n')
@@ -969,7 +834,7 @@ public class MainActivity extends Activity {
         for (int id : CACHE_IDS) {
             String key = cacheKey(id);
             sb.append(key.replace("cache_", "")).append('=')
-                    .append(prefs.getBoolean(key, cacheDefault(key))).append(' ');
+                    .append(prefs.getBoolean(key, SiteCrawler.defaultFor(key))).append(' ');
         }
         sb.append('\n');
 
@@ -981,9 +846,23 @@ public class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.addView(view);
 
+        CheckBox debugSwitch = new CheckBox(this);
+        debugSwitch.setText("Debug logging");
+        debugSwitch.setChecked(DebugLog.isEnabled());
+        debugSwitch.setPadding(dp(12), dp(8), dp(12), 0);
+        debugSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            prefs.edit().putBoolean("debug_log", isChecked).apply();
+            DebugLog.setEnabled(isChecked);
+        });
+
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.addView(debugSwitch);
+        container.addView(scroll);
+
         new AlertDialog.Builder(this)
                 .setTitle("Debug log")
-                .setView(scroll)
+                .setView(container)
                 .setPositiveButton("Close", null)
                 .setNeutralButton("Share", (dialog, which) -> {
                     Intent send = new Intent(Intent.ACTION_SEND);
@@ -1013,6 +892,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        CrawlService.setAppVisible(false);
         CookieManager.getInstance().flush();
         if (Build.VERSION.SDK_INT >= 26) {
             // Drop the renderer to low priority while in the background:
@@ -1026,6 +906,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        CrawlService.setAppVisible(true);
         webView.resumeTimers();
         if (Build.VERSION.SDK_INT >= 26) {
             webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
@@ -1042,11 +923,6 @@ public class MainActivity extends Activity {
         if (level >= TRIM_MEMORY_RUNNING_CRITICAL) {
             // Last resort on weak devices: drop the back/forward history.
             webView.clearHistory();
-        }
-        // Weak hardware: pause caching under memory pressure instead of
-        // abandoning it; it resumes when the system is less constrained.
-        if (crawler != null && crawler.isRunning()) {
-            crawler.setMemoryPaused(level >= TRIM_MEMORY_RUNNING_LOW);
         }
     }
 
@@ -1073,9 +949,6 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        if (crawler != null) {
-            crawler.stop();
-        }
         webView.destroy();
         super.onDestroy();
     }

@@ -1,0 +1,228 @@
+package ph.sti.elmscache;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.os.Build;
+import android.os.IBinder;
+import android.webkit.WebSettings;
+
+/**
+ * Keeps the offline crawl alive in the background (foreground service), so
+ * closing the app no longer abandons a run. The notification shows progress,
+ * ETA and storage, and offers a Stop action.
+ */
+public class CrawlService extends Service {
+
+    private static final String CHANNEL_ID = "crawl";
+    private static final int NOTIF_ID = 1001;
+    private static final String ACTION_START = "ph.sti.elmscache.CRAWL_START";
+    private static final String ACTION_STOP = "ph.sti.elmscache.CRAWL_STOP";
+    private static final String EXTRA_URL = "url";
+    private static final String EXTRA_REQUIRE_WIFI = "require_wifi";
+
+    private static SiteCrawler crawler;
+
+    private NotificationManager notificationManager;
+    private SharedPreferences prefs;
+    private long crawlStartMs;
+    private long lastNotifMs;
+    private String lastNotifText;
+
+    static boolean isRunning() {
+        return crawler != null && crawler.isRunning();
+    }
+
+    static void start(Context context, String startUrl, boolean requireWifi) {
+        Intent intent = new Intent(context, CrawlService.class)
+                .setAction(ACTION_START)
+                .putExtra(EXTRA_URL, startUrl)
+                .putExtra(EXTRA_REQUIRE_WIFI, requireWifi);
+        if (Build.VERSION.SDK_INT >= 26) {
+            context.startForegroundService(intent);
+        } else {
+            context.startService(intent);
+        }
+    }
+
+    static void stop() {
+        if (crawler != null) {
+            crawler.stop();
+        }
+    }
+
+    /** Re-filters the crawl queue after a "What to cache" toggle changed. */
+    static void pruneQueue() {
+        if (crawler != null) {
+            crawler.pruneQueue();
+        }
+    }
+
+    /** Crawl slower while the app is not on screen (battery). */
+    static void setAppVisible(boolean visible) {
+        if (crawler != null) {
+            crawler.setBackground(!visible);
+        }
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        notificationManager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        prefs = getSharedPreferences("settings", MODE_PRIVATE);
+        DebugLog.setEnabled(prefs.getBoolean("debug_log", false));
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            stop();
+            return START_NOT_STICKY;
+        }
+        if (isRunning()) {
+            return START_NOT_STICKY;
+        }
+
+        ensureChannel();
+        startForeground(NOTIF_ID, buildNotification("Starting...", storageLine(0), true, false));
+
+        crawlStartMs = System.currentTimeMillis();
+        String startUrl = intent != null && intent.getStringExtra(EXTRA_URL) != null
+                ? intent.getStringExtra(EXTRA_URL) : "https://elms.sti.edu/";
+        boolean requireWifi = intent == null
+                || intent.getBooleanExtra(EXTRA_REQUIRE_WIFI, prefs.getBoolean("wifi_only", true));
+
+        String userAgent = WebSettings.getDefaultUserAgent(this).replace("; wv", "");
+        crawler = new SiteCrawler(this, OfflineStore.getInstance(this), startUrl, userAgent,
+                requireWifi, prefs, new SiteCrawler.Listener() {
+                    @Override
+                    public void onProgress(int cached, int queued, boolean paused, String note) {
+                        updateNotification(cached, queued, paused, note);
+                    }
+
+                    @Override
+                    public void onFinished(String reason, int cached) {
+                        finishNotification(reason, cached);
+                    }
+                });
+        crawler.start();
+        return START_NOT_STICKY;
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (crawler != null && crawler.isRunning()) {
+            crawler.setMemoryPaused(level >= TRIM_MEMORY_RUNNING_LOW);
+        }
+    }
+
+    private void ensureChannel() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            if (notificationManager.getNotificationChannel(CHANNEL_ID) == null) {
+                NotificationChannel channel = new NotificationChannel(CHANNEL_ID,
+                        "Offline caching", NotificationManager.IMPORTANCE_LOW);
+                channel.setDescription("Progress of the offline site crawler");
+                notificationManager.createNotificationChannel(channel);
+            }
+        }
+    }
+
+    private String storageLine(int queued) {
+        OfflineStore store = OfflineStore.getInstance(this);
+        long usedMb = store.bytes() / (1024 * 1024);
+        long limitMb = Math.max(1, store.limitBytes() / (1024 * 1024));
+        long entries = Math.max(1, store.count());
+        long avgBytes = store.bytes() / entries;
+        long estMb = Math.min(limitMb, (store.bytes() + queued * avgBytes) / (1024 * 1024));
+        return "Storage " + usedMb + " / " + limitMb + " MB \u00b7 est. " + estMb + " MB";
+    }
+
+    private Notification buildNotification(String text, String storage,
+                                           boolean ongoing, boolean paused) {
+        Intent openIntent = new Intent(this, MainActivity.class);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= 23) {
+            flags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        PendingIntent contentIntent = PendingIntent.getActivity(this, 0, openIntent, flags);
+
+        Notification.Builder builder;
+        if (Build.VERSION.SDK_INT >= 26) {
+            builder = new Notification.Builder(this, CHANNEL_ID);
+        } else {
+            builder = new Notification.Builder(this);
+        }
+        builder.setSmallIcon(ongoing
+                        ? android.R.drawable.stat_sys_download
+                        : android.R.drawable.stat_sys_download_done)
+                .setContentTitle(paused ? "Caching paused"
+                        : (ongoing ? "Caching STI eLMS" : "Caching finished"))
+                .setContentText(text)
+                .setSubText(storage)
+                .setStyle(new Notification.BigTextStyle().bigText(text + "\n" + storage))
+                .setContentIntent(contentIntent)
+                .setOngoing(ongoing)
+                .setOnlyAlertOnce(true);
+
+        OfflineStore store = OfflineStore.getInstance(this);
+        long usedMb = store.bytes() / (1024 * 1024);
+        long limitMb = Math.max(1, store.limitBytes() / (1024 * 1024));
+        builder.setProgress((int) limitMb, (int) Math.min(usedMb, limitMb), false);
+
+        if (ongoing) {
+            Intent stopIntent = new Intent(this, CrawlService.class).setAction(ACTION_STOP);
+            int stopFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= 23) {
+                stopFlags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent stopPending = PendingIntent.getService(this, 1, stopIntent, stopFlags);
+            builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPending);
+        }
+        return builder.build();
+    }
+
+    private void updateNotification(int cached, int queued, boolean paused, String note) {
+        // ETA from the observed rate (pages per ms since this crawl started).
+        String eta = "";
+        if (!paused && cached > 0 && queued > 0 && crawlStartMs > 0) {
+            long elapsed = Math.max(1, System.currentTimeMillis() - crawlStartMs);
+            double pagesPerMs = (double) cached / elapsed;
+            long etaMin = (long) (queued / pagesPerMs / 60000);
+            eta = etaMin >= 60 ? (etaMin / 60) + "h " + (etaMin % 60) + "m" : etaMin + "m";
+        }
+        String text = paused ? note
+                : cached + " cached, " + queued + " queued"
+                        + (eta.isEmpty() ? "" : " \u00b7 ETA " + eta);
+        long now = System.currentTimeMillis();
+        if (text.equals(lastNotifText) || now - lastNotifMs < 1500) {
+            return;
+        }
+        lastNotifMs = now;
+        lastNotifText = text;
+        notificationManager.notify(NOTIF_ID,
+                buildNotification(text, storageLine(queued), true, paused));
+    }
+
+    private void finishNotification(String reason, int cached) {
+        String pages = cached + (cached == 1 ? " page cached" : " pages cached");
+        notificationManager.notify(NOTIF_ID, buildNotification(
+                reason + " - " + pages, storageLine(0), false, false));
+        if (Build.VERSION.SDK_INT >= 24) {
+            stopForeground(STOP_FOREGROUND_DETACH);
+        } else {
+            stopForeground(false);
+        }
+        stopSelf();
+    }
+}

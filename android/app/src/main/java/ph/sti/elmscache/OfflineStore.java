@@ -52,7 +52,17 @@ class OfflineStore {
     private long maxTotalBytes;
     private boolean loaded;
 
-    OfflineStore(Context context) {
+    private static OfflineStore instance;
+
+    /** One instance per process: the UI and the crawl service share it. */
+    static synchronized OfflineStore getInstance(Context context) {
+        if (instance == null) {
+            instance = new OfflineStore(context.getApplicationContext());
+        }
+        return instance;
+    }
+
+    private OfflineStore(Context context) {
         dir = new File(context.getFilesDir(), "offline-cache");
         //noinspection ResultOfMethodCallIgnored
         dir.mkdirs();

@@ -8,8 +8,9 @@ import java.util.Date;
 import java.util.Locale;
 
 /**
- * Tiny in-app debug log: a 300-line ring buffer mirrored to logcat,
- * shown by the "Debug log" menu entry.
+ * Tiny in-app debug log: a 300-line ring buffer mirrored to logcat, shown by
+ * the "Debug log" menu entry. Disabled by default - every write is a no-op
+ * until the user turns "Debug logging" on.
  */
 final class DebugLog {
 
@@ -19,20 +20,39 @@ final class DebugLog {
     private static final SimpleDateFormat TIME =
             new SimpleDateFormat("HH:mm:ss", Locale.US);
 
+    private static volatile boolean enabled;
+
     private DebugLog() {
     }
 
+    static void setEnabled(boolean value) {
+        enabled = value;
+    }
+
+    static boolean isEnabled() {
+        return enabled;
+    }
+
     static void d(String message) {
+        if (!enabled) {
+            return;
+        }
         Log.d(TAG, message);
         append("D", message);
     }
 
     static void w(String message) {
+        if (!enabled) {
+            return;
+        }
         Log.w(TAG, message);
         append("W", message);
     }
 
     static void e(String message) {
+        if (!enabled) {
+            return;
+        }
         Log.e(TAG, message);
         append("E", message);
     }

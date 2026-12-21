@@ -1,0 +1,88 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+namespace STIeLMSCache;
+
+/// <summary>Tiny key=value preference store (same keys as the Android app).</summary>
+internal static class AppSettings
+{
+    private static readonly object Lock = new();
+    private static readonly Dictionary<string, string> Values = new();
+    private static string _path = "";
+
+    public static void Init()
+    {
+        string dir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "STI eLMS Cache");
+        Directory.CreateDirectory(dir);
+        _path = Path.Combine(dir, "settings.conf");
+        if (!File.Exists(_path))
+        {
+            return;
+        }
+        foreach (string line in File.ReadAllLines(_path))
+        {
+            int eq = line.IndexOf('=');
+            if (eq > 0)
+            {
+                Values[line[..eq]] = line[(eq + 1)..];
+            }
+        }
+    }
+
+    private static void Save()
+    {
+        lock (Lock)
+        {
+            var lines = new List<string>();
+            foreach (KeyValuePair<string, string> kv in Values)
+            {
+                lines.Add(kv.Key + "=" + kv.Value);
+            }
+            File.WriteAllLines(_path, lines);
+        }
+    }
+
+    public static bool GetBool(string key, bool fallback)
+    {
+        lock (Lock)
+        {
+            return Values.TryGetValue(key, out string? v) ? v == "true" : fallback;
+        }
+    }
+
+    public static void SetBool(string key, bool value)
+    {
+        lock (Lock)
+        {
+            Values[key] = value ? "true" : "false";
+        }
+        Save();
+    }
+
+    public static int GetInt(string key, int fallback)
+    {
+        lock (Lock)
+        {
+            return Values.TryGetValue(key, out string? v) && int.TryParse(v, out int n) ? n : fallback;
+        }
+    }
+
+    public static void SetInt(string key, int value)
+    {
+        lock (Lock)
+        {
+            Values[key] = value.ToString();
+        }
+        Save();
+    }
+
+    public static bool CacheFirst { get => GetBool("cache_first", false); set => SetBool("cache_first", value); }
+    public static bool DataSaver { get => GetBool("block_images", false); set => SetBool("block_images", value); }
+    public static bool WifiOnly { get => GetBool("wifi_only", true); set => SetBool("wifi_only", value); }
+    public static bool AutoCrawl { get => GetBool("auto_crawl", true); set => SetBool("auto_crawl", value); }
+    public static bool DebugEnabled { get => GetBool("debug_log", false); set => SetBool("debug_log", value); }
+    public static int CacheLimitMb { get => GetInt("cache_limit_mb", 500); set => SetInt("cache_limit_mb", value); }
+}
