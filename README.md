@@ -47,7 +47,7 @@ Platform differences:
 | --- | --- |
 | `android/`, `windows/`, `linux/`, `ios/`, `macos/` | one wrapper per platform |
 | `packaging/` | installer build scripts (.deb, MSI) |
-| `scripts/` | helper scripts, e.g. `make-icons.ps1` (regenerates every platform icon) |
+| `scripts/` | helper scripts, e.g. `make-icons.ps1` (regenerates the Android, Linux, iOS and Windows icons) |
 | `assets/` | source STI logo used to generate the icons |
 | `docs/audit/` | audit reports and findings |
 | `.github/` | CI workflow that builds every platform and publishes releases |

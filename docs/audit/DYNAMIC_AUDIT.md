@@ -69,7 +69,6 @@ rendering (need credentials/network in a real desktop session).
 
 ## Pending
 
-- Android fix batch: running, will be followed by audit cycle 2.
-- Windows fix batch + MSI: running.
-- Apple fix batch: running.
+- Cycle-2 fix batches: Apple, Windows and Linux agents running.
+- Remaining Mac-only verification for the Apple apps.
 

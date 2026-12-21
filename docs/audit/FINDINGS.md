@@ -73,6 +73,31 @@ timeout, store integrity 1675 entries with 0 orphans, manifest flags,
 final login-gate build). BLOCKED without credentials or an API 21 device:
 login/Entra popup/account switch, redirect leak, API 21 runtime.
 
+## Cycle 2 - Apple re-audit (after the fixes)
+
+Cycle-1 fixes verified: A1, A5, A6, A7, A9, A10, A12, A14, A17, A18, A19, A24.
+Resolved by documentation: A2. Partial: A3, A13, A20. Open as declared
+TODOs: A4, A11, A16, A22, A23.
+
+New findings (A2-01..A2-19):
+
+| ID | Sev | Finding | Status |
+| --- | --- | --- | --- |
+| A2-03 | Med | NetworkMonitor starts "unknown" and is first created inside startCrawl -> the first crawl after launch is always rejected, auto-crawl silently lost | Fix delegated |
+| A2-01 | Med | Crawler CookieJar drops Domain/Path/Expires/Secure and ignores the request URL | Fix delegated |
+| A2-02 | Med | Set-Cookie attributed to the request URL, not the final URL (pollutes WKHTTPCookieStore) | Fix delegated |
+| A2-04 | Low | 429 requeue happens before the 30 s sleep; no retry cap | Fix delegated |
+| A2-05 | Low | take()/inFlight race can drop a worker early | Fix delegated |
+| A2-07 | Low | lastRemoteURL can itself be a login URL | Fix delegated |
+| A2-08 | Low | macOS Back/Forward state stale after failed navigation | Fix delegated |
+| A2-10 | Low | NetworkMonitor flags read from worker threads without synchronization | Fix delegated |
+| A2-11 | Low | Some main-thread disk I/O remains (limit changes, previews, debug sheet) | Fix delegated |
+| A2-12 | Low | Preview temp files accumulate during a session | Fix delegated |
+| A2-13 | Low | Store put can append an index line for an entry evicted in the same call | Fix delegated |
+| A2-17 | Info | Audit docs stale; two unused imports | Fix delegated |
+| A2-19 | Low | No @MainActor annotations (Swift 5.9 warnings now, errors under Swift 6) | Fix delegated |
+| A2-06, A2-09, A2-14, A2-15, A2-16, A2-18 | Low/Info | Heuristic login gate, @State capture, duplicated files, buffering, privacy manifest, #Preview availability | Open / by design / Mac-only |
+
 ## Cross-platform issue families
 
 | Family | IDs | Status |

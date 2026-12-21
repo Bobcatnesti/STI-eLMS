@@ -15,5 +15,18 @@ out/
 # iOS
 ios/*.xcodeproj
 ios/build/
+macos/*.xcodeproj
+macos/build/
 DerivedData/
 .DS_Store
+
+# Linux build/test outputs
+linux/sti-elms
+linux/store_stress*
+linux/gui-home/
+linux/gui.out
+linux/gui.err
+linux/gui.windows
+linux/gui.session.err
+sti-elms_*.deb
+

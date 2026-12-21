@@ -18,10 +18,12 @@ optimization-first + two-loop (static / dynamic) methodology.
 
 | Cycle | Scope | Status |
 | --- | --- | --- |
-| 1a | Static: Android, Windows, Apple code, docs | complete for Android/Windows/Apple/docs; Linux deferred |
-| 1b | Dynamic: Android, Windows | complete (all green); Linux GUI pending |
-| 1c | Fixes from 1a/1b | in progress (platform agents) |
-| 2 | Repeat both loops after fixes | pending |
+| 1a | Static: Android, Windows, Apple code, docs | complete |
+| 1b | Dynamic: Android, Windows, Linux GUI | complete (all green) |
+| 1c | Fixes from 1a/1b | complete (Windows 28, Android 29, Apple 21, Linux store UAF) |
+| 2a | Static: Android, Apple, Windows, Linux + docs | complete (Android R-01..R-13; Apple A2-xx; Windows W2-xx; Linux L2-xx) |
+| 2b | Dynamic: Android lint/build | complete (0 NewApi errors) |
+| 2c | Fixes from cycle 2 | in progress (platform agents) |
 
 ## Documents
 

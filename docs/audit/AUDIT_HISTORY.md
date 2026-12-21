@@ -19,6 +19,7 @@ Fixes landed from cycle 1: documentation corrections (root README,
 workflow destinations), platform fix batches delegated to agents, and
 installer packaging (deb/msi/dmg/ipa) added to CI.
 
-Open at the end of cycle 1: the platform fix batches, the Linux
-intermittent store crash, Mac-only Apple compilation, and the audit
-cycle-2 re-run.
+The intermittent Linux store crash was root-caused and fixed in cycle 1
+(heap-use-after-free in offline_store_put: eviction could free the entry
+before its index line was written; covered by linux/tests/store_stress.c
+and clean under ASan afterwards).
