@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 namespace STIeLMSCache;
 
@@ -22,13 +23,21 @@ internal sealed class OfflineEntry
 /// </summary>
 internal sealed class OfflineStore
 {
-    private static OfflineStore? _instance;
+    // Lazy<T> in its default mode guarantees thread-safe, exactly-once
+    // construction - _instance ??= was a race between the crawler and UI.
+    private static readonly Lazy<OfflineStore> LazyInstance = new(() => new OfflineStore());
 
-    public static OfflineStore Instance => _instance ??= new OfflineStore();
+    public static OfflineStore Instance => LazyInstance.Value;
 
+    /// <summary>Guards the in-memory index; never held during file I/O.</summary>
     private readonly object _lock = new();
+
+    /// <summary>Serializes payload writes and index-file writes.</summary>
+    private readonly object _ioLock = new();
+
     private readonly string _dir;
     private readonly string _indexPath;
+    private readonly string _dirWithSeparator;
     private readonly Dictionary<string, OfflineEntry> _index = new();
     private long _totalSize;
     private volatile bool _loaded;
@@ -39,10 +48,39 @@ internal sealed class OfflineStore
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "STI eLMS Cache", "offline-cache");
         Directory.CreateDirectory(_dir);
+        _dirWithSeparator = Path.GetFullPath(_dir).TrimEnd(Path.DirectorySeparatorChar)
+                            + Path.DirectorySeparatorChar;
         _indexPath = Path.Combine(_dir, "index.tsv");
     }
 
     public long LimitBytes => Math.Max(1, AppSettings.CacheLimitMb) * 1024L * 1024L;
+
+    /// <summary>
+    /// Resolves an index file name to a full path. Rejects anything that is
+    /// not a plain SHA-1 hex name or that would land outside the cache dir.
+    /// </summary>
+    private bool TryResolveFile(string name, out string path)
+    {
+        path = "";
+        if (name.Length != 40)
+        {
+            return false;
+        }
+        foreach (char c in name)
+        {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            {
+                return false;
+            }
+        }
+        string full = Path.GetFullPath(Path.Combine(_dir, name));
+        if (!full.StartsWith(_dirWithSeparator, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        path = full;
+        return true;
+    }
 
     private void EnsureLoaded()
     {
@@ -61,7 +99,9 @@ internal sealed class OfflineStore
                 foreach (string line in File.ReadLines(_indexPath))
                 {
                     string[] parts = line.Split('\t');
-                    if (parts.Length < 5)
+                    // A corrupt or hostile index line must never point the
+                    // store at a file outside its own directory.
+                    if (parts.Length < 5 || !TryResolveFile(parts[1], out _))
                     {
                         continue;
                     }
@@ -104,7 +144,7 @@ internal sealed class OfflineStore
             }
             file = entry.File;
         }
-        return File.Exists(Path.Combine(_dir, file));
+        return TryResolveFile(file, out string path) && File.Exists(path);
     }
 
     public int Count
@@ -145,12 +185,16 @@ internal sealed class OfflineStore
             file = entry.File;
             mime = entry.Mime;
         }
+        if (!TryResolveFile(file, out string path))
+        {
+            return null;
+        }
         // Open outside the lock: the crawler must not stall the UI thread
         // while it writes or compacts the index. FileShare.Delete lets
         // eviction delete the file while it is being served.
         try
         {
-            var stream = new FileStream(Path.Combine(_dir, file), FileMode.Open,
+            var stream = new FileStream(path, FileMode.Open,
                 FileAccess.Read, FileShare.Read | FileShare.Delete,
                 64 * 1024, FileOptions.SequentialScan);
             return (stream, mime);
@@ -177,9 +221,13 @@ internal sealed class OfflineStore
             }
             file = entry.File;
         }
+        if (!TryResolveFile(file, out string path))
+        {
+            return null;
+        }
         try
         {
-            return File.ReadAllBytes(Path.Combine(_dir, file));
+            return File.ReadAllBytes(path);
         }
         catch (IOException)
         {
@@ -207,17 +255,14 @@ internal sealed class OfflineStore
         {
             return false;
         }
-        // Write the payload outside the lock: a multi-MB write must not stall
-        // cache reads on the UI thread. A concurrent Clear can at worst leave
-        // an orphaned file, never a broken index.
         string name = Sha1(url);
-        File.WriteAllBytes(Path.Combine(_dir, name), data);
-        lock (_lock)
+        // The payload write, the index update and the index append share
+        // _ioLock so a concurrent Clear() cannot delete the payload between
+        // the write and its index entry. Reads only take _lock, so a multi-MB
+        // write still never stalls cache reads on the UI thread.
+        lock (_ioLock)
         {
-            if (_index.TryGetValue(url, out OfflineEntry? old))
-            {
-                _totalSize -= old.Size;
-            }
+            File.WriteAllBytes(Path.Combine(_dir, name), data);
             var entry = new OfflineEntry
             {
                 File = name,
@@ -226,23 +271,39 @@ internal sealed class OfflineStore
                 Size = data.Length,
                 KeepClass = keepClass
             };
-            _index[url] = entry;
-            _totalSize += data.Length;
-            bool evicted = EvictIfNeeded();
-            AppendIndex(url, entry);
-            if (evicted)
+            List<string> evicted;
+            lock (_lock)
             {
-                CompactIndex();
+                if (_index.TryGetValue(url, out OfflineEntry? old))
+                {
+                    _totalSize -= old.Size;
+                }
+                _index[url] = entry;
+                _totalSize += data.Length;
+                evicted = EvictIfNeeded();
+            }
+            // Index-file I/O happens outside _lock: the UI thread only ever
+            // waits for the in-memory update above.
+            AppendIndex(url, entry);
+            if (evicted.Count > 0)
+            {
+                DeleteFiles(evicted);
+                CompactIndexLocked();
             }
         }
         return true;
     }
 
-    private bool EvictIfNeeded()
+    /// <summary>
+    /// Drops the lowest-priority entries until the store fits the limit.
+    /// The caller holds _lock; the returned files must be deleted outside it.
+    /// </summary>
+    private List<string> EvictIfNeeded()
     {
+        var victims = new List<string>();
         if (_totalSize <= LimitBytes)
         {
-            return false;
+            return victims;
         }
         foreach (KeyValuePair<string, OfflineEntry> victim in _index
                      .OrderBy(kv => kv.Value.KeepClass)
@@ -254,9 +315,24 @@ internal sealed class OfflineStore
                 break;
             }
             _index.Remove(victim.Key);
+            victims.Add(victim.Value.File);
+            _totalSize -= victim.Value.Size;
+        }
+        return victims;
+    }
+
+    /// <summary>Deletes payload files; the caller holds _ioLock.</summary>
+    private void DeleteFiles(IEnumerable<string> names)
+    {
+        foreach (string name in names)
+        {
+            if (!TryResolveFile(name, out string path))
+            {
+                continue;
+            }
             try
             {
-                File.Delete(Path.Combine(_dir, victim.Value.File));
+                File.Delete(path);
             }
             catch (IOException)
             {
@@ -266,11 +342,10 @@ internal sealed class OfflineStore
             catch (UnauthorizedAccessException)
             {
             }
-            _totalSize -= victim.Value.Size;
         }
-        return true;
     }
 
+    /// <summary>Appends one index line; the caller holds _ioLock.</summary>
     private void AppendIndex(string url, OfflineEntry entry)
     {
         using var writer = new StreamWriter(
@@ -280,22 +355,46 @@ internal sealed class OfflineStore
 
     private void CompactIndex()
     {
-        using var writer = new StreamWriter(_indexPath);
-        foreach (KeyValuePair<string, OfflineEntry> item in _index)
+        lock (_ioLock)
         {
-            OfflineEntry entry = item.Value;
-            writer.WriteLine($"{item.Key}\t{entry.File}\t{entry.Mime}\t{entry.Time}\t{entry.Size}\t{entry.KeepClass}");
+            CompactIndexLocked();
         }
+    }
+
+    /// <summary>Rewrites the index from memory; the caller holds _ioLock.</summary>
+    private void CompactIndexLocked()
+    {
+        List<KeyValuePair<string, OfflineEntry>> snapshot;
+        lock (_lock)
+        {
+            snapshot = _index.ToList();
+        }
+        string temp = _indexPath + ".tmp";
+        using (var writer = new StreamWriter(temp))
+        {
+            foreach (KeyValuePair<string, OfflineEntry> item in snapshot)
+            {
+                OfflineEntry entry = item.Value;
+                writer.WriteLine($"{item.Key}\t{entry.File}\t{entry.Mime}\t{entry.Time}\t{entry.Size}\t{entry.KeepClass}");
+            }
+        }
+        File.Move(temp, _indexPath, overwrite: true);
     }
 
     public void ApplyLimit()
     {
         EnsureLoaded();
+        List<string> victims;
         lock (_lock)
         {
-            if (EvictIfNeeded())
+            victims = EvictIfNeeded();
+        }
+        if (victims.Count > 0)
+        {
+            lock (_ioLock)
             {
-                CompactIndex();
+                DeleteFiles(victims);
+                CompactIndexLocked();
             }
         }
     }
@@ -318,19 +417,28 @@ internal sealed class OfflineStore
                     KeepClass = keepClass
                 };
             }
-            CompactIndex();
         }
+        CompactIndex();
     }
 
     public void Clear()
     {
         EnsureLoaded();
-        lock (_lock)
+        // _ioLock first, matching Put: a concurrent Put either finishes
+        // before the wipe or starts after it, never in the middle.
+        lock (_ioLock)
         {
-            _index.Clear();
-            _totalSize = 0;
+            lock (_lock)
+            {
+                _index.Clear();
+                _totalSize = 0;
+            }
             foreach (string file in Directory.GetFiles(_dir))
             {
+                if (string.Equals(file, _indexPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue; // truncated below, never deleted
+                }
                 try
                 {
                     File.Delete(file);
@@ -341,6 +449,13 @@ internal sealed class OfflineStore
                 catch (UnauthorizedAccessException)
                 {
                 }
+            }
+            try
+            {
+                File.WriteAllText(_indexPath, "");
+            }
+            catch (IOException)
+            {
             }
         }
     }

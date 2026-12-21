@@ -43,6 +43,7 @@ public sealed class MainForm : Form
 
     private CoreWebView2Environment? _environment;
     private SiteCrawler? _crawler;
+    private bool _crawlStarting;
     private bool _autoCrawlStarted;
     private string _cookieHeader = "";
 
@@ -74,8 +75,11 @@ public sealed class MainForm : Form
     private const uint MfSeparator = 0x800;
     private const uint MfChecked = 0x8;
     private const uint MfUnchecked = 0x0;
+    private const uint MfByPosition = 0x400;
+    private const int WmNcDestroy = 0x82;
     private const int WmSysCommand = 0x112;
     private const int WmInitMenu = 0x116;
+    private const int WmInitMenuPopup = 0x117;
 
     // Custom command ids must be 16-aligned (the system uses the low 4 bits).
     private const int SysCacheSite = 0x3000;
@@ -102,13 +106,31 @@ public sealed class MainForm : Form
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool CheckMenuItem(IntPtr menu, uint id, uint check);
 
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool DestroyMenu(IntPtr menu);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool RemoveMenu(IntPtr menu, uint position, uint flags);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern int GetMenuItemCount(IntPtr menu);
+
     private IntPtr _sysSubMenu;
     private IntPtr _sysCacheSubMenu;
+    private IntPtr _sysMenuHandle;
+    private int _sysMenuIndex = -1;
 
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
+        // Appended once per window: the popups are detached and destroyed on
+        // WM_NCDESTROY, so this only runs again for a brand-new window.
+        if (_sysSubMenu != IntPtr.Zero)
+        {
+            return;
+        }
         IntPtr sysMenu = GetSystemMenu(Handle, false);
+        _sysMenuHandle = sysMenu;
         AppendMenu(sysMenu, MfSeparator, IntPtr.Zero, "");
 
         _sysCacheSubMenu = CreatePopupMenu();
@@ -133,13 +155,26 @@ public sealed class MainForm : Form
         AppendMenu(_sysSubMenu, MfString, (IntPtr)SysDebugLogging, "Debug logging");
         AppendMenu(_sysSubMenu, MfString, (IntPtr)SysDebugLogDialog, "Debug log...");
         AppendMenu(sysMenu, MfPopup, _sysSubMenu, "STI eLMS");
+        // Position of the popup (the separator sits right before it).
+        _sysMenuIndex = GetMenuItemCount(sysMenu) - 1;
     }
 
     protected override void WndProc(ref Message m)
     {
-        if (m.Msg == WmInitMenu)
+        if (m.Msg == WmNcDestroy)
         {
-            SyncSystemMenuChecks();
+            // Last message before the window (and its system menu) dies:
+            // detach and free our popups while the menu is still valid.
+            RemoveSystemMenuPopups();
+        }
+        else if (m.Msg == WmInitMenu)
+        {
+            SyncSystemMenuChecks(IntPtr.Zero);
+        }
+        else if (m.Msg == WmInitMenuPopup)
+        {
+            // Every popup is initialized separately as it opens; sync just it.
+            SyncSystemMenuChecks(m.WParam);
         }
         else if (m.Msg == WmSysCommand
                  && HandleSystemMenuCommand((int)(m.WParam.ToInt64() & 0xFFF0)))
@@ -193,22 +228,54 @@ public sealed class MainForm : Form
         return false;
     }
 
-    private void SyncSystemMenuChecks()
+    private void SyncSystemMenuChecks(IntPtr menu)
     {
         if (_sysSubMenu == IntPtr.Zero)
         {
             return;
         }
-        SetCheck(_sysSubMenu, SysCacheFirst, AppSettings.CacheFirst);
-        SetCheck(_sysSubMenu, SysDataSaver, AppSettings.DataSaver);
-        SetCheck(_sysSubMenu, SysWifiOnly, AppSettings.WifiOnly);
-        SetCheck(_sysSubMenu, SysDebugLogging, AppSettings.DebugEnabled);
-        for (int i = 0; i < CacheItems.Length; i++)
+        if (menu == _sysSubMenu || menu == IntPtr.Zero)
         {
-            string key = CacheItems[i].Key;
-            SetCheck(_sysCacheSubMenu, SysCacheItemBase + i * 16,
-                AppSettings.GetBool(key, SiteCrawler.Config.DefaultFor(key)));
+            SetCheck(_sysSubMenu, SysCacheFirst, AppSettings.CacheFirst);
+            SetCheck(_sysSubMenu, SysDataSaver, AppSettings.DataSaver);
+            SetCheck(_sysSubMenu, SysWifiOnly, AppSettings.WifiOnly);
+            SetCheck(_sysSubMenu, SysDebugLogging, AppSettings.DebugEnabled);
         }
+        if (menu == _sysCacheSubMenu || menu == IntPtr.Zero)
+        {
+            for (int i = 0; i < CacheItems.Length; i++)
+            {
+                string key = CacheItems[i].Key;
+                SetCheck(_sysCacheSubMenu, SysCacheItemBase + i * 16,
+                    AppSettings.GetBool(key, SiteCrawler.Config.DefaultFor(key)));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Detaches the popup menus from the system menu and destroys them.
+    /// Idempotent: called from both OnFormClosed and WM_NCDESTROY.
+    /// </summary>
+    private void RemoveSystemMenuPopups()
+    {
+        if (_sysSubMenu == IntPtr.Zero)
+        {
+            return;
+        }
+        if (_sysMenuIndex > 0 && IsHandleCreated
+            && GetSystemMenu(Handle, false) == _sysMenuHandle)
+        {
+            // Detach before destroying: a destroyed menu still referenced by
+            // the system menu would leave dangling handles behind.
+            RemoveMenu(_sysMenuHandle, (uint)_sysMenuIndex, MfByPosition);
+            RemoveMenu(_sysMenuHandle, (uint)(_sysMenuIndex - 1), MfByPosition);
+        }
+        // DestroyMenu also destroys the nested "What to cache" popup.
+        DestroyMenu(_sysSubMenu);
+        _sysSubMenu = IntPtr.Zero;
+        _sysCacheSubMenu = IntPtr.Zero;
+        _sysMenuHandle = IntPtr.Zero;
+        _sysMenuIndex = -1;
     }
 
     private static void SetCheck(IntPtr menu, int id, bool value)
@@ -220,7 +287,10 @@ public sealed class MainForm : Form
 
     private async void StartCrawl()
     {
-        if (_crawler?.IsRunning == true)
+        // The guard must span the await below: two quick starts (auto crawl
+        // plus the menu) would otherwise both pass the IsRunning check before
+        // the first crawler exists.
+        if (_crawlStarting || _crawler?.IsRunning == true)
         {
             ShowStatus("Caching already running");
             return;
@@ -230,25 +300,62 @@ public sealed class MainForm : Form
             ShowStatus("No internet connection");
             return;
         }
-        await RefreshCookiesAsync();
-        string startUrl = _webView.Source?.ToString() ?? HomeUrl;
-        DebugLog.D("begin crawl seed=" + startUrl);
-        DebugLog.D($"store before crawl: {OfflineStore.Instance.Count} entries, "
-                   + $"{OfflineStore.Instance.Bytes / (1024 * 1024)} MB");
-
-        _crawler = new SiteCrawler(OfflineStore.Instance, startUrl,
-            _webView.CoreWebView2?.Settings.UserAgent ?? "",
-            _ => _cookieHeader, SiteCrawler.Config.FromSettings(), AppSettings.WifiOnly);
-        _crawler.Progress += (cached, queued, paused, note) => BeginInvoke(() =>
-            ShowStatus(paused ? note : $"Caching: {cached} cached, {queued} queued"));
-        _crawler.Finished += (reason, cached) => BeginInvoke(() =>
+        _crawlStarting = true;
+        try
         {
-            Text = "STI eLMS";
-            MessageBox.Show(this, $"{reason} - {cached} pages cached", "STI eLMS",
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
-        });
-        _crawler.Start();
-        ShowStatus("Caching site...");
+            await RefreshCookiesAsync();
+            string startUrl = _webView.Source?.ToString() ?? HomeUrl;
+            DebugLog.D("begin crawl seed=" + startUrl);
+            DebugLog.D($"store before crawl: {OfflineStore.Instance.Count} entries, "
+                       + $"{OfflineStore.Instance.Bytes / (1024 * 1024)} MB");
+
+            _crawler = new SiteCrawler(OfflineStore.Instance, startUrl,
+                _webView.CoreWebView2?.Settings.UserAgent ?? "",
+                _ => _cookieHeader, SiteCrawler.Config.FromSettings(), AppSettings.WifiOnly);
+            _crawler.Progress += (cached, queued, paused, note) =>
+            {
+                if (IsDisposed || !IsHandleCreated)
+                {
+                    return;
+                }
+                BeginInvoke(() =>
+                {
+                    if (!IsDisposed)
+                    {
+                        ShowStatus(paused ? note : $"Caching: {cached} cached, {queued} queued");
+                    }
+                });
+            };
+            _crawler.Finished += (reason, cached) =>
+            {
+                // The crawler may finish after the form is gone.
+                if (IsDisposed || !IsHandleCreated)
+                {
+                    return;
+                }
+                BeginInvoke(() =>
+                {
+                    if (IsDisposed)
+                    {
+                        return;
+                    }
+                    Text = "STI eLMS";
+                    MessageBox.Show(this, $"{reason} - {cached} pages cached", "STI eLMS",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                });
+            };
+            _crawler.Start();
+            ShowStatus("Caching site...");
+        }
+        catch (Exception ex)
+        {
+            DebugLog.E("crawl start failed: " + ex.Message);
+            ShowStatus("Caching failed to start");
+        }
+        finally
+        {
+            _crawlStarting = false;
+        }
     }
 
     /** Status goes in the window title - takes no layout space. */
@@ -264,6 +371,8 @@ public sealed class MainForm : Form
         {
             return;
         }
+        // TODO(F05/F13): cookies are only read for the home URL and sent to
+        // every host; scoping them per request host would be more correct.
         var cookies = await _webView.CoreWebView2.CookieManager.GetCookiesAsync(HomeUrl);
         _cookieHeader = string.Join("; ", cookies.Select(c => c.Name + "=" + c.Value));
     }
@@ -273,21 +382,31 @@ public sealed class MainForm : Form
     protected override async void OnLoad(EventArgs e)
     {
         base.OnLoad(e);
-        DebugLog.Enabled = AppSettings.DebugEnabled;
-        // Parse the offline index on a worker so the first intercepted
-        // request doesn't pay for it on the UI thread.
-        _ = System.Threading.Tasks.Task.Run(() =>
+        try
         {
-            try
+            DebugLog.Enabled = AppSettings.DebugEnabled;
+            // Parse the offline index on a worker so the first intercepted
+            // request doesn't pay for it on the UI thread.
+            _ = System.Threading.Tasks.Task.Run(() =>
             {
-                _ = OfflineStore.Instance.Count;
-            }
-            catch
-            {
-                // A failed warm-up is retried lazily by the next store call.
-            }
-        });
-        await InitializeWebViewAsync();
+                try
+                {
+                    _ = OfflineStore.Instance.Count;
+                }
+                catch
+                {
+                    // A failed warm-up is retried lazily by the next store call.
+                }
+            });
+            await InitializeWebViewAsync();
+        }
+        catch (Exception ex)
+        {
+            DebugLog.E("webview init failed: " + ex);
+            MessageBox.Show(this,
+                "STI eLMS could not start the browser:\n\n" + ex.Message,
+                "STI eLMS", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
     }
 
     private async System.Threading.Tasks.Task InitializeWebViewAsync()
@@ -326,15 +445,40 @@ public sealed class MainForm : Form
         core.NewWindowRequested += OnNewWindowRequested;
         core.NavigationStarting += OnNavigationStarting;
         core.NavigationCompleted += OnNavigationCompleted;
-        core.ProcessFailed += (_, args) =>
-        {
-            if (args.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited)
-            {
-                core.Reload();
-            }
-        };
+        core.ProcessFailed += OnProcessFailed;
 
         core.Navigate(HomeUrl);
+    }
+
+    /// <summary>Reacts to a crashed/hung WebView2 process.</summary>
+    private void OnProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e)
+    {
+        DebugLog.W($"process failed: {e.ProcessFailedKind}");
+        switch (e.ProcessFailedKind)
+        {
+            case CoreWebView2ProcessFailedKind.RenderProcessExited:
+            case CoreWebView2ProcessFailedKind.FrameRenderProcessExited:
+                // The page's renderer died: reloading rebuilds it.
+                _webView.CoreWebView2?.Reload();
+                break;
+            case CoreWebView2ProcessFailedKind.RenderProcessUnresponsive:
+                MessageBox.Show(this,
+                    "The page stopped responding. Reloading it may help.",
+                    "STI eLMS", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                break;
+            case CoreWebView2ProcessFailedKind.BrowserProcessExited:
+                MessageBox.Show(this,
+                    "The browser process exited. Restart STI eLMS.",
+                    "STI eLMS", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                break;
+            default:
+                // GPU/utility/helper processes are usually recovered by
+                // WebView2 itself, so only a non-fatal notice is shown.
+                MessageBox.Show(this,
+                    $"A browser component failed ({e.ProcessFailedKind}). STI eLMS will try to recover.",
+                    "STI eLMS", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                break;
+        }
     }
 
     private void OnWebResourceRequested(object? sender, CoreWebView2WebResourceRequestedEventArgs e)
@@ -345,6 +489,8 @@ public sealed class MainForm : Form
             {
                 return;
             }
+            // TODO(F31): the store lookups below run on the UI thread; using
+            // e.GetDeferral() would let them run on a worker instead.
             string url = e.Request.Uri;
             if (AppSettings.DataSaver
                 && e.ResourceContext == CoreWebView2WebResourceContext.Image
@@ -358,9 +504,23 @@ public sealed class MainForm : Form
                 var cached = OfflineStore.Instance.Open(url);
                 if (cached != null)
                 {
-                    e.Response = _environment!.CreateWebResourceResponse(
-                        cached.Value.Stream, 200, "OK",
-                        "Content-Type: " + cached.Value.Mime + "\r\n");
+                    if (_environment == null)
+                    {
+                        cached.Value.Stream.Dispose();
+                        return;
+                    }
+                    try
+                    {
+                        e.Response = _environment.CreateWebResourceResponse(
+                            cached.Value.Stream, 200, "OK",
+                            "Content-Type: " + cached.Value.Mime + "\r\n");
+                    }
+                    catch (Exception)
+                    {
+                        // The response was rejected - don't leak the open file.
+                        cached.Value.Stream.Dispose();
+                        throw;
+                    }
                 }
             }
         }
@@ -394,7 +554,23 @@ public sealed class MainForm : Form
 
     private async void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
+        try
+        {
+            await HandleNavigationCompletedAsync(e);
+        }
+        catch (Exception ex)
+        {
+            DebugLog.W("navigation completed handler error: " + ex.Message);
+        }
+    }
+
+    private async System.Threading.Tasks.Task HandleNavigationCompletedAsync(CoreWebView2NavigationCompletedEventArgs e)
+    {
         _offlinePanel.Visible = !e.IsSuccess;
+        if (_offlinePanel.Visible)
+        {
+            _offlinePanel.BringToFront();
+        }
 
         string? url = _webView.Source?.ToString();
         if (url != null)
@@ -419,8 +595,7 @@ public sealed class MainForm : Form
 
         if (url != null && url.Contains("user_dashboard"))
         {
-            // Another account on this install? Wipe the offline cache so one
-            // user's cached pages are never readable by the next.
+            // Another account on this install?
             string result = await _webView.CoreWebView2.ExecuteScriptAsync(
                 "(function(){var m=document.documentElement.innerHTML.match(/\\/user\\/(?:show|information|enrolled|completed)\\/(\\d+)/);return m?m[1]:''})()");
             string id = (result ?? "").Trim('"');
@@ -429,17 +604,25 @@ public sealed class MainForm : Form
                 string last = AppSettings.GetString("last_user_id", "");
                 if (last.Length > 0 && last != id)
                 {
-                    // Override instead of delete: the old user's entries drop to
-                    // lowest priority and are replaced as the new user caches.
+                    // Account switch. The user explicitly chose "override
+                    // instead of delete": the old account's entries drop to the
+                    // lowest keep priority and are evicted as the new account
+                    // caches. Trade-off: those pages stay on disk (and in the
+                    // offline index) until evicted, so they are still readable
+                    // by anyone with file access - but the WebView2 disk cache
+                    // is cleared here so the old account's pages are not served
+                    // from the browser cache in the meantime.
                     OfflineStore.Instance.DemoteAll(-1);
-                    DebugLog.W("new account - old cached pages demoted");
+                    await _webView.CoreWebView2.Profile.ClearBrowsingDataAsync(
+                        CoreWebView2BrowsingDataKinds.DiskCache);
+                    DebugLog.W("new account - old cached pages demoted, browser disk cache cleared");
                 }
                 AppSettings.SetString("last_user_id", id);
             }
         }
 
         if (!_autoCrawlStarted && url != null && url.Contains("user_dashboard")
-            && AppSettings.AutoCrawl && HasBatteryForCrawl())
+            && AppSettings.AutoCrawl)
         {
             _autoCrawlStarted = true;
             StartCrawl();
@@ -451,8 +634,6 @@ public sealed class MainForm : Form
         _crawler?.Stop();
         Text = "STI eLMS";
     }
-
-    private static bool HasBatteryForCrawl() => true; // desktops are rarely the constraint
 
     // ------------------------------------------------------------- dialogs
 
@@ -593,12 +774,21 @@ public sealed class MainForm : Form
 
     private async void ClearCache()
     {
-        OfflineStore.Instance.Clear();
-        if (_webView.CoreWebView2 != null)
+        try
         {
-            await _webView.CoreWebView2.Profile.ClearBrowsingDataAsync(
-                CoreWebView2BrowsingDataKinds.DiskCache);
-            _webView.CoreWebView2.Reload();
+            OfflineStore.Instance.Clear();
+            if (_webView.CoreWebView2 != null)
+            {
+                await _webView.CoreWebView2.Profile.ClearBrowsingDataAsync(
+                    CoreWebView2BrowsingDataKinds.DiskCache);
+                _webView.CoreWebView2.Reload();
+            }
+        }
+        catch (Exception ex)
+        {
+            DebugLog.E("clear cache failed: " + ex);
+            MessageBox.Show(this, "Could not clear the cache:\n\n" + ex.Message,
+                "STI eLMS", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
@@ -610,10 +800,11 @@ public sealed class MainForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 3,
+            RowCount = 4,
             BackColor = Color.White
         };
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 40));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 60));
 
@@ -633,9 +824,11 @@ public sealed class MainForm : Form
             _webView.CoreWebView2?.Reload();
         };
 
+        // Message and button each get their own row: sharing one cell made
+        // them overlap.
         layout.Controls.Add(new Panel(), 0, 0);
         layout.Controls.Add(message, 0, 1);
-        layout.Controls.Add(retry, 0, 1);
+        layout.Controls.Add(retry, 0, 2);
         _offlinePanel.Controls.Add(layout);
     }
 
@@ -662,11 +855,16 @@ public sealed class MainForm : Form
         {
             // WebView was already suspended/resumed; nothing to do.
         }
+        catch (Exception ex)
+        {
+            DebugLog.W("resize handler error: " + ex.Message);
+        }
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         _crawler?.Stop();
+        RemoveSystemMenuPopups();
         _webView.Dispose();
         base.OnFormClosed(e);
     }
@@ -700,11 +898,20 @@ public sealed class MainForm : Form
         "live.com", "office.com", "msauth.net", "msftauth.net", "windows.net"
     };
 
+    /// <summary>Opens a link outside the app, but only for known-safe schemes.</summary>
     private static void OpenExternal(string url)
     {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri)
+            || uri.Scheme is not ("http" or "https" or "mailto"))
+        {
+            // Page content must not be able to launch arbitrary handlers
+            // (file:, ms-msdt:, shell:...): only http/https/mailto are allowed.
+            DebugLog.W("blocked external uri: " + url);
+            return;
+        }
         try
         {
-            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
         }
         catch
         {

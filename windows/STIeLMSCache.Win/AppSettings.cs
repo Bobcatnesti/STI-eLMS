@@ -41,7 +41,18 @@ internal static class AppSettings
             {
                 lines.Add(kv.Key + "=" + kv.Value);
             }
-            File.WriteAllLines(_path, lines);
+            // Write to a temp file and swap it in: a crash mid-write must not
+            // leave a truncated settings file behind.
+            string temp = _path + ".tmp";
+            File.WriteAllLines(temp, lines);
+            if (File.Exists(_path))
+            {
+                File.Replace(temp, _path, null);
+            }
+            else
+            {
+                File.Move(temp, _path);
+            }
         }
     }
 

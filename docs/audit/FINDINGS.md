@@ -23,8 +23,14 @@ Details for each ID are in `STATIC_AUDIT.md` (static) and
 
 ### IN PROGRESS (platform fix agents)
 
-Android (F-01..F-19, F-31, F-32, F-40, F-41 - see the agent brief),
-Windows (F01..F30 batch), Apple (A1..A21, docs D9-D11, D22, D25).
+Apple (A1..A21, docs D9-D11, D22, D25).
+
+### FIXED (Windows batch, agent report)
+
+Windows F01..F11, F15..F20, F22, F23, F25, F26, F27, F28, F29, F30, F33 -
+28 findings fixed, rebuilt and smoke-tested, MSI install/uninstall verified.
+Left as documented TODOs: F05/F13 (cookie host scoping), F31 (UI-thread
+store lookups).
 
 ### BY DESIGN (user decision)
 

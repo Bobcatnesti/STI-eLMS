@@ -38,6 +38,8 @@ Edg/159.0.4402.72, phone-independent.
 | W6c | Screenshot: no toolbar row | No toolbar | Title bar + WebView only, no toolbar | PASS |
 | W7 | Crash scan (event log, 15 min) | No crashes | No entries | PASS |
 | W8 | Close app | Process gone | Stopped, CDP endpoint gone | PASS |
+| W9 | MSI install (`msiexec /i STIeLMS-1.0.0.msi /qn /l*v`) | Installed | Exit 0, `C:\Program Files\STI eLMS\STIeLMS.exe` + Start-menu shortcut, log: "Installation completed successfully" | PASS |
+| W10 | MSI uninstall (`msiexec /x /qn`) | Removed | Exit 0, install dir and shortcut removed, log: "Removal completed successfully" | PASS |
 
 Observations (not failures):
 
@@ -46,7 +48,28 @@ Observations (not failures):
 - The MSB3277 warning comes from WebView2's WPF assembly being
   referenced by a WinForms project; harmless at runtime.
 
+## Linux - cycle 1 (agent report, reviewed by primary)
+
+Environment: Ubuntu box (`wyse-muse`), GTK 3.24, WebKitGTK 4.1 2.52.6,
+libsoup 3.6.6; built over ssh.
+
+| ID | Test | Expected | Actual | Result |
+| --- | --- | --- | --- | --- |
+| L1 | Clean build `make` (-O3 -flto) | 0 warnings | Exit 0, zero warnings | PASS |
+| L2 | OfflineStore stress test (put/evict/reload) | No crashes | Reproduced: 20/20 seeds segfaulted at -O1; ASan: heap-use-after-free in `append_index_locked` (entry freed by eviction right after insert) | FAIL (bug found) |
+| L3 | Same stress test after the fix | No crashes | Plain -O1 40 seeds, -O0 15, -O2 15, ASan/UBSan 25 - all clean | PASS |
+| L4 | GUI smoke test (xvfb-run, 10 s) | Window maps, no crash | Window `STI eLMS` 900x800 mapped, ran 10 s, stopped by timeout (124), only environment warnings | PASS |
+
+Note: under Xvfb without a D-Bus session bus, `GApplication` never
+activates (a bare GTK probe behaves identically) - with `dbus-run-session`
+it starts normally. `linux/tests/gui_smoke.sh` repeats the GUI check.
+
+Still unverified on Linux: real login, crawling and offline-fallback
+rendering (need credentials/network in a real desktop session).
+
 ## Pending
 
-- Android dynamic audit (running).
-- Linux GUI smoke test (running on the Ubuntu box).
+- Android fix batch: running, will be followed by audit cycle 2.
+- Windows fix batch + MSI: running.
+- Apple fix batch: running.
+

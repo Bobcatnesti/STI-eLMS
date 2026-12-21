@@ -123,6 +123,7 @@ internal sealed class SiteCrawler
     private readonly SortedSet<PendingItem> _queue = new(PendingOrder.Instance);
     private readonly HashSet<ulong> _seen = new();
     private readonly HashSet<string> _completedIds = new();
+    private readonly CancellationTokenSource _cts = new();
     private long _seq;
     private int _cached;
     private int _inFlight;
@@ -158,6 +159,9 @@ internal sealed class SiteCrawler
     public void Stop()
     {
         _running = false;
+        // Cancel the in-flight fetch/delay so stopping is immediate instead
+        // of waiting for the current request to finish.
+        _cts.Cancel();
         lock (_queueLock)
         {
             Monitor.PulseAll(_queueLock);
@@ -178,9 +182,17 @@ internal sealed class SiteCrawler
         Task[] tasks = Enumerable.Range(0, workers).Select(_ => Task.Run(WorkerAsync)).ToArray();
         await Task.WhenAll(tasks);
         _running = false;
-        string reason = _stopReason
-                        ?? (QueueSize() == 0 && _inFlight == 0 ? "Finished" : "Stopped");
-        DebugLog.D($"crawl end: {reason} cached={_cached} queue={QueueSize()} seen={_seen.Count}");
+        int queueSize;
+        int seenCount;
+        bool idle;
+        lock (_queueLock)
+        {
+            queueSize = _queue.Count;
+            seenCount = _seen.Count;
+            idle = queueSize == 0 && _inFlight == 0;
+        }
+        string reason = _stopReason ?? (idle ? "Finished" : "Stopped");
+        DebugLog.D($"crawl end: {reason} cached={_cached} queue={queueSize} seen={seenCount}");
         Finished?.Invoke(reason, _cached);
     }
 
@@ -194,6 +206,7 @@ internal sealed class SiteCrawler
 
     private async Task WorkerAsync()
     {
+        CancellationToken token = _cts.Token;
         while (_running)
         {
             PendingItem? item = Take();
@@ -201,11 +214,12 @@ internal sealed class SiteCrawler
             {
                 return;
             }
-            Interlocked.Increment(ref _inFlight);
             try
             {
                 if (_cached >= MaxPages)
                 {
+                    _stopReason ??= "Page limit reached";
+                    Stop();
                     return;
                 }
                 if (_store.Has(item.Url))
@@ -215,21 +229,23 @@ internal sealed class SiteCrawler
                 }
                 if (_requireWifi && !HasWifiOrWired())
                 {
-                    Enqueue(item.Url);
+                    // Requeue, not Enqueue: the URL is already in _seen, so
+                    // Enqueue would silently drop it.
+                    Requeue(item.Url);
                     Progress?.Invoke(_cached, QueueSize(), true, "Paused - waiting for Wi-Fi");
-                    await Task.Delay(5000);
+                    await Task.Delay(5000, token);
                     continue;
                 }
                 if (!HasInternet())
                 {
-                    Enqueue(item.Url);
+                    Requeue(item.Url);
                     Progress?.Invoke(_cached, QueueSize(), true, "Paused - waiting for connection");
-                    await Task.Delay(5000);
+                    await Task.Delay(5000, token);
                     continue;
                 }
                 Progress?.Invoke(_cached, QueueSize() + 1, false, "");
 
-                FetchResult result = await FetchAsync(item.Url);
+                FetchResult result = await FetchAsync(item.Url, token);
                 if (result.StopReason != null)
                 {
                     _stopReason = result.StopReason;
@@ -238,9 +254,9 @@ internal sealed class SiteCrawler
                 }
                 if (result.RateLimited)
                 {
-                    Enqueue(item.Url);
+                    Requeue(item.Url);
                     DebugLog.W("backing off 30s after rate limit");
-                    await Task.Delay(30000);
+                    await Task.Delay(30000, token);
                     continue;
                 }
                 if (result.Data != null)
@@ -267,7 +283,11 @@ internal sealed class SiteCrawler
                         }
                     }
                 }
-                await Task.Delay((int)DelayMs);
+                await Task.Delay((int)DelayMs, token);
+            }
+            catch (OperationCanceledException)
+            {
+                // Stop() cancelled the in-flight fetch or delay.
             }
             catch (Exception e)
             {
@@ -275,7 +295,11 @@ internal sealed class SiteCrawler
             }
             finally
             {
-                Interlocked.Decrement(ref _inFlight);
+                lock (_queueLock)
+                {
+                    _inFlight--;
+                    Monitor.PulseAll(_queueLock);
+                }
             }
         }
     }
@@ -292,6 +316,10 @@ internal sealed class SiteCrawler
                     // OrderBy/ThenBy/First sorted the whole queue per item.
                     PendingItem best = _queue.Min!;
                     _queue.Remove(best);
+                    // Counted while the lock is held: an item that left the
+                    // queue but is not yet in flight could let the other
+                    // worker see an empty queue and exit early.
+                    _inFlight++;
                     return best;
                 }
                 if (_inFlight == 0)
@@ -334,14 +362,23 @@ internal sealed class SiteCrawler
         {
             return;
         }
-        int before = _completedIds.Count;
-        foreach (Match match in CompletedCourseId.Matches(html))
+        int count;
+        bool changed;
+        // Same lock as IsFinishedCourse: the crawler workers read this set
+        // while another worker may be adding to it.
+        lock (_completedIds)
         {
-            _completedIds.Add(match.Groups[1].Value);
+            int before = _completedIds.Count;
+            foreach (Match match in CompletedCourseId.Matches(html))
+            {
+                _completedIds.Add(match.Groups[1].Value);
+            }
+            count = _completedIds.Count;
+            changed = count != before;
         }
-        if (_completedIds.Count != before)
+        if (changed)
         {
-            DebugLog.D($"learned completed course ids: {_completedIds.Count}");
+            DebugLog.D($"learned completed course ids: {count}");
         }
     }
 
@@ -353,7 +390,7 @@ internal sealed class SiteCrawler
         public string? StopReason;
     }
 
-    private async Task<FetchResult> FetchAsync(string url)
+    private async Task<FetchResult> FetchAsync(string url, CancellationToken token)
     {
         var result = new FetchResult();
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
@@ -365,7 +402,7 @@ internal sealed class SiteCrawler
         }
 
         using HttpResponseMessage response = await Http.SendAsync(
-            request, HttpCompletionOption.ResponseHeadersRead);
+            request, HttpCompletionOption.ResponseHeadersRead, token);
         int code = (int)response.StatusCode;
         string finalUrl = response.RequestMessage?.RequestUri?.ToString() ?? url;
         if (finalUrl.Contains("login.microsoftonline") || finalUrl.Contains("/log_in"))
@@ -395,7 +432,15 @@ internal sealed class SiteCrawler
             DebugLog.D($"skip type {mime} {url}");
             return result;
         }
-        byte[] data = await response.Content.ReadAsByteArrayAsync();
+        // Check the advertised size before downloading: a large video with
+        // "large files" off should not be buffered into memory first.
+        long? contentLength = response.Content.Headers.ContentLength;
+        if (!_config.LargeFiles && contentLength > LargeFileBytes)
+        {
+            DebugLog.D($"skip large ({contentLength}B) {url}");
+            return result;
+        }
+        byte[] data = await response.Content.ReadAsByteArrayAsync(token);
         if (!_config.LargeFiles && data.Length > LargeFileBytes)
         {
             DebugLog.D($"skip large ({data.Length}B) {url}");
@@ -451,12 +496,12 @@ internal sealed class SiteCrawler
 
     private bool IsFinishedCourse(string url)
     {
-        if (_completedIds.Count == 0)
-        {
-            return false;
-        }
         lock (_completedIds)
         {
+            if (_completedIds.Count == 0)
+            {
+                return false;
+            }
             foreach (Match match in UrlId.Matches(url))
             {
                 if (_completedIds.Contains(match.Groups[1].Value))
@@ -503,6 +548,24 @@ internal sealed class SiteCrawler
         catch (Exception)
         {
             return null;
+        }
+    }
+
+    /// <summary>
+    /// Puts a URL back in the queue, bypassing the _seen dedupe. Plain Enqueue
+    /// would drop it: the URL was already marked seen when first queued.
+    /// </summary>
+    private void Requeue(string url)
+    {
+        lock (_queueLock)
+        {
+            _queue.Add(new PendingItem
+            {
+                Url = url,
+                Priority = CategoryOf(url),
+                Seq = ++_seq
+            });
+            Monitor.PulseAll(_queueLock);
         }
     }
 
