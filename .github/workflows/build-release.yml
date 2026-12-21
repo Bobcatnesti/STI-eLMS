@@ -1,0 +1,132 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: v0.1.${{ github.run_number }}.${{ github.run_attempt }}
+
+jobs:
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@v3
+      - name: Build debug + release APKs
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug assembleRelease --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+
+  windows:
+    name: Windows app
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Publish
+        run: dotnet publish windows/STIeLMSCache.Win -c Release -o out/windows
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: out/windows
+          if-no-files-found: error
+
+  linux:
+    name: Linux binary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GTK + WebKitGTK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libgtk-3-dev libwebkit2gtk-4.1-dev
+      - run: make -C linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: linux/sti-elms-cache
+          if-no-files-found: error
+
+  ios:
+    name: iOS app (unsigned, best effort)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: cd ios && xcodegen generate
+      - name: Build for simulator (no signing)
+        run: |
+          cd ios
+          xcodebuild -project STIeLMSCache.xcodeproj -scheme STIeLMSCache \
+            -configuration Release -sdk iphonesimulator \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO
+      - name: Zip app bundle
+        run: |
+          cd ios
+          ditto -c -k --sequesterRsrc --keepParent \
+            build/Build/Products/Release-iphonesimulator/STIeLMSCache.app \
+            STIeLMSCache-ios-simulator.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios
+          path: ios/STIeLMSCache-ios-simulator.zip
+          if-no-files-found: error
+
+  release:
+    name: Release
+    needs: [android, windows, linux, ios]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          path: artifacts
+      - name: Bundle artifacts per platform
+        run: |
+          if [ -d artifacts ]; then
+            cd artifacts
+            for dir in */; do
+              name="${dir%/}"
+              zip -r "$name.zip" "$dir"
+            done
+          fi
+          ls -la artifacts || true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Build ${{ github.run_number }} (${{ github.sha }})
+          body: |
+            Automatic build of `${{ github.sha }}` on `${{ github.ref_name }}`.
+
+            | Platform | Artifact |
+            | --- | --- |
+            | Android | `android.zip` (debug + release APK) |
+            | Windows | `windows.zip` (.NET 8 WebView2 app) |
+            | Linux | `linux.zip` (GTK3/WebKitGTK binary) |
+            | iOS | `ios.zip` (unsigned simulator build, best effort) |
+          files: artifacts/*.zip
+          fail_on_unmatched_files: false
+          prerelease: false

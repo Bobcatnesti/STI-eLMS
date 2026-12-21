@@ -1,0 +1,31 @@
+name: STIeLMSCache
+options:
+  bundleIdPrefix: ph.sti
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+targets:
+  STIeLMSCache:
+    type: application
+    platform: iOS
+    sources:
+      - path: STIeLMSCache
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ph.sti.elmscache
+        INFOPLIST_FILE: STIeLMSCache/Info.plist
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+
+schemes:
+  STIeLMSCache:
+    build:
+      targets:
+        STIeLMSCache: all
+    run:
+      config: Debug
