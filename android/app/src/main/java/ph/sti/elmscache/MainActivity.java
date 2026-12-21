@@ -1006,11 +1006,13 @@ public class MainActivity extends Activity {
             webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true);
         }
         webView.onPause();
+        webView.pauseTimers(); // no JS timers / rendering while hidden
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        webView.resumeTimers();
         if (Build.VERSION.SDK_INT >= 26) {
             webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
         }

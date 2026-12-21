@@ -422,6 +422,8 @@ class SiteCrawler {
             connection.setReadTimeout(30000);
             connection.setInstanceFollowRedirects(true);
             connection.setRequestProperty("User-Agent", userAgent);
+            // Transfer compressed: much less data for HTML/CSS/JS.
+            connection.setRequestProperty("Accept-Encoding", "gzip");
             String cookie = CookieManager.getInstance().getCookie(url);
             if (cookie != null) {
                 connection.setRequestProperty("Cookie", cookie);
@@ -471,7 +473,7 @@ class SiteCrawler {
                 DebugLog.d("skip large (" + length + "B) " + url);
                 return result;
             }
-            try (InputStream in = connection.getInputStream()) {
+            try (InputStream in = openStream(connection)) {
                 byte[] data = readAll(in, config.largeFiles ? Long.MAX_VALUE : LARGE_FILE_BYTES);
                 if (data != null) {
                     result.mime = mime;
@@ -529,6 +531,16 @@ class SiteCrawler {
             return config.audio;
         }
         return config.docs;
+    }
+
+    /** Streams the response, decompressing gzip when the server honoured it. */
+    private static InputStream openStream(HttpURLConnection connection) throws IOException {
+        InputStream raw = connection.getInputStream();
+        String encoding = connection.getContentEncoding();
+        if (encoding != null && encoding.toLowerCase(Locale.US).contains("gzip")) {
+            return new java.util.zip.GZIPInputStream(raw);
+        }
+        return raw;
     }
 
     private byte[] readAll(InputStream in, long limit) throws IOException {
