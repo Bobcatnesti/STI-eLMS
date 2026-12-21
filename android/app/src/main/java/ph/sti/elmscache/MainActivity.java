@@ -884,12 +884,15 @@ public class MainActivity extends Activity {
         valueLabel.setText(currentMb + " MB");
 
         SeekBar bar = new SeekBar(this);
-        bar.setMax(19); // 100 MB .. 2000 MB in 100 MB steps
-        bar.setProgress(Math.max(0, Math.min(19, (currentMb - 100) / 100)));
+        bar.setMax(79); // 100 MB .. 8 GB in 100 MB steps
+        bar.setProgress(Math.max(0, Math.min(79, (currentMb - 100) / 100)));
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                valueLabel.setText((100 + progress * 100) + " MB");
+                int mb = 100 + progress * 100;
+                valueLabel.setText(mb >= 1000
+                        ? String.format(Locale.US, "%.1f GB", mb / 1000.0)
+                        : mb + " MB");
             }
 
             @Override
