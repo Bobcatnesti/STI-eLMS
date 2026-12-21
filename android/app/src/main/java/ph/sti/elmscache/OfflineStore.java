@@ -24,19 +24,22 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 class OfflineStore {
 
-    static final long MAX_TOTAL_BYTES = 500L * 1024 * 1024;
+    static final long DEFAULT_LIMIT_BYTES = 500L * 1024 * 1024;
 
     static final class Entry {
         final String file;
         final String mime;
         final long time;
         final long size;
+        /** Higher = kept longer when the store is full. */
+        final int keepClass;
 
-        Entry(String file, String mime, long time, long size) {
+        Entry(String file, String mime, long time, long size, int keepClass) {
             this.file = file;
             this.mime = mime;
             this.time = time;
             this.size = size;
+            this.keepClass = keepClass;
         }
     }
 
@@ -44,13 +47,29 @@ class OfflineStore {
     private final File indexPath;
     private final Map<String, Entry> index = new ConcurrentHashMap<>();
     private long totalSize;
+    private long maxTotalBytes;
 
     OfflineStore(Context context) {
         dir = new File(context.getFilesDir(), "offline-cache");
         //noinspection ResultOfMethodCallIgnored
         dir.mkdirs();
         indexPath = new File(dir, "index.tsv");
+        int limitMb = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+                .getInt("cache_limit_mb", (int) (DEFAULT_LIMIT_BYTES / (1024 * 1024)));
+        maxTotalBytes = limitMb * 1024L * 1024L;
         load();
+    }
+
+    long limitBytes() {
+        return maxTotalBytes;
+    }
+
+    /** Applies a new limit immediately: evicts the oldest entries if needed. */
+    synchronized void setLimitMb(int mb) {
+        maxTotalBytes = mb * 1024L * 1024L;
+        if (evictIfNeeded()) {
+            compactIndex();
+        }
     }
 
     private synchronized void load() {
@@ -63,8 +82,9 @@ class OfflineStore {
                 String[] parts = line.split("\t");
                 if (parts.length >= 5) {
                     try {
+                        int keepClass = parts.length >= 6 ? Integer.parseInt(parts[5]) : 0;
                         Entry entry = new Entry(parts[1], parts[2],
-                                Long.parseLong(parts[3]), Long.parseLong(parts[4]));
+                                Long.parseLong(parts[3]), Long.parseLong(parts[4]), keepClass);
                         Entry old = index.put(parts[0], entry);
                         if (old != null) {
                             totalSize -= old.size;
@@ -139,8 +159,8 @@ class OfflineStore {
     }
 
     /** @return true when the response was stored. */
-    synchronized boolean put(String url, String mime, byte[] data) {
-        if (data.length > MAX_TOTAL_BYTES) {
+    synchronized boolean put(String url, String mime, byte[] data, int keepClass) {
+        if (data.length > maxTotalBytes) {
             return false;
         }
         String name = sha1(url);
@@ -150,7 +170,8 @@ class OfflineStore {
         } catch (IOException e) {
             return false;
         }
-        Entry old = index.put(url, new Entry(name, mime, System.currentTimeMillis(), data.length));
+        Entry old = index.put(url,
+                new Entry(name, mime, System.currentTimeMillis(), data.length, keepClass));
         if (old != null) {
             totalSize -= old.size;
         }
@@ -165,24 +186,25 @@ class OfflineStore {
 
     private boolean evictIfNeeded() {
         boolean evicted = false;
-        while (totalSize > MAX_TOTAL_BYTES && !index.isEmpty()) {
-            String oldestUrl = null;
-            Entry oldest = null;
-            Iterator<Map.Entry<String, Entry>> it = index.entrySet().iterator();
-            while (it.hasNext()) {
-                Map.Entry<String, Entry> candidate = it.next();
-                if (oldest == null || candidate.getValue().time < oldest.time) {
-                    oldest = candidate.getValue();
-                    oldestUrl = candidate.getKey();
+        while (totalSize > maxTotalBytes && !index.isEmpty()) {
+            String victimUrl = null;
+            Entry victim = null;
+            for (Map.Entry<String, Entry> candidate : index.entrySet()) {
+                Entry entry = candidate.getValue();
+                // Lowest keep class first, oldest within the same class.
+                if (victim == null || entry.keepClass < victim.keepClass
+                        || (entry.keepClass == victim.keepClass && entry.time < victim.time)) {
+                    victim = entry;
+                    victimUrl = candidate.getKey();
                 }
             }
-            if (oldestUrl == null) {
+            if (victimUrl == null) {
                 break;
             }
-            index.remove(oldestUrl);
+            index.remove(victimUrl);
             //noinspection ResultOfMethodCallIgnored
-            new File(dir, oldest.file).delete();
-            totalSize -= oldest.size;
+            new File(dir, victim.file).delete();
+            totalSize -= victim.size;
             evicted = true;
         }
         return evicted;
@@ -195,7 +217,7 @@ class OfflineStore {
         }
         try (PrintWriter writer = new PrintWriter(new FileOutputStream(indexPath, true))) {
             writer.println(url + "\t" + entry.file + "\t" + entry.mime + "\t"
-                    + entry.time + "\t" + entry.size);
+                    + entry.time + "\t" + entry.size + "\t" + entry.keepClass);
         } catch (IOException ignored) {
         }
     }
@@ -205,7 +227,7 @@ class OfflineStore {
             for (Map.Entry<String, Entry> item : index.entrySet()) {
                 Entry entry = item.getValue();
                 writer.println(item.getKey() + "\t" + entry.file + "\t" + entry.mime + "\t"
-                        + entry.time + "\t" + entry.size);
+                        + entry.time + "\t" + entry.size + "\t" + entry.keepClass);
             }
         } catch (IOException ignored) {
         }

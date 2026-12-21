@@ -3,7 +3,6 @@ package ph.sti.elmscache;
 import android.app.ActivityManager;
 import android.content.Context;
 import android.net.ConnectivityManager;
-import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkInfo;
 import android.os.BatteryManager;
@@ -21,7 +20,6 @@ import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -33,13 +31,14 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
  * Breadth-first crawler that fills {@link OfflineStore} using the logged-in
- * WebView cookies. Runs only on Wi-Fi and backs off on weak hardware.
+ * WebView cookies. Gentle on the server, weak hardware and the user's data.
  */
 class SiteCrawler {
 
@@ -50,7 +49,12 @@ class SiteCrawler {
 
     /** Which kinds of content the crawler is allowed to store. */
     static final class Config {
-        boolean coursePages = true;
+        boolean enrolled = true;
+        boolean finished = true;
+        boolean messages = true;
+        boolean notifications = true;
+        boolean todo = true;
+        boolean calendar = true;
         boolean files = true;
         boolean otherPages = true;
         boolean images = true;
@@ -60,6 +64,17 @@ class SiteCrawler {
         boolean video = true;
         boolean audio = true;
     }
+
+    // Content categories, in crawl order: what the user sees first is fetched
+    // first. The value doubles as the queue priority.
+    private static final int CAT_ENROLLED = 0;
+    private static final int CAT_MESSAGES = 1;
+    private static final int CAT_NOTIFICATIONS = 2;
+    private static final int CAT_TODO = 3;
+    private static final int CAT_CALENDAR = 4;
+    private static final int CAT_FILES = 5;
+    private static final int CAT_FINISHED = 6;
+    private static final int CAT_OTHER = 7;
 
     private static final long DELAY_NORMAL_MS = 750;
     private static final long DELAY_WEAK_MS = 1500;
@@ -74,6 +89,28 @@ class SiteCrawler {
             Pattern.CASE_INSENSITIVE);
     private static final Pattern CSS_URL = Pattern.compile(
             "url\\(\\s*[\"']?([^\"')]+)[\"']?\\s*\\)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern COMPLETED_COURSE_ID = Pattern.compile(
+            "href=\"[^\"]*(?:course|classes|lesson)[^\"]*?(\\d{5,})\"",
+            Pattern.CASE_INSENSITIVE);
+
+    /** Queue entry ordered by category, then by discovery order. */
+    private static final class Task implements Comparable<Task> {
+        final String url;
+        final int priority;
+        final long seq;
+
+        Task(String url, int priority, long seq) {
+            this.url = url;
+            this.priority = priority;
+            this.seq = seq;
+        }
+
+        @Override
+        public int compareTo(Task other) {
+            int byPriority = Integer.compare(priority, other.priority);
+            return byPriority != 0 ? byPriority : Long.compare(seq, other.seq);
+        }
+    }
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Context context;
@@ -87,6 +124,10 @@ class SiteCrawler {
     private final Config config;
     private final boolean requireWifi;
     private final boolean weak;
+
+    /** Course ids seen on the user's "Completed" page; such courses are finished. */
+    private final Set<String> completedIds = Collections.synchronizedSet(new HashSet<>());
+    private final AtomicLong sequence = new AtomicLong();
 
     private volatile boolean running = true;
     private volatile boolean memoryPaused;
@@ -180,11 +221,7 @@ class SiteCrawler {
     }
 
     private void run() {
-        // Priority queue: enrolled-course content first, then files/uploads,
-        // then the rest of the website.
-        final BlockingQueue<String> queue = new PriorityBlockingQueue<>(64,
-                Comparator.comparingInt(SiteCrawler::priorityOf)
-                        .thenComparing(Comparator.naturalOrder()));
+        final BlockingQueue<Task> queue = new PriorityBlockingQueue<>();
         final Set<String> seen = Collections.synchronizedSet(new HashSet<>());
         final AtomicInteger cached = new AtomicInteger();
         final AtomicInteger inFlight = new AtomicInteger();
@@ -192,17 +229,26 @@ class SiteCrawler {
 
         String first = stripFragment(startUrl);
         seen.add(first);
-        queue.add(first);
+        queue.add(newTask(first));
 
         // Parallel downloads: 2 workers normally, 1 on weak hardware.
         // The server rate-limits, so we stay deliberately gentle.
         int workers = weak ? 1 : 2;
         DebugLog.d("crawl start seed=" + first + " workers=" + workers
                 + (requireWifi ? " wifi-only" : "")
-                + " types=" + (config.coursePages ? "course " : "") + (config.files ? "files " : "")
-                + (config.otherPages ? "other " : "") + (config.images ? "images " : "")
-                + (config.styles ? "styles " : "") + (config.scripts ? "scripts " : "")
-                + (config.docs ? "docs " : "") + (config.video ? "video " : "")
+                + " types=" + (config.enrolled ? "enrolled " : "")
+                + (config.finished ? "finished " : "")
+                + (config.messages ? "messages " : "")
+                + (config.notifications ? "notifications " : "")
+                + (config.todo ? "todo " : "")
+                + (config.calendar ? "calendar " : "")
+                + (config.files ? "files " : "")
+                + (config.otherPages ? "other " : "")
+                + (config.images ? "images " : "")
+                + (config.styles ? "styles " : "")
+                + (config.scripts ? "scripts " : "")
+                + (config.docs ? "docs " : "")
+                + (config.video ? "video " : "")
                 + (config.audio ? "audio" : ""));
         ExecutorService pool = Executors.newFixedThreadPool(workers);
         for (int i = 0; i < workers; i++) {
@@ -234,30 +280,35 @@ class SiteCrawler {
         main.post(() -> listener.onFinished(finalReason, total));
     }
 
-    private void worker(BlockingQueue<String> queue, Set<String> seen,
+    private Task newTask(String url) {
+        return new Task(url, categoryOf(url), sequence.incrementAndGet());
+    }
+
+    private void worker(BlockingQueue<Task> queue, Set<String> seen,
                         AtomicInteger cached, AtomicInteger inFlight,
                         AtomicReference<String> stopReason) {
         while (running) {
-            String url;
+            Task task;
             try {
-                url = queue.poll(500, TimeUnit.MILLISECONDS);
+                task = queue.poll(500, TimeUnit.MILLISECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
             }
-            if (url == null) {
+            if (task == null) {
                 if (inFlight.get() == 0) {
                     return; // nothing queued and nothing running
                 }
                 continue;
             }
+            String url = task.url;
             inFlight.incrementAndGet();
             try {
                 if (cached.get() >= maxPages) {
                     return;
                 }
                 if (memoryPaused) {
-                    queue.add(url);
+                    queue.add(task);
                     report(cached.get(), queue.size(), true, "Paused - low memory");
                     sleep(2000);
                     continue;
@@ -269,8 +320,11 @@ class SiteCrawler {
                     if (mime != null && (isMarkup(mime) || mime.contains("css"))) {
                         byte[] cachedData = store.read(url);
                         if (cachedData != null) {
-                            int before = queue.size();
                             String text = new String(cachedData, StandardCharsets.UTF_8);
+                            if (isMarkup(mime)) {
+                                learnCompletedCourses(url, text);
+                            }
+                            int before = queue.size();
                             extract(LINK, text, url, queue, seen);
                             if (mime.contains("css")) {
                                 extract(CSS_URL, text, url, queue, seen);
@@ -285,7 +339,7 @@ class SiteCrawler {
                 }
                 boolean networkOk = requireWifi ? isWifi(context) : hasInternet(context);
                 if (!networkOk) {
-                    queue.add(url);
+                    queue.add(task);
                     report(cached.get(), queue.size(), true, requireWifi
                             ? "Paused - waiting for Wi-Fi"
                             : "Paused - waiting for connection");
@@ -301,15 +355,17 @@ class SiteCrawler {
                     return;
                 }
                 if (fetch.rateLimited) {
-                    queue.add(url);
+                    queue.add(task);
                     DebugLog.w("backing off 30s after rate limit");
                     sleep(30000);
                     continue;
                 }
-                if (fetch.data != null && store.put(url, fetch.mime, fetch.data)) {
+                if (fetch.data != null
+                        && store.put(url, fetch.mime, fetch.data, keepClassOf(task.priority))) {
                     cached.incrementAndGet();
                     String text = new String(fetch.data, StandardCharsets.UTF_8);
                     if (isMarkup(fetch.mime)) {
+                        learnCompletedCourses(url, text);
                         extract(LINK, text, url, queue, seen);
                     } else if (fetch.mime.contains("css")) {
                         extract(CSS_URL, text, url, queue, seen);
@@ -319,6 +375,21 @@ class SiteCrawler {
             } finally {
                 inFlight.decrementAndGet();
             }
+        }
+    }
+
+    /** Learns finished-course ids from the user's "Completed" page. */
+    private void learnCompletedCourses(String url, String html) {
+        if (!pathOf(url).contains("/user/completed/")) {
+            return;
+        }
+        Matcher matcher = COMPLETED_COURSE_ID.matcher(html);
+        int before = completedIds.size();
+        while (matcher.find()) {
+            completedIds.add(matcher.group(1));
+        }
+        if (completedIds.size() != before) {
+            DebugLog.d("learned completed course ids: " + completedIds.size());
         }
     }
 
@@ -402,10 +473,20 @@ class SiteCrawler {
 
     private boolean shouldCache(String url, String mime) {
         if (mime.contains("html") || mime.contains("xml") || mime.contains("json")) {
-            switch (priorityOf(url)) {
-                case 0:
-                    return config.coursePages;
-                case 1:
+            switch (categoryOf(url)) {
+                case CAT_ENROLLED:
+                    return config.enrolled;
+                case CAT_FINISHED:
+                    return config.finished;
+                case CAT_MESSAGES:
+                    return config.messages;
+                case CAT_NOTIFICATIONS:
+                    return config.notifications;
+                case CAT_TODO:
+                    return config.todo;
+                case CAT_CALENDAR:
+                    return config.calendar;
+                case CAT_FILES:
                     return config.files;
                 default:
                     return config.otherPages;
@@ -439,33 +520,78 @@ class SiteCrawler {
         return out.toByteArray();
     }
 
-    /**
-     * Crawl order: 0 = enrolled course content, 1 = files/uploads,
-     * 2 = the rest of the website.
-     */
-    private static int priorityOf(String url) {
-        String lower = url.toLowerCase(Locale.US);
-        String path = lower;
+    private static String pathOf(String url) {
         try {
-            String parsed = URI.create(lower).getPath();
-            if (parsed != null) {
-                path = parsed;
+            String path = URI.create(url).getPath();
+            if (path != null) {
+                return path.toLowerCase(Locale.US);
             }
         } catch (Exception ignored) {
         }
-        if (path.contains("/student_") || path.contains("/course")
-                || path.contains("dashboard")) {
-            return 0;
+        return url.toLowerCase(Locale.US);
+    }
+
+    /**
+     * What the user sees first is crawled first: course content, then the
+     * dashboard widgets, then files, finished courses and the rest.
+     */
+    private int categoryOf(String url) {
+        String path = pathOf(url);
+        if (path.contains("/inbox") || path.contains("/message")) {
+            return CAT_MESSAGES;
+        }
+        if (path.contains("/notification")) {
+            return CAT_NOTIFICATIONS;
+        }
+        if (path.contains("to_do") || path.contains("todo")) {
+            return CAT_TODO;
+        }
+        if (path.contains("calendar")) {
+            return CAT_CALENDAR;
         }
         if (path.contains("/files/") || path.contains("/uploads/")
                 || path.contains("/download") || path.contains("/documents/")) {
-            return 1;
+            return CAT_FILES;
         }
-        return 2;
+        if (path.contains("/student_") || path.contains("/course") || path.contains("dashboard")) {
+            return isFinishedCourse(url) ? CAT_FINISHED : CAT_ENROLLED;
+        }
+        return CAT_OTHER;
+    }
+
+    private boolean isFinishedCourse(String url) {
+        if (completedIds.isEmpty()) {
+            return false;
+        }
+        synchronized (completedIds) {
+            for (String id : completedIds) {
+                if (url.contains(id)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Eviction weight: when the store is full, low values are deleted first.
+     * Finished courses go before enrolled ones, other pages before files, etc.
+     */
+    private static int keepClassOf(int category) {
+        switch (category) {
+            case CAT_ENROLLED: return 7;
+            case CAT_MESSAGES: return 6;
+            case CAT_NOTIFICATIONS: return 5;
+            case CAT_TODO: return 4;
+            case CAT_CALENDAR: return 3;
+            case CAT_FILES: return 2;
+            case CAT_FINISHED: return 0;
+            default: return 1;
+        }
     }
 
     private void extract(Pattern pattern, String text, String base,
-                         BlockingQueue<String> queue, Set<String> seen) {
+                         BlockingQueue<Task> queue, Set<String> seen) {
         Matcher matcher = pattern.matcher(text);
         while (matcher.find()) {
             enqueue(resolve(base, matcher.group(1)), queue, seen);
@@ -480,7 +606,7 @@ class SiteCrawler {
         }
     }
 
-    private void enqueue(String url, BlockingQueue<String> queue, Set<String> seen) {
+    private void enqueue(String url, BlockingQueue<Task> queue, Set<String> seen) {
         if (url == null) {
             return;
         }
@@ -511,7 +637,7 @@ class SiteCrawler {
             return;
         }
         if (seen.add(url)) {
-            queue.add(url);
+            queue.add(newTask(url));
         }
     }
 

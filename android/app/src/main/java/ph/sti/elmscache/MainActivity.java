@@ -41,6 +41,7 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -529,25 +530,32 @@ public class MainActivity extends Activity {
         refresh.setIcon(android.R.drawable.ic_menu_rotate);
         refresh.setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM);
 
-        menu.add(Menu.NONE, 3, 2, "Cache-first mode").setCheckable(true);
-        menu.add(Menu.NONE, 4, 3, "Data saver").setCheckable(true);
-        menu.add(Menu.NONE, 5, 4, "Clear cache");
-        menu.add(Menu.NONE, 7, 6, "Cache site");
-        menu.add(Menu.NONE, 8, 7, "Stop caching");
-        menu.add(Menu.NONE, 10, 9, "Auto-crawl").setCheckable(true);
-        menu.add(Menu.NONE, 14, 10, "Wi-Fi Cache only").setCheckable(true);
+        menu.add(Menu.NONE, 7, 1, "Cache site");
+        menu.add(Menu.NONE, 8, 2, "Stop caching");
+        menu.add(Menu.NONE, 3, 3, "Cache-first mode").setCheckable(true);
+        menu.add(Menu.NONE, 4, 4, "Data saver").setCheckable(true);
+        menu.add(Menu.NONE, 10, 5, "Auto-crawl").setCheckable(true);
+        menu.add(Menu.NONE, 14, 6, "Wi-Fi Cache only").setCheckable(true);
+
+        SubMenu cacheMenu = menu.addSubMenu(Menu.NONE, 12, 7, "What to cache");
+        cacheMenu.add(Menu.NONE, 20, 0, "Enrolled course").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 27, 1, "Finished course").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 28, 2, "Messages").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 29, 3, "Notifications").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 30, 4, "To-do").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 31, 5, "Calendar").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 32, 6, "Files and uploads").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 33, 7, "Other pages").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 21, 8, "Images").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 22, 9, "Styles").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 25, 10, "Scripts").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 23, 11, "Documents").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 24, 12, "Video").setCheckable(true);
+        cacheMenu.add(Menu.NONE, 26, 13, "Audio").setCheckable(true);
+        menu.add(Menu.NONE, 16, 8, "Cache limit");
+        menu.add(Menu.NONE, 5, 9, "Clear cache");
         menu.add(Menu.NONE, 11, 10, "Hide menu button");
-        SubMenu cacheMenu = menu.addSubMenu(Menu.NONE, 12, 11, "What to cache");
-        cacheMenu.add(Menu.NONE, 20, 0, "Course content").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 27, 1, "Files and uploads").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 28, 2, "Other pages").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 21, 3, "Images").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 22, 4, "Styles").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 25, 5, "Scripts").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 23, 6, "Documents").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 24, 7, "Video").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 26, 8, "Audio").setCheckable(true);
-        menu.add(Menu.NONE, 15, 13, "Debug log");
+        menu.add(Menu.NONE, 15, 11, "Debug log");
         return true;
     }
 
@@ -637,6 +645,11 @@ public class MainActivity extends Activity {
             case 20:
             case 27:
             case 28:
+            case 29:
+            case 30:
+            case 31:
+            case 32:
+            case 33:
             case 21:
             case 22:
             case 25:
@@ -662,6 +675,9 @@ public class MainActivity extends Activity {
             }
             case 15:
                 showDebugDialog();
+                return true;
+            case 16:
+                showCacheLimitDialog();
                 return true;
             default:
                 return super.onOptionsItemSelected(item);
@@ -708,13 +724,18 @@ public class MainActivity extends Activity {
         Toast.makeText(this, "Caching site", Toast.LENGTH_SHORT).show();
     }
 
-    private static final int[] CACHE_IDS = {20, 27, 28, 21, 22, 25, 23, 24, 26};
+    private static final int[] CACHE_IDS = {20, 27, 28, 29, 30, 31, 32, 33, 21, 22, 25, 23, 24, 26};
 
     private static String cacheKey(int id) {
         switch (id) {
-            case 20: return "cache_course_pages";
-            case 27: return "cache_files";
-            case 28: return "cache_other_pages";
+            case 20: return "cache_enrolled";
+            case 27: return "cache_finished";
+            case 28: return "cache_messages";
+            case 29: return "cache_notifications";
+            case 30: return "cache_todo";
+            case 31: return "cache_calendar";
+            case 32: return "cache_files";
+            case 33: return "cache_other_pages";
             case 21: return "cache_images";
             case 22: return "cache_styles";
             case 25: return "cache_scripts";
@@ -727,7 +748,12 @@ public class MainActivity extends Activity {
 
     private SiteCrawler.Config crawlConfig() {
         SiteCrawler.Config config = new SiteCrawler.Config();
-        config.coursePages = prefs.getBoolean("cache_course_pages", true);
+        config.enrolled = prefs.getBoolean("cache_enrolled", true);
+        config.finished = prefs.getBoolean("cache_finished", true);
+        config.messages = prefs.getBoolean("cache_messages", true);
+        config.notifications = prefs.getBoolean("cache_notifications", true);
+        config.todo = prefs.getBoolean("cache_todo", true);
+        config.calendar = prefs.getBoolean("cache_calendar", true);
         config.files = prefs.getBoolean("cache_files", true);
         config.otherPages = prefs.getBoolean("cache_other_pages", true);
         config.images = prefs.getBoolean("cache_images", true);
@@ -814,6 +840,50 @@ public class MainActivity extends Activity {
         Toast.makeText(this, reason + " - " + pages, Toast.LENGTH_LONG).show();
     }
 
+    private void showCacheLimitDialog() {
+        int currentMb = prefs.getInt("cache_limit_mb", 500);
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(20);
+        layout.setPadding(pad, pad, pad, pad);
+
+        final TextView valueLabel = new TextView(this);
+        valueLabel.setText(currentMb + " MB");
+
+        SeekBar bar = new SeekBar(this);
+        bar.setMax(19); // 100 MB .. 2000 MB in 100 MB steps
+        bar.setProgress(Math.max(0, Math.min(19, (currentMb - 100) / 100)));
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                valueLabel.setText((100 + progress * 100) + " MB");
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+            }
+        });
+
+        layout.addView(valueLabel);
+        layout.addView(bar);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Cache limit")
+                .setView(layout)
+                .setPositiveButton("OK", (dialog, which) -> {
+                    int mb = 100 + bar.getProgress() * 100;
+                    prefs.edit().putInt("cache_limit_mb", mb).apply();
+                    offlineStore.setLimitMb(mb);
+                    Toast.makeText(this, "Cache limit: " + mb + " MB", Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
     private void showDebugDialog() {
         StringBuilder sb = new StringBuilder(DebugLog.dump());
         if (sb.length() == 0) {
@@ -822,7 +892,7 @@ public class MainActivity extends Activity {
         sb.append("\n--- state ---\n")
                 .append("offline entries: ").append(offlineStore.count()).append('\n')
                 .append("offline bytes: ").append(offlineStore.bytes()).append('\n')
-                .append("offline limit: ").append(OfflineStore.MAX_TOTAL_BYTES / (1024 * 1024)).append(" MB\n")
+                .append("offline limit: ").append(offlineStore.limitBytes() / (1024 * 1024)).append(" MB\n")
                 .append("crawler running: ").append(crawler != null && crawler.isRunning()).append('\n')
                 .append("wifi-only pref: ").append(prefs.getBoolean("wifi_only", true)).append('\n');
 
