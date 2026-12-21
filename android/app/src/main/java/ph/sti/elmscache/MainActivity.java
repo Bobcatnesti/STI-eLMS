@@ -2,6 +2,7 @@ package ph.sti.elmscache;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.DownloadManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -10,6 +11,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Typeface;
 import android.net.ConnectivityManager;
 import android.net.NetworkInfo;
 import android.net.Uri;
@@ -38,8 +40,13 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
 
 /**
  * Thin WebView wrapper around https://elms.sti.edu/ that keeps the HTTP cache
@@ -538,6 +545,7 @@ public class MainActivity extends Activity {
         cacheMenu.add(Menu.NONE, 23, 4, "Documents").setCheckable(true);
         cacheMenu.add(Menu.NONE, 24, 5, "Video").setCheckable(true);
         cacheMenu.add(Menu.NONE, 26, 6, "Audio").setCheckable(true);
+        menu.add(Menu.NONE, 15, 13, "Debug log");
         return true;
     }
 
@@ -648,6 +656,9 @@ public class MainActivity extends Activity {
                         : "Caching on any connection", Toast.LENGTH_SHORT).show();
                 return true;
             }
+            case 15:
+                showDebugDialog();
+                return true;
             default:
                 return super.onOptionsItemSelected(item);
         }
@@ -674,6 +685,7 @@ public class MainActivity extends Activity {
     private void beginCrawl(boolean requireWifi) {
         requestNotificationPermissionIfNeeded();
         String startUrl = webView.getUrl() != null ? webView.getUrl() : HOME_URL;
+        DebugLog.d("begin crawl seed=" + startUrl + " requireWifi=" + requireWifi);
         crawler = new SiteCrawler(this, offlineStore, startUrl,
                 webView.getSettings().getUserAgentString(), crawlConfig(),
                 requireWifi, new SiteCrawler.Listener() {
@@ -684,6 +696,7 @@ public class MainActivity extends Activity {
 
             @Override
             public void onFinished(String reason, int cached) {
+                DebugLog.d("finished: " + reason + " cached=" + cached);
                 finishCrawlNotification(reason, cached);
             }
         });
@@ -791,6 +804,54 @@ public class MainActivity extends Activity {
         }
         lastNotifText = null;
         Toast.makeText(this, reason + " - " + pages, Toast.LENGTH_LONG).show();
+    }
+
+    private void showDebugDialog() {
+        StringBuilder sb = new StringBuilder(DebugLog.dump());
+        if (sb.length() == 0) {
+            sb.append("(no log entries yet)\n");
+        }
+        sb.append("\n--- state ---\n")
+                .append("offline entries: ").append(offlineStore.count()).append('\n')
+                .append("offline bytes: ").append(offlineStore.bytes()).append('\n')
+                .append("crawler running: ").append(crawler != null && crawler.isRunning()).append('\n')
+                .append("wifi-only pref: ").append(prefs.getBoolean("wifi_only", true)).append('\n');
+
+        TextView view = new TextView(this);
+        view.setText(sb.toString());
+        view.setTextSize(10);
+        view.setTypeface(Typeface.MONOSPACE);
+        view.setPadding(dp(12), dp(12), dp(12), dp(12));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(view);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Debug log")
+                .setView(scroll)
+                .setPositiveButton("Close", null)
+                .setNeutralButton("Share", (dialog, which) -> {
+                    Intent send = new Intent(Intent.ACTION_SEND);
+                    send.setType("text/plain");
+                    send.putExtra(Intent.EXTRA_TEXT, view.getText().toString());
+                    startActivity(Intent.createChooser(send, "Share debug log"));
+                })
+                .setNegativeButton("Save", (dialog, which) -> saveDebugLog(view.getText().toString()))
+                .show();
+    }
+
+    private void saveDebugLog(String text) {
+        File dir = getExternalFilesDir(null);
+        if (dir == null) {
+            Toast.makeText(this, "No storage available", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        File file = new File(dir, "debug-log.txt");
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write(text.getBytes("UTF-8"));
+            Toast.makeText(this, "Saved: " + file.getAbsolutePath(), Toast.LENGTH_LONG).show();
+        } catch (IOException e) {
+            Toast.makeText(this, "Save failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
     }
 
     @Override

@@ -180,6 +180,12 @@ class SiteCrawler {
 
         // Parallel downloads: 4 workers normally, 2 on weak hardware.
         int workers = weak ? 2 : 4;
+        DebugLog.d("crawl start seed=" + first + " workers=" + workers
+                + (requireWifi ? " wifi-only" : "")
+                + " types=" + (config.pages ? "pages " : "") + (config.images ? "images " : "")
+                + (config.styles ? "styles " : "") + (config.scripts ? "scripts " : "")
+                + (config.docs ? "docs " : "") + (config.video ? "video " : "")
+                + (config.audio ? "audio" : ""));
         ExecutorService pool = Executors.newFixedThreadPool(workers);
         for (int i = 0; i < workers; i++) {
             pool.execute(() -> worker(queue, seen, cached, inFlight, stopReason));
@@ -205,6 +211,8 @@ class SiteCrawler {
         }
         final String finalReason = reason;
         final int total = cached.get();
+        DebugLog.d("crawl end: " + reason + " cached=" + total
+                + " queue=" + queue.size() + " seen=" + seen.size());
         main.post(() -> listener.onFinished(finalReason, total));
     }
 
@@ -237,10 +245,15 @@ class SiteCrawler {
                     if (mime != null && (isMarkup(mime) || mime.contains("css"))) {
                         byte[] cachedData = store.read(url);
                         if (cachedData != null) {
+                            int before = queue.size();
                             String text = new String(cachedData, StandardCharsets.UTF_8);
                             extract(LINK, text, url, queue, seen);
                             if (mime.contains("css")) {
                                 extract(CSS_URL, text, url, queue, seen);
+                            }
+                            int added = queue.size() - before;
+                            if (added > 0) {
+                                DebugLog.d("cached page walked: " + url + " +" + added + " links");
                             }
                         }
                     }
@@ -314,9 +327,11 @@ class SiteCrawler {
             String finalUrl = connection.getURL().toString();
             if (finalUrl.contains("login.microsoftonline") || finalUrl.contains("/log_in")) {
                 result.stopReason = "Session expired - log in again";
+                DebugLog.w("session expired at " + finalUrl);
                 return result;
             }
             if (code != HttpURLConnection.HTTP_OK) {
+                DebugLog.d(code + " " + url);
                 return result;
             }
 
@@ -327,6 +342,7 @@ class SiteCrawler {
                 mime = guessMime(url);
             }
             if (!shouldCache(mime)) {
+                DebugLog.d("skip type " + mime + " " + url);
                 return result;
             }
             try (InputStream in = connection.getInputStream()) {
@@ -334,10 +350,11 @@ class SiteCrawler {
                 if (data != null) {
                     result.mime = mime;
                     result.data = data;
+                    DebugLog.d("200 " + mime + " " + data.length + "B " + url);
                 }
             }
-        } catch (IOException ignored) {
-            // Network hiccup or malformed URL: skip it and continue.
+        } catch (IOException e) {
+            DebugLog.w("fetch error " + url + ": " + e.getMessage());
         } finally {
             if (connection != null) {
                 connection.disconnect();
@@ -420,9 +437,6 @@ class SiteCrawler {
         if (path.contains("log_out") || path.contains("logout") || path.contains("sign_out")
                 || path.contains("/delete") || path.contains("/auth/")) {
             return;
-        }
-        if (store.has(url)) {
-            return; // incremental: already cached
         }
         if (seen.size() >= MAX_SEEN) {
             return;
