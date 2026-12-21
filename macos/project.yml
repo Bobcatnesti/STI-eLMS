@@ -4,6 +4,10 @@ options:
   deploymentTarget:
     macOS: "12.0"
   createIntermediateGroups: true
+  # TODO(A16): add a PrivacyInfo.xcprivacy privacy manifest before App Store
+  # submission.
+  # TODO(A23): API availability has never been checked by a compiler; build
+  # against the macOS 12 deployment target on a Mac and fix any warnings.
 settings:
   base:
     SWIFT_VERSION: "5.9"
@@ -13,6 +17,8 @@ targets:
     platform: macOS
     sources:
       - path: STIeLMSCache
+        excludes:
+          - "Info.plist"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ph.sti.elmscache

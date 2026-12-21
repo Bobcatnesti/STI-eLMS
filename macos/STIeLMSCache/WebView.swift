@@ -13,6 +13,7 @@ final class WebController: NSObject, ObservableObject {
     @Published var currentURL: URL?
     @Published var isOffline = false
     @Published var canGoBack = false
+    @Published var canGoForward = false
 
     private(set) var userAgent = ""
 
@@ -23,6 +24,7 @@ final class WebController: NSObject, ObservableObject {
     private var ruleAttached = false
     private var isCompilingRule = false
     private var lastRequestedURL: URL?
+    private var lastRemoteURL: URL?
 
     override init() {
         configuration = WKWebViewConfiguration()
@@ -48,8 +50,15 @@ final class WebController: NSObject, ObservableObject {
         }
     }
 
-    var currentPageURL: URL? {
-        webView.url ?? currentURL
+    /// URL to seed a crawl from. After an offline preview the web view shows a
+    /// file:// URL, which the crawler rejects, so fall back to the last real
+    /// http(s) page instead of silently caching 0 pages.
+    var seedURL: URL? {
+        if let url = webView.url, let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            return url
+        }
+        return lastRemoteURL
     }
 
     // MARK: - Navigation
@@ -77,6 +86,12 @@ final class WebController: NSObject, ObservableObject {
     func goBack() {
         if webView.canGoBack {
             webView.goBack()
+        }
+    }
+
+    func goForward() {
+        if webView.canGoForward {
+            webView.goForward()
         }
     }
 
@@ -151,21 +166,52 @@ final class WebController: NSObject, ObservableObject {
 
     private static func cookieHeader(_ cookies: [HTTPCookie], for url: URL) -> String {
         guard let host = url.host?.lowercased() else { return "" }
+        let requestPath = url.path.isEmpty ? "/" : url.path
+        let isSecure = url.scheme?.lowercased() == "https"
+        let now = Date()
         let applicable = cookies.filter { cookie in
             let domain = cookie.domain.lowercased()
+            let domainMatches: Bool
             if domain.hasPrefix(".") {
                 let base = String(domain.dropFirst())
-                return host == base || host.hasSuffix("." + base)
+                domainMatches = host == base || host.hasSuffix("." + base)
+            } else {
+                domainMatches = host == domain || host.hasSuffix("." + domain)
             }
-            return host == domain || host.hasSuffix("." + domain)
+            guard domainMatches else { return false }
+
+            // RFC 6265 path-match: prefix, at a "/" boundary.
+            let cookiePath = cookie.path.isEmpty ? "/" : cookie.path
+            let pathMatches = requestPath == cookiePath
+                || (requestPath.hasPrefix(cookiePath)
+                    && (cookiePath.hasSuffix("/")
+                        || requestPath.dropFirst(cookiePath.count).hasPrefix("/")))
+            guard pathMatches else { return false }
+
+            if cookie.isSecure && !isSecure { return false }
+            if let expires = cookie.expiresDate, expires <= now { return false }
+            return true
         }
         return applicable.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
     }
 
+    /// Writes cookies harvested by the crawler back into WKHTTPCookieStore so
+    /// the web view sees refreshed sessions too. Static so the crawler's
+    /// background workers never touch the SwiftUI state wrapper.
+    static func storeCookies(_ cookies: [HTTPCookie]) {
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        DispatchQueue.main.async {
+            for cookie in cookies {
+                store.setCookie(cookie, completionHandler: nil)
+            }
+        }
+    }
+
     // MARK: - Cache
 
+    /// WKWebView keeps its HTTP cache in WKWebsiteDataStore, not in
+    /// URLCache.shared, so only the WebKit data types are removed here.
     func clearBrowserCache() {
-        URLCache.shared.removeAllCachedResponses()
         let types: Set<String> = [
             WKWebsiteDataTypeDiskCache,
             WKWebsiteDataTypeMemoryCache,
@@ -184,6 +230,9 @@ extension WebController: WKNavigationDelegate {
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         if navigationAction.targetFrame?.isMainFrame != false, let url = navigationAction.request.url {
             lastRequestedURL = url
+            if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                lastRemoteURL = url
+            }
         }
         guard let url = navigationAction.request.url else {
             decisionHandler(.allow)
@@ -206,6 +255,11 @@ extension WebController: WKNavigationDelegate {
         isOffline = false
         currentURL = webView.url
         canGoBack = webView.canGoBack
+        canGoForward = webView.canGoForward
+        if let url = webView.url, let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            lastRemoteURL = url
+        }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {

@@ -8,6 +8,7 @@ struct ContentView: View {
 
     @State private var crawler: SiteCrawler?
     @State private var crawling = false
+    @State private var crawlPending = false
     @State private var autoCrawlStarted = false
     @State private var status = ""
     @State private var showCacheLimit = false
@@ -71,29 +72,45 @@ struct ContentView: View {
     // MARK: - Crawling
 
     private func startCrawl() {
-        if crawling {
+        if crawling || crawlPending {
             status = "Caching already running"
             return
         }
         guard SiteCrawler.hasInternet else {
             status = "No internet connection"
+            autoCrawlStarted = false
             return
         }
-        let startUrl = web.currentPageURL ?? WebController.homeURL
+        // Seed from the last real page: after an offline preview the web view
+        // shows a file:// URL, which the crawler would reject (0 pages).
+        let startUrl = web.seedURL ?? WebController.homeURL
+        // Set synchronously: `crawling` only flips inside the async cookie
+        // callback, so a double tap could otherwise start two crawlers.
+        crawlPending = true
+        // TODO(A11): these closures capture the view's state wrappers; audit
+        // for retain cycles if the crawler can outlive the view.
         web.cookieHeader(for: startUrl) { cookies in
+            crawlPending = false
+            let jar = CookieJar(header: cookies)
             let crawler = SiteCrawler(
                 store: OfflineStore.shared,
                 startUrl: startUrl.absoluteString,
                 userAgent: web.userAgent.isEmpty ? WebController.fallbackUserAgent : web.userAgent,
-                cookieProvider: { _ in cookies },
+                cookieProvider: { _ in jar.header },
                 requireWifi: Settings.wifiOnly
             )
+            crawler.onCookiesReceived = { cookies in
+                jar.update(cookies)
+                WebController.storeCookies(cookies)
+            }
             crawler.onProgress = { cached, queued, paused, note in
                 status = paused ? note : "Caching: \(cached) cached, \(queued) queued"
             }
             crawler.onFinished = { reason, cached in
                 status = "\(reason) - \(cached) pages cached"
                 crawling = false
+                crawlPending = false
+                autoCrawlStarted = false
                 self.crawler = nil
             }
             self.crawler = crawler
@@ -109,6 +126,7 @@ struct ContentView: View {
         // Logged out by the user: the session is gone, so caching makes no sense.
         if absolute.contains("/log_in") || absolute.contains("login.microsoftonline") {
             crawler?.stop()
+            autoCrawlStarted = false
         }
         if !autoCrawlStarted && absolute.contains("user_dashboard") && Settings.autoCrawl {
             autoCrawlStarted = true
@@ -117,9 +135,15 @@ struct ContentView: View {
     }
 
     private func clearCache() {
-        OfflineStore.shared.clear()
-        web.clearBrowserCache()
-        status = "Cache cleared"
+        status = "Clearing cache..."
+        // Deleting thousands of files is slow: keep it off the main thread.
+        DispatchQueue.global(qos: .utility).async {
+            OfflineStore.shared.clear() // also removes preview temp files
+            DispatchQueue.main.async {
+                web.clearBrowserCache()
+                status = "Cache cleared"
+            }
+        }
     }
 }
 
@@ -147,6 +171,7 @@ struct CacheMenu: View {
             Toggle("Cache-first", isOn: $model.cacheFirst)
             Toggle("Data saver", isOn: $model.dataSaver)
             Toggle("Wi-Fi Cache only", isOn: $model.wifiOnly)
+            Toggle("Auto-crawl dashboard", isOn: $model.autoCrawl)
             Menu("What to cache") {
                 ForEach(Settings.cacheItems) { item in
                     Toggle(item.label, isOn: Binding(

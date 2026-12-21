@@ -87,13 +87,41 @@ final class SiteCrawler {
         configuration.timeoutIntervalForResource = 120
         configuration.httpShouldSetCookies = false
         configuration.httpCookieAcceptPolicy = .never
+        // The crawler never reuses HTTP cache entries, so don't write to the
+        // shared URLCache either (WKWebView does not use it anyway).
+        configuration.urlCache = nil
         return URLSession(configuration: configuration)
     }()
 
     private struct PendingItem {
         let url: String
         let priority: Int
-        let seq: Int64
+    }
+
+    /// Minimal FIFO with amortized O(1) dequeue. Swift has no ArrayDeque,
+    /// and `Array.removeFirst()` is O(n), which made take() scan/shrink the
+    /// whole queue on every item.
+    private struct FIFO {
+        private var items: [PendingItem] = []
+        private var head = 0
+
+        var count: Int { items.count - head }
+
+        mutating func append(_ item: PendingItem) {
+            items.append(item)
+        }
+
+        mutating func popFirst() -> PendingItem? {
+            guard head < items.count else { return nil }
+            let item = items[head]
+            head += 1
+            // Reclaim the consumed prefix once it dominates the buffer.
+            if head > 256 && head * 2 >= items.count {
+                items.removeFirst(head)
+                head = 0
+            }
+            return item
+        }
     }
 
     private struct FetchResult {
@@ -112,6 +140,9 @@ final class SiteCrawler {
 
     var onProgress: ((_ cached: Int, _ queued: Int, _ paused: Bool, _ note: String) -> Void)?
     var onFinished: ((_ reason: String, _ cached: Int) -> Void)?
+    /// Cookies parsed from Set-Cookie responses, so the owner can refresh the
+    /// shared CookieJar and WKHTTPCookieStore.
+    var onCookiesReceived: (([HTTPCookie]) -> Void)?
 
     private let store: OfflineStore
     private let startUrl: String
@@ -124,10 +155,12 @@ final class SiteCrawler {
     private let maxSeen: Int
 
     private let condition = NSCondition()
-    private var queue: [PendingItem] = []
+    /// One FIFO per content category (the category value is the priority),
+    /// so the next item is always the oldest entry of the best non-empty
+    /// queue instead of an O(n) scan of one big array.
+    private var queues = [FIFO](repeating: FIFO(), count: 8)
     private var seen: Set<UInt64> = []
     private var completedIds: Set<String> = []
-    private var sequence: Int64 = 0
     private var cached = 0
     private var inFlight = 0
     private var stopReason: String?
@@ -185,10 +218,10 @@ final class SiteCrawler {
     private func finish() {
         condition.lock()
         running = false
-        let queueSize = queue.count
+        let queueSize = queuedCountLocked()
         let seenCount = seen.count
         let total = cached
-        var reason = stopReason ?? (queue.isEmpty ? "Finished" : "Stopped")
+        var reason = stopReason ?? (queueSize == 0 ? "Finished" : "Stopped")
         if stopReason == nil && total >= maxPages {
             reason = "Page limit reached"
         }
@@ -203,17 +236,10 @@ final class SiteCrawler {
         condition.lock()
         defer { condition.unlock() }
         while running {
-            if !queue.isEmpty {
-                var best = 0
-                for i in 1..<queue.count {
-                    let candidate = queue[i]
-                    let current = queue[best]
-                    if candidate.priority < current.priority
-                        || (candidate.priority == current.priority && candidate.seq < current.seq) {
-                        best = i
-                    }
+            for index in queues.indices {
+                if let item = queues[index].popFirst() {
+                    return item
                 }
-                return queue.remove(at: best)
             }
             if inFlight == 0 {
                 return nil
@@ -242,9 +268,24 @@ final class SiteCrawler {
         defer { condition.unlock() }
         if seen.count >= maxSeen || seen.contains(hash) { return }
         seen.insert(hash)
-        sequence += 1
-        queue.append(PendingItem(url: url, priority: categoryLocked(url), seq: sequence))
+        let priority = categoryLocked(url)
+        queues[priority].append(PendingItem(url: url, priority: priority))
         condition.broadcast()
+    }
+
+    /// Puts an already-seen item back in the queue (pause / rate-limit
+    /// retry). `enqueue` cannot be used for this: the URL is already in
+    /// `seen`, so it would be silently dropped.
+    private func requeue(_ item: PendingItem) {
+        condition.lock()
+        queues[min(max(item.priority, 0), queues.count - 1)].append(item)
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// Must be called with the condition lock held.
+    private func queuedCountLocked() -> Int {
+        queues.reduce(0) { $0 + $1.count }
     }
 
     // MARK: - Categories
@@ -349,13 +390,13 @@ final class SiteCrawler {
         }
 
         if requireWifi && !NetworkMonitor.shared.isWifiOrWired {
-            enqueue(item.url)
+            requeue(item)
             report(paused: true, note: "Paused - waiting for Wi-Fi")
             Thread.sleep(forTimeInterval: 5)
             return
         }
         if !NetworkMonitor.shared.isOnline {
-            enqueue(item.url)
+            requeue(item)
             report(paused: true, note: "Paused - waiting for connection")
             Thread.sleep(forTimeInterval: 5)
             return
@@ -372,22 +413,25 @@ final class SiteCrawler {
             return
         }
         if result.rateLimited {
-            enqueue(item.url)
+            requeue(item)
             DebugLog.w("backing off 30s after rate limit")
             Thread.sleep(forTimeInterval: 30)
             return
         }
         if let data = result.data {
-            let text = String(decoding: data, as: UTF8.self)
             if store.put(url: item.url, mime: result.mime, data: data,
                          keepClass: Self.keepClassOf(item.priority)) {
                 condition.lock()
                 cached += 1
                 condition.unlock()
+                // Only markup and CSS are parsed: decoding images, PDFs,
+                // fonts or media to String was pure waste.
                 if Self.isMarkup(result.mime) {
+                    let text = String(decoding: data, as: UTF8.self)
                     learnCompletedCourses(item.url, text)
                     extract(Self.linkPattern, text, item.url)
                 } else if result.mime.contains("css") {
+                    let text = String(decoding: data, as: UTF8.self)
                     extract(Self.cssUrlPattern, text, item.url)
                 }
             }
@@ -413,7 +457,7 @@ final class SiteCrawler {
     private func report(paused: Bool, note: String) {
         condition.lock()
         let total = cached
-        let queued = queue.count
+        let queued = queuedCountLocked()
         condition.unlock()
         let progress = onProgress
         DispatchQueue.main.async {
@@ -436,6 +480,10 @@ final class SiteCrawler {
 
         let box = FetchBox()
         let semaphore = DispatchSemaphore(value: 0)
+        // TODO(A4): URLSession buffers the whole body before the MIME/size
+        // checks below run. A URLSessionDataDelegate could cancel on the
+        // response headers instead of downloading a huge file first; until
+        // then only the post-download checks apply.
         let task = Self.session.dataTask(with: request) { data, response, error in
             box.data = data
             box.response = response
@@ -454,6 +502,11 @@ final class SiteCrawler {
             return result
         }
         guard let http = box.response as? HTTPURLResponse else { return result }
+
+        // Refresh the session cookies from Set-Cookie (also on error
+        // responses: that is where servers rotate session cookies).
+        // URLSession follows redirects itself, so this is the final response.
+        learnCookies(from: http, url: requestUrl)
 
         let finalUrl = http.url?.absoluteString ?? url
         if finalUrl.contains("login.microsoftonline") || finalUrl.contains("/log_in") {
@@ -487,6 +540,23 @@ final class SiteCrawler {
         result.mime = mime
         DebugLog.d("200 \(mime) \(body.count)B \(url)")
         return result
+    }
+
+    /// Parses every Set-Cookie header and hands the cookies to the owner.
+    /// Each header value is parsed on its own: joining repeated Set-Cookie
+    /// fields with commas breaks on the commas inside Expires dates.
+    private func learnCookies(from response: HTTPURLResponse, url: URL) {
+        var cookies: [HTTPCookie] = []
+        for (key, value) in response.allHeaderFields {
+            guard let name = key as? String, name.lowercased() == "set-cookie",
+                  let header = value as? String else { continue }
+            cookies += HTTPCookie.cookies(
+                withResponseHeaderFields: ["Set-Cookie": header], for: url)
+        }
+        guard !cookies.isEmpty else { return }
+        let names = cookies.map { $0.name }.joined(separator: ",")
+        DebugLog.d("cookie update: \(names)")
+        onCookiesReceived?(cookies)
     }
 
     private func shouldCache(_ url: String, _ mime: String) -> Bool {
@@ -525,9 +595,29 @@ final class SiteCrawler {
     }
 
     private static func resolve(_ base: String, _ reference: String) -> String? {
-        let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = unescapeHTML(reference).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let baseUrl = URL(string: base) else { return nil }
         return URL(string: trimmed, relativeTo: baseUrl)?.absoluteURL.absoluteString
+    }
+
+    /// Decodes the basic HTML entities found in href/src attributes.
+    /// `&amp;` is replaced last so `&amp;quot;` decodes once, not twice.
+    private static func unescapeHTML(_ value: String) -> String {
+        guard value.contains("&") else { return value }
+        var text = value
+        let entities: [(String, String)] = [
+            ("&#38;", "&"), ("&#x26;", "&"),
+            ("&#34;", "\""), ("&#x22;", "\""),
+            ("&#39;", "'"), ("&#x27;", "'"),
+            ("&quot;", "\""), ("&apos;", "'"),
+            ("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", " "),
+            ("&amp;", "&")
+        ]
+        for (entity, replacement) in entities {
+            text = text.replacingOccurrences(of: entity, with: replacement,
+                                            options: .caseInsensitive)
+        }
+        return text
     }
 
     // MARK: - URL helpers
@@ -593,4 +683,37 @@ final class SiteCrawler {
 
     static var hasInternet: Bool { NetworkMonitor.shared.isOnline }
     static var hasWifiOrWired: Bool { NetworkMonitor.shared.isWifiOrWired }
+}
+
+// MARK: - Cookie jar
+
+/// Thread-safe Cookie header shared by the crawler's workers: Set-Cookie
+/// responses update it while other workers are reading it.
+final class CookieJar {
+    private let lock = NSLock()
+    private var values: [String: String] = [:]
+
+    init(header: String) {
+        for part in header.split(separator: ";") {
+            let pair = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard pair.count == 2 else { continue }
+            let name = String(pair[0]).trimmingCharacters(in: .whitespaces)
+            let value = String(pair[1]).trimmingCharacters(in: .whitespaces)
+            if !name.isEmpty { values[name] = value }
+        }
+    }
+
+    var header: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return values.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+    }
+
+    func update(_ cookies: [HTTPCookie]) {
+        lock.lock()
+        defer { lock.unlock() }
+        for cookie in cookies {
+            values[cookie.name] = cookie.value
+        }
+    }
 }

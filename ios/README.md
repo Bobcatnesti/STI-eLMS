@@ -4,6 +4,12 @@ SwiftUI + WKWebView wrapper with an offline crawler and cache controls.
 **Cannot be built on Windows** - this needs macOS with Xcode 15+ (and
 XcodeGen, `brew install xcodegen`, to generate the project).
 
+> **Duplicated sources:** `ios/` and `macos/` share five Swift files
+> (`DebugLog`, `NetworkMonitor`, `OfflineStore`, `Settings`, `SiteCrawler`)
+> that are kept byte-for-byte identical - apply every fix to both copies.
+> `ContentView`, `WebView`, `DebugLogView`, the app entry point and the
+> `Info.plist` are platform-specific.
+
 ## Generate and build
 
 ```bash
@@ -16,14 +22,16 @@ Then run on a simulator or device from Xcode (set your signing team first).
 
 ## Behavior
 
-- Persistent `WKWebsiteDataStore.default()`: cookies and local storage survive restarts.
-- 512 MB shared `URLCache` for the HTTP cache.
+- Persistent `WKWebsiteDataStore.default()`: cookies, local storage and
+  WKWebView's HTTP cache (memory + disk) survive restarts. WKWebView does not
+  use `URLCache.shared`; the crawler's `URLSession` bypasses the HTTP cache
+  (`.reloadIgnoringLocalCacheData`).
 - Entra ID redirects stay in the app; other hosts open in Safari.
 - `target="_blank"` links are loaded in the same web view so the session stays in
   one cookie jar.
 - Full-screen web view with a floating menu (top right):
   - Cache site / Stop caching
-  - Cache-first, Data saver, Wi-Fi Cache only
+  - Cache-first, Data saver, Wi-Fi Cache only, Auto-crawl dashboard
   - What to cache (16 toggles)
   - Cache limit slider (100 MB .. 8 GB)
   - Clear cache
@@ -32,17 +40,23 @@ Then run on a simulator or device from Xcode (set your signing team first).
 ## Offline cache
 
 The crawler (`SiteCrawler.swift`) walks the site with the logged-in cookies,
-starting at the current page, and stores pages/assets in
+starting at the current page (or the last real http(s) page when an offline
+preview is showing), and stores pages/assets in
 `Application Support/STIeLMSCache/offline-cache` with a TSV index
 (`url \t file \t mime \t time \t size \t keepClass`) and SHA1 file names - the
 same format as the Android and Windows apps. When the cache exceeds the limit,
 entries with the lowest keep class (finished courses first, then other pages,
 files, calendar, to-do, notifications, messages, enrolled courses) are evicted.
 
-Two workers run normally, one on low-memory devices
+Two workers run normally, one on low-memory iOS devices
 (`ProcessInfo.physicalMemory` <= 3 GB), with a ~750 ms politeness delay per
 worker, 30 s back-off on HTTP 429/503, same-site filtering, FNV-1a URL dedupe
-and completed-course learning from `/user/completed/` pages.
+and completed-course learning from `/user/completed/` pages. Paused or
+rate-limited URLs are requeued instead of being lost to the dedupe set.
+
+`URLSession` buffers a response body before the MIME/size checks run, so a
+huge file is downloaded once before it is discarded (TODO: cancel from a
+streaming delegate on the response headers).
 
 ## Known limitation: offline serving is best-effort
 
@@ -81,7 +95,11 @@ Everything is enabled by default except "Finished course", matching Windows.
   requires `.wifi` or `.wiredEthernet`.
 - The crawler runs while the app is in the foreground; iOS suspends it when the
   app goes to the background.
-- Cookies are snapshotted from `WKHTTPCookieStore` when a crawl starts.
+- Cookies are snapshotted from `WKHTTPCookieStore` when a crawl starts;
+  `Set-Cookie` responses during the crawl update both the crawler's jar and
+  `WKHTTPCookieStore`.
+- Saved debug logs go to the app's Documents folder, which is visible in the
+  Files app (`UIFileSharingEnabled` + `LSSupportsOpeningDocumentsInPlace`).
 
 ## Not verified here
 

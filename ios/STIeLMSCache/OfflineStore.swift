@@ -115,8 +115,7 @@ final class OfflineStore {
         for candidate in candidates {
             guard let mime = mimeOf(candidate), let data = read(candidate) else { continue }
             let ext = Self.extensionFor(mime: mime, url: candidate)
-            let previewDir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("STIeLMSCache-preview", isDirectory: true)
+            let previewDir = Self.previewDirectory
             try? FileManager.default.createDirectory(at: previewDir, withIntermediateDirectories: true)
             let file = previewDir.appendingPathComponent(Self.sha1(candidate)).appendingPathExtension(ext)
             do {
@@ -226,9 +225,21 @@ final class OfflineStore {
                 try? FileManager.default.removeItem(at: file)
             }
         }
+        clearPreviewFiles()
+    }
+
+    /// Deletes the temporary files written for offline previews. Called when
+    /// the cache is cleared and once at launch, so they never pile up.
+    func clearPreviewFiles() {
+        try? FileManager.default.removeItem(at: Self.previewDirectory)
     }
 
     // MARK: - Helpers
+
+    private static var previewDirectory: URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("STIeLMSCache-preview", isDirectory: true)
+    }
 
     private static func sha1(_ text: String) -> String {
         let digest = Insecure.SHA1.hash(data: Data(text.utf8))
