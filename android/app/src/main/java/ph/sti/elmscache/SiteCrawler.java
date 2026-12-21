@@ -84,8 +84,8 @@ class SiteCrawler {
         maxPages = weak ? MAX_PAGES_WEAK : MAX_PAGES_NORMAL;
     }
 
-    /** True only on real Wi-Fi. A phone hotspot is mobile data, so it is excluded. */
-    static boolean isWifi(Context context) {
+    /** True on any Wi-Fi with internet (metered or not). */
+    static boolean isWifiNet(Context context) {
         ConnectivityManager cm =
                 (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
         if (cm == null) {
@@ -102,6 +102,20 @@ class SiteCrawler {
         NetworkInfo info = cm.getActiveNetworkInfo();
         return info != null && info.isConnected()
                 && info.getType() == ConnectivityManager.TYPE_WIFI;
+    }
+
+    /** True only on real, unmetered Wi-Fi. Mobile data and hotspots are excluded. */
+    static boolean isWifi(Context context) {
+        if (!isWifiNet(context)) {
+            return false;
+        }
+        if (Build.VERSION.SDK_INT >= 23) {
+            ConnectivityManager cm =
+                    (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+            NetworkCapabilities caps = cm.getNetworkCapabilities(cm.getActiveNetwork());
+            return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+        }
+        return true;
     }
 
     static boolean isBatteryOk(Context context) {
@@ -144,7 +158,7 @@ class SiteCrawler {
         while (running && !queue.isEmpty() && cached < maxPages) {
             if (!isWifi(context)) {
                 report(cached, queue.size(), true,
-                        "Paused - waiting for Wi-Fi (never uses mobile data)");
+                        "Paused - waiting for unmetered Wi-Fi (never uses mobile data or hotspot)");
                 sleep(PAUSE_POLL_MS);
                 continue;
             }

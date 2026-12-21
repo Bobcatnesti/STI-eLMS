@@ -2,7 +2,11 @@ package ph.sti.elmscache;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.DownloadManager;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -17,6 +21,7 @@ import android.os.Message;
 import android.view.Gravity;
 import android.view.Menu;
 import android.view.MenuItem;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
@@ -59,7 +64,11 @@ public class MainActivity extends Activity {
     private OfflineStore offlineStore;
     private SiteCrawler crawler;
     private boolean autoCrawlStarted;
-    private TextView statusView;
+    private long lastNotifMs;
+    private String lastNotifText;
+    private TextView menuButton;
+    private View edgeHandle;
+    private Runnable fadeMenuButton;
 
     private String pendingDownloadUrl;
     private String pendingDownloadDisposition;
@@ -91,32 +100,102 @@ public class MainActivity extends Activity {
         root.addView(offlineView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Crawler status chip (hidden unless a crawl is running).
-        statusView = new TextView(this);
-        statusView.setTextSize(12);
-        statusView.setTextColor(0xFFFFFFFF);
-        statusView.setBackgroundColor(0xCC263238);
-        int chipPad = dp(8);
-        statusView.setPadding(chipPad, chipPad / 2, chipPad, chipPad / 2);
-        statusView.setVisibility(View.GONE);
-        FrameLayout.LayoutParams statusLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        statusLp.gravity = Gravity.TOP;
-        root.addView(statusView, statusLp);
-
-        // Small floating menu button instead of a full action bar.
-        TextView menuButton = new TextView(this);
+        // Small floating menu button instead of a full action bar:
+        // draggable, snaps to the nearest side, fades when idle, hideable.
+        menuButton = new TextView(this);
         menuButton.setText("\u22ee");
         menuButton.setTextSize(22);
         menuButton.setTextColor(0xFFFFFFFF);
         menuButton.setGravity(Gravity.CENTER);
         menuButton.setBackgroundColor(0xCC263238);
-        int buttonSize = dp(44);
-        FrameLayout.LayoutParams menuLp = new FrameLayout.LayoutParams(buttonSize, buttonSize);
-        menuLp.gravity = Gravity.BOTTOM | Gravity.END;
-        menuLp.setMargins(0, 0, dp(16), dp(16));
+        final int buttonSize = dp(44);
+        final FrameLayout.LayoutParams menuLp = new FrameLayout.LayoutParams(buttonSize, buttonSize);
+        menuLp.gravity = Gravity.TOP | Gravity.START;
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        menuLp.leftMargin = prefs.getInt("menu_x", screenW - buttonSize - dp(16));
+        menuLp.topMargin = prefs.getInt("menu_y", screenH - buttonSize - dp(80));
         menuButton.setOnClickListener(v -> openOptionsMenu());
+        menuButton.setOnTouchListener(new View.OnTouchListener() {
+            float downX;
+            float downY;
+            int startLeft;
+            int startTop;
+            boolean dragging;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) v.getLayoutParams();
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downX = event.getRawX();
+                        downY = event.getRawY();
+                        startLeft = lp.leftMargin;
+                        startTop = lp.topMargin;
+                        dragging = false;
+                        v.setAlpha(1f);
+                        if (fadeMenuButton != null) {
+                            v.removeCallbacks(fadeMenuButton);
+                        }
+                        return true;
+                    case MotionEvent.ACTION_MOVE: {
+                        int dx = (int) (event.getRawX() - downX);
+                        int dy = (int) (event.getRawY() - downY);
+                        if (!dragging && (Math.abs(dx) > dp(6) || Math.abs(dy) > dp(6))) {
+                            dragging = true;
+                        }
+                        if (dragging) {
+                            View parent = (View) v.getParent();
+                            lp.leftMargin = Math.max(0,
+                                    Math.min(startLeft + dx, parent.getWidth() - v.getWidth()));
+                            lp.topMargin = Math.max(0,
+                                    Math.min(startTop + dy, parent.getHeight() - v.getHeight()));
+                            v.setLayoutParams(lp);
+                        }
+                        return true;
+                    }
+                    case MotionEvent.ACTION_UP:
+                        if (!dragging) {
+                            v.performClick();
+                        } else {
+                            View parent = (View) v.getParent();
+                            // Snap to the nearest side edge.
+                            lp.leftMargin = lp.leftMargin + v.getWidth() / 2 < parent.getWidth() / 2
+                                    ? 0 : parent.getWidth() - v.getWidth();
+                            v.setLayoutParams(lp);
+                            prefs.edit().putInt("menu_x", lp.leftMargin)
+                                    .putInt("menu_y", lp.topMargin).apply();
+                            scheduleMenuFade(v);
+                        }
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+        });
         root.addView(menuButton, menuLp);
+
+        fadeMenuButton = () -> menuButton.animate().alpha(0.35f).setDuration(400).start();
+        scheduleMenuFade(menuButton);
+
+        // Thin side handle shown while the menu button is hidden.
+        edgeHandle = new View(this);
+        edgeHandle.setBackgroundColor(0x66263238);
+        FrameLayout.LayoutParams edgeLp = new FrameLayout.LayoutParams(dp(8), dp(64));
+        edgeLp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+        edgeHandle.setOnClickListener(v -> {
+            edgeHandle.setVisibility(View.GONE);
+            menuButton.setVisibility(View.VISIBLE);
+            menuButton.setAlpha(1f);
+            prefs.edit().putBoolean("menu_hidden", false).apply();
+        });
+        root.addView(edgeHandle, edgeLp);
+        if (prefs.getBoolean("menu_hidden", false)) {
+            edgeHandle.setVisibility(View.VISIBLE);
+            menuButton.setVisibility(View.GONE);
+        } else {
+            edgeHandle.setVisibility(View.GONE);
+        }
 
         setContentView(root);
         configureWebView();
@@ -197,7 +276,7 @@ public class MainActivity extends Activity {
                         && SiteCrawler.isWifi(MainActivity.this)
                         && SiteCrawler.isBatteryOk(MainActivity.this)) {
                     autoCrawlStarted = true;
-                    startCrawl();
+                    startCrawl(false);
                 }
             }
 
@@ -419,6 +498,14 @@ public class MainActivity extends Activity {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
+    private void scheduleMenuFade(View button) {
+        if (fadeMenuButton == null) {
+            return;
+        }
+        button.removeCallbacks(fadeMenuButton);
+        button.postDelayed(fadeMenuButton, 4000);
+    }
+
     private boolean isOnline() {
         ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
         NetworkInfo info = cm.getActiveNetworkInfo();
@@ -441,13 +528,13 @@ public class MainActivity extends Activity {
         open.setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER);
 
         menu.add(Menu.NONE, 3, 2, "Cache-first mode").setCheckable(true);
-        menu.add(Menu.NONE, 4, 3, "Data saver (block images)").setCheckable(true);
+        menu.add(Menu.NONE, 4, 3, "Data saver").setCheckable(true);
         menu.add(Menu.NONE, 5, 4, "Clear cache");
-        menu.add(Menu.NONE, 6, 5, "Log out");
         menu.add(Menu.NONE, 7, 6, "Cache site (Wi-Fi only)");
         menu.add(Menu.NONE, 8, 7, "Stop caching");
         menu.add(Menu.NONE, 9, 8, "Clear offline cache");
         menu.add(Menu.NONE, 10, 9, "Auto-crawl on Wi-Fi").setCheckable(true);
+        menu.add(Menu.NONE, 11, 10, "Hide menu button");
         return true;
     }
 
@@ -491,6 +578,8 @@ public class MainActivity extends Activity {
                 prefs.edit().putBoolean("block_images", value).apply();
                 item.setChecked(value);
                 applyPrefs();
+                Toast.makeText(this, value ? "Data saver on - images blocked" : "Data saver off",
+                        Toast.LENGTH_SHORT).show();
                 webView.reload();
                 return true;
             }
@@ -498,16 +587,8 @@ public class MainActivity extends Activity {
                 webView.clearCache(true);
                 Toast.makeText(this, "Cache cleared", Toast.LENGTH_SHORT).show();
                 return true;
-            case 6:
-                CookieManager.getInstance().removeAllCookies(null);
-                CookieManager.getInstance().flush();
-                WebStorage.getInstance().deleteAllData();
-                webView.clearHistory();
-                webView.loadUrl(HOME_URL);
-                Toast.makeText(this, "Logged out", Toast.LENGTH_SHORT).show();
-                return true;
             case 7:
-                startCrawl();
+                startCrawl(true);
                 return true;
             case 8:
                 if (crawler != null) {
@@ -525,41 +606,126 @@ public class MainActivity extends Activity {
                 Toast.makeText(this, value ? "Auto-crawl on Wi-Fi enabled" : "Auto-crawl disabled", Toast.LENGTH_SHORT).show();
                 return true;
             }
+            case 11:
+                prefs.edit().putBoolean("menu_hidden", true).apply();
+                menuButton.setVisibility(View.GONE);
+                edgeHandle.setVisibility(View.VISIBLE);
+                Toast.makeText(this, "Menu hidden - tap the side handle to bring it back",
+                        Toast.LENGTH_SHORT).show();
+                return true;
             default:
                 return super.onOptionsItemSelected(item);
         }
     }
 
-    private void startCrawl() {
+    private static final String CHANNEL_ID = "crawl";
+    private static final int NOTIF_ID = 1001;
+    private static final int REQ_NOTIF = 43;
+
+    private void startCrawl(boolean manual) {
         if (crawler != null && crawler.isRunning()) {
             Toast.makeText(this, "Caching is already running", Toast.LENGTH_SHORT).show();
             return;
         }
-        if (!SiteCrawler.isWifi(this)) {
-            Toast.makeText(this, "Connect to Wi-Fi first - caching never runs on mobile data or hotspot",
+        if (!SiteCrawler.isWifiNet(this)) {
+            Toast.makeText(this, "Connect to Wi-Fi first - caching never runs on mobile data",
                     Toast.LENGTH_LONG).show();
             return;
         }
+        if (!SiteCrawler.isWifi(this)) {
+            // Metered Wi-Fi (hotspot / limited data): only with explicit consent.
+            if (!manual) {
+                return;
+            }
+            new AlertDialog.Builder(this)
+                    .setTitle("Metered Wi-Fi")
+                    .setMessage("This Wi-Fi looks metered (hotspot or limited data). Cache the site anyway?")
+                    .setPositiveButton("Cache anyway", (dialog, which) -> beginCrawl())
+                    .setNegativeButton("Cancel", null)
+                    .show();
+            return;
+        }
+        beginCrawl();
+    }
+
+    private void beginCrawl() {
+        requestNotificationPermissionIfNeeded();
         String startUrl = webView.getUrl() != null ? webView.getUrl() : HOME_URL;
         crawler = new SiteCrawler(this, offlineStore, startUrl,
                 webView.getSettings().getUserAgentString(), new SiteCrawler.Listener() {
             @Override
             public void onProgress(int cached, int queued, boolean paused, String note) {
-                statusView.setVisibility(View.VISIBLE);
-                statusView.setText(paused
-                        ? note
-                        : "Caching: " + cached + " cached, " + queued + " queued");
+                updateCrawlNotification(cached, queued, paused, note);
             }
 
             @Override
             public void onFinished(String reason, int cached) {
-                statusView.setVisibility(View.GONE);
-                Toast.makeText(MainActivity.this,
-                        reason + " - " + cached + " pages cached", Toast.LENGTH_LONG).show();
+                finishCrawlNotification(reason, cached);
             }
         });
         crawler.start();
         Toast.makeText(this, "Caching site - Wi-Fi only", Toast.LENGTH_SHORT).show();
+    }
+
+    private void ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+                NotificationChannel channel = new NotificationChannel(CHANNEL_ID,
+                        "Offline caching", NotificationManager.IMPORTANCE_LOW);
+                channel.setDescription("Progress of the offline site crawler");
+                nm.createNotificationChannel(channel);
+            }
+        }
+    }
+
+    private boolean canPostNotifications() {
+        return Build.VERSION.SDK_INT < 33
+                || checkCallingOrSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void requestNotificationPermissionIfNeeded() {
+        if (!canPostNotifications()) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
+        }
+    }
+
+    private void updateCrawlNotification(int cached, int queued, boolean paused, String note) {
+        if (!canPostNotifications()) {
+            return;
+        }
+        String text = paused ? note : cached + " cached, " + queued + " queued";
+        long now = System.currentTimeMillis();
+        // Throttle: weak hardware shouldn't rebuild the notification per page.
+        if (text.equals(lastNotifText) || now - lastNotifMs < 1500) {
+            return;
+        }
+        lastNotifMs = now;
+        lastNotifText = text;
+
+        ensureNotificationChannel();
+        Notification.Builder builder;
+        if (Build.VERSION.SDK_INT >= 26) {
+            builder = new Notification.Builder(this, CHANNEL_ID);
+        } else {
+            builder = new Notification.Builder(this);
+        }
+        builder.setSmallIcon(android.R.drawable.stat_sys_download)
+                .setContentTitle(paused ? "Caching paused" : "Caching STI eLMS")
+                .setContentText(text)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setProgress(0, 0, true);
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        nm.notify(NOTIF_ID, builder.build());
+    }
+
+    private void finishCrawlNotification(String reason, int cached) {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        nm.cancel(NOTIF_ID);
+        lastNotifText = null;
+        Toast.makeText(this, reason + " - " + cached + " pages cached", Toast.LENGTH_LONG).show();
     }
 
     @Override
