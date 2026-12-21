@@ -59,6 +59,7 @@ public class MainActivity extends Activity {
     private OfflineStore offlineStore;
     private SiteCrawler crawler;
     private boolean autoCrawlStarted;
+    private TextView statusView;
 
     private String pendingDownloadUrl;
     private String pendingDownloadDisposition;
@@ -89,6 +90,33 @@ public class MainActivity extends Activity {
         offlineView.setVisibility(View.GONE);
         root.addView(offlineView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Crawler status chip (hidden unless a crawl is running).
+        statusView = new TextView(this);
+        statusView.setTextSize(12);
+        statusView.setTextColor(0xFFFFFFFF);
+        statusView.setBackgroundColor(0xCC263238);
+        int chipPad = dp(8);
+        statusView.setPadding(chipPad, chipPad / 2, chipPad, chipPad / 2);
+        statusView.setVisibility(View.GONE);
+        FrameLayout.LayoutParams statusLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        statusLp.gravity = Gravity.TOP;
+        root.addView(statusView, statusLp);
+
+        // Small floating menu button instead of a full action bar.
+        TextView menuButton = new TextView(this);
+        menuButton.setText("\u22ee");
+        menuButton.setTextSize(22);
+        menuButton.setTextColor(0xFFFFFFFF);
+        menuButton.setGravity(Gravity.CENTER);
+        menuButton.setBackgroundColor(0xCC263238);
+        int buttonSize = dp(44);
+        FrameLayout.LayoutParams menuLp = new FrameLayout.LayoutParams(buttonSize, buttonSize);
+        menuLp.gravity = Gravity.BOTTOM | Gravity.END;
+        menuLp.setMargins(0, 0, dp(16), dp(16));
+        menuButton.setOnClickListener(v -> openOptionsMenu());
+        root.addView(menuButton, menuLp);
 
         setContentView(root);
         configureWebView();
@@ -387,6 +415,10 @@ public class MainActivity extends Activity {
         return layout;
     }
 
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
     private boolean isOnline() {
         ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
         NetworkInfo info = cm.getActiveNetworkInfo();
@@ -513,18 +545,15 @@ public class MainActivity extends Activity {
                 webView.getSettings().getUserAgentString(), new SiteCrawler.Listener() {
             @Override
             public void onProgress(int cached, int queued, boolean paused, String note) {
-                if (getActionBar() != null) {
-                    getActionBar().setSubtitle(paused
-                            ? note
-                            : "Caching: " + cached + " cached, " + queued + " queued");
-                }
+                statusView.setVisibility(View.VISIBLE);
+                statusView.setText(paused
+                        ? note
+                        : "Caching: " + cached + " cached, " + queued + " queued");
             }
 
             @Override
             public void onFinished(String reason, int cached) {
-                if (getActionBar() != null) {
-                    getActionBar().setSubtitle(null);
-                }
+                statusView.setVisibility(View.GONE);
                 Toast.makeText(MainActivity.this,
                         reason + " - " + cached + " pages cached", Toast.LENGTH_LONG).show();
             }
