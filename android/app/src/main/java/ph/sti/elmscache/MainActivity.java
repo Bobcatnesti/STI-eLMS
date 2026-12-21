@@ -773,9 +773,23 @@ public class MainActivity extends Activity {
 
     private void finishCrawlNotification(String reason, int cached) {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        nm.cancel(NOTIF_ID);
-        lastNotifText = null;
         String pages = cached + (cached == 1 ? " page cached" : " pages cached");
+        if (canPostNotifications()) {
+            ensureNotificationChannel();
+            Notification.Builder builder;
+            if (Build.VERSION.SDK_INT >= 26) {
+                builder = new Notification.Builder(this, CHANNEL_ID);
+            } else {
+                builder = new Notification.Builder(this);
+            }
+            builder.setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle("Caching finished")
+                    .setContentText(reason + " - " + pages)
+                    .setAutoCancel(true)
+                    .setOnlyAlertOnce(true);
+            nm.notify(NOTIF_ID, builder.build());
+        }
+        lastNotifText = null;
         Toast.makeText(this, reason + " - " + pages, Toast.LENGTH_LONG).show();
     }
 
