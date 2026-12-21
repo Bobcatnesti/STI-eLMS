@@ -11,6 +11,7 @@ struct STIeLMSCacheApp: App {
             diskCapacity: 512 * 1024 * 1024,
             diskPath: "sti-elms-cache"
         )
+        DebugLog.enabled = Settings.debugEnabled
     }
 
     var body: some Scene {

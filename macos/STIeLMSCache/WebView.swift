@@ -1,0 +1,286 @@
+import SwiftUI
+import WebKit
+import AppKit
+
+/// Owns the WKWebView so the SwiftUI layer (and the menu) can drive it.
+final class WebController: NSObject, ObservableObject {
+    static let homeURL = URL(string: "https://elms.sti.edu/")!
+    static let fallbackUserAgent =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 12_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.0 Safari/605.1.15"
+
+    let webView: WKWebView
+
+    @Published var currentURL: URL?
+    @Published var isOffline = false
+    @Published var canGoBack = false
+
+    private(set) var userAgent = ""
+
+    private let configuration: WKWebViewConfiguration
+    private var cacheFirst = Settings.cacheFirst
+    private var dataSaver = Settings.dataSaver
+    private var imageBlockRule: WKContentRuleList?
+    private var ruleAttached = false
+    private var isCompilingRule = false
+    private var lastRequestedURL: URL?
+
+    override init() {
+        configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .default() // persistent cookies/storage
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+        configuration.defaultWebpagePreferences.preferredContentMode = .desktop
+        webView = WKWebView(frame: .zero, configuration: configuration)
+        super.init()
+
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.allowsMagnification = true
+        webView.load(request(for: Self.homeURL))
+
+        // The crawler sends the same UA as the web view.
+        webView.evaluateJavaScript("navigator.userAgent") { [weak self] value, _ in
+            if let agent = value as? String {
+                self?.userAgent = agent
+            }
+        }
+        if dataSaver {
+            applyDataSaver()
+        }
+    }
+
+    var currentPageURL: URL? {
+        webView.url ?? currentURL
+    }
+
+    // MARK: - Navigation
+
+    func request(for url: URL) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.cachePolicy = cacheFirst ? .returnCacheDataElseLoad : .useProtocolCachePolicy
+        return request
+    }
+
+    func reload() {
+        isOffline = false
+        if webView.url != nil {
+            webView.reload()
+        } else {
+            webView.load(request(for: Self.homeURL))
+        }
+    }
+
+    func goHome() {
+        isOffline = false
+        webView.load(request(for: Self.homeURL))
+    }
+
+    func goBack() {
+        if webView.canGoBack {
+            webView.goBack()
+        }
+    }
+
+    // MARK: - Settings
+
+    func setCacheFirst(_ value: Bool) {
+        guard cacheFirst != value else { return }
+        cacheFirst = value
+        Settings.cacheFirst = value
+        if let url = webView.url, url.scheme == "http" || url.scheme == "https" {
+            webView.load(request(for: url))
+        }
+    }
+
+    func setDataSaver(_ value: Bool) {
+        guard dataSaver != value else { return }
+        dataSaver = value
+        Settings.dataSaver = value
+        applyDataSaver()
+        webView.reload()
+    }
+
+    /// Data saver blocks images with a content rule list (the only public
+    /// WKWebView hook for this).
+    private func applyDataSaver() {
+        let controller = configuration.userContentController
+        if dataSaver {
+            if ruleAttached { return }
+            if let rule = imageBlockRule {
+                controller.add(rule)
+                ruleAttached = true
+            } else if !isCompilingRule {
+                isCompilingRule = true
+                let json = "[{\"trigger\":{\"url-filter\":\".*\",\"resource-type\":[\"image\"]},\"action\":{\"type\":\"block\"}}]"
+                WKContentRuleListStore.default().compileContentRuleList(
+                    forIdentifier: "data-saver-images",
+                    encodedContentRuleList: json
+                ) { [weak self] list, error in
+                    DispatchQueue.main.async {
+                        guard let self = self else { return }
+                        self.isCompilingRule = false
+                        if let list = list {
+                            self.imageBlockRule = list
+                            if self.dataSaver && !self.ruleAttached {
+                                self.configuration.userContentController.add(list)
+                                self.ruleAttached = true
+                                self.webView.reload()
+                            }
+                        } else if let error = error {
+                            DebugLog.w("data saver rule failed: \(error.localizedDescription)")
+                        }
+                    }
+                }
+            }
+        } else if ruleAttached, let rule = imageBlockRule {
+            controller.remove(rule)
+            ruleAttached = false
+        }
+    }
+
+    // MARK: - Cookies
+
+    /// Builds the Cookie header for the crawler from WKHTTPCookieStore.
+    func cookieHeader(for url: URL, completion: @escaping (String) -> Void) {
+        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
+            let header = Self.cookieHeader(cookies, for: url)
+            DispatchQueue.main.async {
+                completion(header)
+            }
+        }
+    }
+
+    private static func cookieHeader(_ cookies: [HTTPCookie], for url: URL) -> String {
+        guard let host = url.host?.lowercased() else { return "" }
+        let applicable = cookies.filter { cookie in
+            let domain = cookie.domain.lowercased()
+            if domain.hasPrefix(".") {
+                let base = String(domain.dropFirst())
+                return host == base || host.hasSuffix("." + base)
+            }
+            return host == domain || host.hasSuffix("." + domain)
+        }
+        return applicable.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+    }
+
+    // MARK: - Cache
+
+    func clearBrowserCache() {
+        URLCache.shared.removeAllCachedResponses()
+        let types: Set<String> = [
+            WKWebsiteDataTypeDiskCache,
+            WKWebsiteDataTypeMemoryCache,
+            WKWebsiteDataTypeOfflineWebApplicationCache
+        ]
+        WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: .distantPast) { [weak self] in
+            DispatchQueue.main.async {
+                self?.webView.reload()
+            }
+        }
+    }
+}
+
+extension WebController: WKNavigationDelegate {
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if navigationAction.targetFrame?.isMainFrame != false, let url = navigationAction.request.url {
+            lastRequestedURL = url
+        }
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+        // Locally previewed offline pages.
+        if url.isFileURL {
+            decisionHandler(.allow)
+            return
+        }
+        if !Self.isInternal(url) {
+            NSWorkspace.shared.open(url)
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        isOffline = false
+        currentURL = webView.url
+        canGoBack = webView.canGoBack
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        handleFailure(error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+                 withError error: Error) {
+        handleFailure(error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        webView.reload()
+    }
+
+    /// Best-effort offline serving: WKWebView cannot intercept https
+    /// subresources, but a fully cached page can be shown from disk.
+    private func handleFailure(_ error: Error) {
+        let nsError = error as NSError
+        guard nsError.domain == NSURLErrorDomain, nsError.code != NSURLErrorCancelled else { return }
+        guard let url = lastRequestedURL ?? webView.url,
+              let scheme = url.scheme, scheme == "http" || scheme == "https" else { return }
+        currentURL = url
+        let offlineCodes = [
+            NSURLErrorNotConnectedToInternet,
+            NSURLErrorNetworkConnectionLost,
+            NSURLErrorCannotFindHost,
+            NSURLErrorCannotConnectToHost,
+            NSURLErrorTimedOut
+        ]
+        if (cacheFirst || !NetworkMonitor.shared.isOnline || offlineCodes.contains(nsError.code)),
+           let preview = OfflineStore.shared.previewFileURL(for: url.absoluteString) {
+            DebugLog.d("offline fallback: \(url.absoluteString)")
+            webView.loadFileURL(preview, allowingReadAccessTo: preview.deletingLastPathComponent())
+        } else {
+            isOffline = true
+        }
+    }
+
+    static func isInternal(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return false
+        }
+        guard let host = url.host?.lowercased() else { return true }
+        return internalHostSuffixes.contains { suffix in
+            host == suffix || host.hasSuffix("." + suffix)
+        }
+    }
+
+    private static let internalHostSuffixes = [
+        "sti.edu", "neolms.com",
+        "microsoftonline.com", "microsoftonline-p.com", "microsoft.com",
+        "live.com", "office.com", "msauth.net", "msftauth.net", "windows.net"
+    ]
+}
+
+extension WebController: WKUIDelegate {
+    // target="_blank" links (e.g. parts of the Microsoft login) load in the
+    // same web view so the session stays in one cookie jar.
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction,
+                 windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            webView.load(URLRequest(url: url))
+        }
+        return nil
+    }
+}
+
+struct WebView: NSViewRepresentable {
+    @ObservedObject var controller: WebController
+
+    func makeNSView(context: Context) -> WKWebView {
+        controller.webView
+    }
+
+    func updateNSView(_ nsView: WKWebView, context: Context) {}
+}
