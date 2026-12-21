@@ -60,9 +60,9 @@ class SiteCrawler {
 
     private static final long DELAY_NORMAL_MS = 250;
     private static final long DELAY_WEAK_MS = 750;
-    private static final int MAX_PAGES_NORMAL = 2000;
-    private static final int MAX_PAGES_WEAK = 800;
-    private static final int MAX_SEEN = 20000;
+    private static final int MAX_PAGES_NORMAL = 20000;
+    private static final int MAX_PAGES_WEAK = 4000;
+    private static final int MAX_SEEN = 100000;
     private static final long PAUSE_POLL_MS = 5000;
     private static final int MIN_BATTERY = 15;
 
