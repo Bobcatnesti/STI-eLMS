@@ -256,6 +256,16 @@ class OfflineStore {
         }
     }
 
+    /** Lowers the priority of every entry, e.g. when another account logs in. */
+    synchronized void demoteAll(int keepClass) {
+        ensureLoaded();
+        for (Map.Entry<String, Entry> item : index.entrySet()) {
+            Entry old = item.getValue();
+            item.setValue(new Entry(old.file, old.mime, old.time, old.size, keepClass));
+        }
+        compactIndex();
+    }
+
     synchronized void clear() {
         ensureLoaded();
         index.clear();

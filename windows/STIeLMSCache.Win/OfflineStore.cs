@@ -300,6 +300,28 @@ internal sealed class OfflineStore
         }
     }
 
+    /// <summary>Lowers the priority of every entry, e.g. when another account logs in.</summary>
+    public void DemoteAll(int keepClass)
+    {
+        EnsureLoaded();
+        lock (_lock)
+        {
+            foreach (string key in _index.Keys.ToList())
+            {
+                OfflineEntry old = _index[key];
+                _index[key] = new OfflineEntry
+                {
+                    File = old.File,
+                    Mime = old.Mime,
+                    Time = old.Time,
+                    Size = old.Size,
+                    KeepClass = keepClass
+                };
+            }
+            CompactIndex();
+        }
+    }
+
     public void Clear()
     {
         EnsureLoaded();

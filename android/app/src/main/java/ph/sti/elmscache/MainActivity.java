@@ -294,9 +294,12 @@ public class MainActivity extends Activity {
                                 }
                                 String last = prefs.getString("last_user_id", "");
                                 if (!last.isEmpty() && !last.equals(id)) {
-                                    offlineStore.clear();
+                                    // Override instead of delete: the old user's
+                                    // entries drop to lowest priority and are
+                                    // replaced as the new user caches.
+                                    offlineStore.demoteAll(-1);
                                     Toast.makeText(MainActivity.this,
-                                            "Different account - offline cache cleared",
+                                            "New account - old cached pages will be replaced",
                                             Toast.LENGTH_LONG).show();
                                 }
                                 prefs.edit().putString("last_user_id", id).apply();

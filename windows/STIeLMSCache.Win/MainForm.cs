@@ -429,8 +429,10 @@ public sealed class MainForm : Form
                 string last = AppSettings.GetString("last_user_id", "");
                 if (last.Length > 0 && last != id)
                 {
-                    OfflineStore.Instance.Clear();
-                    DebugLog.W("different account - offline cache cleared");
+                    // Override instead of delete: the old user's entries drop to
+                    // lowest priority and are replaced as the new user caches.
+                    OfflineStore.Instance.DemoteAll(-1);
+                    DebugLog.W("new account - old cached pages demoted");
                 }
                 AppSettings.SetString("last_user_id", id);
             }
