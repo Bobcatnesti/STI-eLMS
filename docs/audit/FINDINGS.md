@@ -50,6 +50,29 @@ store lookups).
 | D15, D17 | CI | Cosmetic |
 | D26 | docs | External site behavior |
 
+## Cycle 2 - Android re-audit (after the fixes)
+
+New findings from re-inspecting the fixed code (R-01..R-13 in the agent
+report):
+
+| ID | Sev | Finding | Status |
+| --- | --- | --- | --- |
+| R-01 | Med | `queue.removeIf` is API 24 - crash on Android 5-6 | FIXED (iterator loop) |
+| R-02 | Med | `List#sort` is API 24 - crash on Android 5-6 during eviction | FIXED (`Collections.sort`) |
+| R-03 | Med | A stale `onFinished` can orphan a newly started crawl | OPEN |
+| R-04 | Med | Cookie-on-redirect leak only partially closed | OPEN |
+| R-05 | Med | Markup/CSS still buffered in memory | OPEN (accepted) |
+| R-06 | Low | Store index load still on the main thread in some paths | OPEN |
+| R-07 | Low | Prune is O(k*n) on the UI thread | OPEN |
+| R-08..R-13 | Low/Info | Popup tracking, putStream atomicity, orphan sweep, redirect alias, duplicate finish notification, volatile reads | OPEN |
+
+Dynamic re-verification: 13/13 executed tests PASS (builds, 3 cold
+launches 581-631 ms, menu, debug dialog, session-expiry self-stop,
+injected-seed progress notification with ETA/storage, stop, memory-pause
+timeout, store integrity 1675 entries with 0 orphans, manifest flags,
+final login-gate build). BLOCKED without credentials or an API 21 device:
+login/Entra popup/account switch, redirect leak, API 21 runtime.
+
 ## Cross-platform issue families
 
 | Family | IDs | Status |
