@@ -82,7 +82,8 @@ class OfflineStore {
     // Read outside the lock (bytes(), limitBytes()), written under it.
     private volatile long totalSize;
     private volatile long maxTotalBytes;
-    private boolean loaded;
+    // Volatile: read on every WebView request without taking the lock.
+    private volatile boolean loaded;
 
     private static OfflineStore instance;
 
@@ -123,10 +124,17 @@ class OfflineStore {
     }
 
     /** Parses the index on first use instead of on the main thread at startup. */
-    private synchronized void ensureLoaded() {
-        if (!loaded) {
-            load();
-            loaded = true;
+    private void ensureLoaded() {
+        // Double-checked on a volatile flag: after the first parse, WebView
+        // reads never wait on the lock a crawler worker holds while storing.
+        if (loaded) {
+            return;
+        }
+        synchronized (this) {
+            if (!loaded) {
+                load();
+                loaded = true;
+            }
         }
     }
 
@@ -153,10 +161,15 @@ class OfflineStore {
     }
 
     private synchronized void load() {
-        if (!indexPath.isFile()) {
+        // A compaction interrupted between deleting and renaming (a filesystem
+        // where renameTo refuses an existing target) leaves the new index as
+        // .tmp: read it instead of losing everything.
+        File tmpIndex = new File(dir, indexPath.getName() + ".tmp");
+        File source = indexPath.isFile() ? indexPath : tmpIndex;
+        if (!source.isFile()) {
             return;
         }
-        try (BufferedReader reader = new BufferedReader(new FileReader(indexPath))) {
+        try (BufferedReader reader = new BufferedReader(new FileReader(source))) {
             String line;
             while ((line = reader.readLine()) != null) {
                 String[] parts = line.split("\t");
@@ -178,16 +191,35 @@ class OfflineStore {
             }
         } catch (IOException ignored) {
         }
+        File[] files = dir.listFiles();
+        Set<String> present = new HashSet<>();
+        if (files != null) {
+            for (File file : files) {
+                if (file.isFile()) {
+                    present.add(file.getName());
+                }
+            }
+        }
+        // Drop entries whose payload vanished (interrupted clear or eviction):
+        // the index is not the only truth, the file has to exist too.
+        Iterator<Map.Entry<String, Entry>> it = index.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, Entry> item = it.next();
+            if (!present.contains(item.getValue().file)) {
+                it.remove();
+                totalSize -= item.getValue().size;
+            }
+        }
         // Drop files left behind by a crash between writing the data file and
         // its index line (or by an interrupted eviction): the index is truth.
         Set<String> referenced = new HashSet<>();
         for (Entry entry : index.values()) {
             referenced.add(entry.file);
         }
-        File[] files = dir.listFiles();
         if (files != null) {
             for (File file : files) {
                 if (file.isFile() && !file.getName().equals(indexPath.getName())
+                        && !file.getName().equals(tmpIndex.getName())
                         && !referenced.contains(file.getName())) {
                     //noinspection ResultOfMethodCallIgnored
                     file.delete();
@@ -230,7 +262,7 @@ class OfflineStore {
             boolean textual = mime.startsWith("text/") || mime.contains("json")
                     || mime.contains("javascript") || mime.contains("xml");
             return new WebResourceResponse(entry.mime, textual ? "UTF-8" : null, in);
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             return null;
         }
     }
@@ -253,10 +285,14 @@ class OfflineStore {
                 default:
                     return in;
             }
-        } catch (IOException e) {
-            // Corrupt header: don't leak the file handle.
+        } catch (IOException | RuntimeException e) {
+            // Corrupt header: don't leak the file handle. zstd-jni throws
+            // runtime exceptions for some corrupt frames.
             in.close();
-            throw e;
+            if (e instanceof IOException) {
+                throw (IOException) e;
+            }
+            throw new IOException(e);
         }
     }
 
@@ -289,7 +325,7 @@ class OfflineStore {
                 }
                 return out.toByteArray();
             }
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             return null;
         }
     }
@@ -338,13 +374,15 @@ class OfflineStore {
     }
 
     /** @return true when the response was stored. */
-    synchronized boolean put(String url, String mime, byte[] data, int keepClass) {
+    boolean put(String url, String mime, byte[] data, int keepClass) {
         ensureLoaded();
         if (data.length > maxTotalBytes) {
             return false;
         }
         // Textual payloads go through zstd+dictionary; keep the raw bytes when
-        // compression does not actually shrink them.
+        // compression does not actually shrink them. Compression is the
+        // expensive part and runs outside the lock: a 32 MB page must not
+        // stall every WebView read while a crawl worker compresses it.
         int encoding = ENC_RAW;
         byte[] stored = data;
         if (isTextualMime(mime)) {
@@ -354,28 +392,32 @@ class OfflineStore {
                 encoding = ENC_ZSTD;
             }
         }
-        // Files are named by content, so identical payloads share one file.
-        String name = sha1(stored);
-        if (!writeFileAtomic(new File(dir, name), stored)) {
-            return false;
-        }
-        Entry old = index.put(url,
-                new Entry(name, mime, System.currentTimeMillis(), stored.length, keepClass, encoding));
-        if (old != null) {
-            totalSize -= old.size;
-            if (!old.file.equals(name)) {
-                deleteIfUnreferenced(old.file);
+        synchronized (this) {
+            // Files are named by content, so identical payloads share one file.
+            // The write stays under the lock so an eviction cannot delete the
+            // file between the write and the index line that references it.
+            String name = sha1(stored);
+            if (!writeFileAtomic(new File(dir, name), stored)) {
+                return false;
             }
+            Entry old = index.put(url,
+                    new Entry(name, mime, System.currentTimeMillis(), stored.length, keepClass, encoding));
+            if (old != null) {
+                totalSize -= old.size;
+                if (!old.file.equals(name)) {
+                    deleteIfUnreferenced(old.file);
+                }
+            }
+            totalSize += stored.length;
+            boolean evicted = evictIfNeeded(evictionTarget());
+            appendIndex(url);
+            if (evicted) {
+                compactIndex();
+            } else {
+                compactIndexIfBloated();
+            }
+            return true;
         }
-        totalSize += stored.length;
-        boolean evicted = evictIfNeeded(evictionTarget());
-        appendIndex(url);
-        if (evicted) {
-            compactIndex();
-        } else {
-            compactIndexIfBloated();
-        }
-        return true;
     }
 
     /**
@@ -572,11 +614,29 @@ class OfflineStore {
     }
 
     private synchronized void compactIndex() {
-        try (PrintWriter writer = new PrintWriter(indexPath)) {
+        File temp = new File(dir, indexPath.getName() + ".tmp");
+        try (PrintWriter writer = new PrintWriter(temp)) {
             for (Map.Entry<String, Entry> item : index.entrySet()) {
                 writer.println(indexLine(item.getKey(), item.getValue()));
             }
-        } catch (IOException ignored) {
+            if (writer.checkError()) {
+                // Keep the old index; the next compaction retries.
+                return;
+            }
+        } catch (IOException e) {
+            DebugLog.w("index compaction failed: " + e);
+            return;
+        }
+        // Replace atomically: a crash mid-rewrite must never leave a truncated
+        // index (load() would then delete every payload as unreferenced).
+        // renameTo replaces the target atomically on Android; where it refuses
+        // an existing target, retry after deleting it (load() recovers the .tmp).
+        if (!temp.renameTo(indexPath)) {
+            //noinspection ResultOfMethodCallIgnored
+            indexPath.delete();
+            if (!temp.renameTo(indexPath)) {
+                DebugLog.w("index compaction: rename failed, kept .tmp");
+            }
         }
     }
 

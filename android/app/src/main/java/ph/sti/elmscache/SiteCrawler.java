@@ -330,7 +330,8 @@ class SiteCrawler {
 
     private void run() {
         final BlockingQueue<Task> queue = new PriorityBlockingQueue<>();
-        queueRef = queue;        final Set<Long> seen = Collections.synchronizedSet(new HashSet<>());
+        queueRef = queue;
+        final Set<Long> seen = Collections.synchronizedSet(new HashSet<>());
         final AtomicInteger cached = new AtomicInteger();
         final AtomicInteger inFlight = new AtomicInteger();
         final AtomicInteger processed = new AtomicInteger();

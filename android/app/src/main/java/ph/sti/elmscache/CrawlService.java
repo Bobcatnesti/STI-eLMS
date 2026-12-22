@@ -40,7 +40,9 @@ public class CrawlService extends Service {
     private boolean finished;
 
     static boolean isRunning() {
-        return crawler != null && crawler.isRunning();
+        // One read: the main thread can clear the field between two reads.
+        SiteCrawler current = crawler;
+        return current != null && current.isRunning();
     }
 
     /** @return false when the system refused to start the service. */
@@ -66,22 +68,26 @@ public class CrawlService extends Service {
     }
 
     static void stop() {
-        if (crawler != null) {
-            crawler.stop();
+        SiteCrawler current = crawler;
+        if (current != null) {
+            current.stop();
         }
     }
 
     /** Re-filters the crawl queue after a "What to cache" toggle changed. */
     static void pruneQueue() {
-        if (crawler != null) {
-            crawler.pruneQueue();
+        // Runs on a worker thread while the main thread may clear the field.
+        SiteCrawler current = crawler;
+        if (current != null) {
+            current.pruneQueue();
         }
     }
 
     /** Crawl slower while the app is not on screen (battery). */
     static void setAppVisible(boolean visible) {
-        if (crawler != null) {
-            crawler.setBackground(!visible);
+        SiteCrawler current = crawler;
+        if (current != null) {
+            current.setBackground(!visible);
         }
     }
 

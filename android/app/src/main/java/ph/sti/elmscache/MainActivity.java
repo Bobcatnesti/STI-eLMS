@@ -318,8 +318,10 @@ public class MainActivity extends Activity {
                                     // keep class, so the new user's crawl replaces
                                     // them first. Trade-off: those pages remain on
                                     // disk (and readable) until eviction removes
-                                    // them.
-                                    offlineStore.demoteAll(-1);
+                                    // them. Disk work (index rewrite): off the UI
+                                    // thread, like the other store operations.
+                                    new Thread(() -> offlineStore.demoteAll(-1),
+                                            "demote-cache").start();
                                     Toast.makeText(MainActivity.this,
                                             "New account - old cached pages will be replaced",
                                             Toast.LENGTH_LONG).show();
