@@ -147,12 +147,18 @@ jobs:
         run: make -C linux check
       - name: Build .deb installer
         run: bash packaging/linux/build-deb.sh "1.0.${{ github.run_number }}" linux/sti-elms
+      # Upload one flat directory: mixing a nested path with a root-level deb
+      # makes the binary land in <artifact>/linux/, one level deeper than the
+      # release job expects.
+      - name: Stage Linux artifacts
+        run: |
+          mkdir -p out/linux
+          cp linux/sti-elms out/linux/sti-elms
+          cp sti-elms_*.deb out/linux/
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
-          path: |
-            linux/sti-elms
-            sti-elms_*.deb
+          path: out/linux
           if-no-files-found: error
 
   ios:
