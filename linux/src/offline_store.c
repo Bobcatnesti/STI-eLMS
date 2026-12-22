@@ -457,9 +457,12 @@ static void ensure_loaded_locked(OfflineStore *store) {
                  * 1 is legacy gzip, 2 is zstd with the dictionary. */
                 entry->encoding = count >= 7
                     ? (gint)g_ascii_strtoll(parts[6], NULL, 10) : ENCODING_RAW;
-                if (entry->encoding < ENCODING_RAW || entry->encoding > ENCODING_ZSTD) {
-                    /* Unknown encoding from a newer version: unreadable here,
-                     * and it must not shadow an older readable line. */
+                if (entry->encoding < ENCODING_RAW || entry->encoding > ENCODING_ZSTD
+                    || entry->size < 0 || entry->time < 0) {
+                    /* Unknown encoding from a newer version, or a corrupt
+                     * line: unreadable here, and it must not shadow an older
+                     * readable line. A negative size would otherwise become a
+                     * huge decompression bound. */
                     offline_entry_free(entry);
                 } else {
                     OfflineEntry *old = g_hash_table_lookup(store->index, parts[0]);
@@ -609,13 +612,16 @@ typedef struct {
     OfflineEntry *entry;
 } EvictCandidate;
 
-static gint compare_candidates(gconstpointer a, gconstpointer b) {
+static gint compare_candidates(gconstpointer a, gconstpointer b, gpointer user_data) {
     const EvictCandidate *candidate_a = a;
     const EvictCandidate *candidate_b = b;
     const OfflineEntry *entry_a = candidate_a->entry;
     const OfflineEntry *entry_b = candidate_b->entry;
-    /* Past its TTL goes first, whatever its keep class: it is stale anyway. */
-    gint64 now = g_get_real_time() / 1000;
+    /* Past its TTL goes first, whatever its keep class: it is stale anyway.
+     * One timestamp for the whole sort: reading the clock per comparison is
+     * O(n log n) clock calls, and the comparator could flip an entry's TTL
+     * verdict mid-sort. */
+    gint64 now = *(const gint64 *)user_data;
     gboolean expired_a = now - entry_a->time > OFFLINE_STORE_TTL_MS;
     gboolean expired_b = now - entry_b->time > OFFLINE_STORE_TTL_MS;
     if (expired_a != expired_b) {
@@ -641,7 +647,8 @@ static gboolean evict_if_needed_locked(OfflineStore *store) {
     }
     gboolean evicted = FALSE;
     while (store->total_size > store->max_bytes && g_hash_table_size(store->index) > 0) {
-        GArray *candidates = g_array_new(FALSE, FALSE, sizeof(EvictCandidate));
+        GArray *candidates = g_array_sized_new(FALSE, FALSE, sizeof(EvictCandidate),
+                                              g_hash_table_size(store->index));
         GHashTableIter iter;
         gpointer key, value;
         g_hash_table_iter_init(&iter, store->index);
@@ -649,13 +656,13 @@ static gboolean evict_if_needed_locked(OfflineStore *store) {
             EvictCandidate candidate = {key, value};
             g_array_append_val(candidates, candidate);
         }
-        g_array_sort(candidates, compare_candidates);
+        gint64 now = g_get_real_time() / 1000;
+        g_array_sort_with_data(candidates, compare_candidates, &now);
         for (guint i = 0; i < candidates->len && store->total_size > store->max_bytes; i++) {
+            /* The entry pointer is still valid: the loop only removes the
+             * candidate it is looking at, under the lock. */
             const EvictCandidate *candidate = &g_array_index(candidates, EvictCandidate, i);
-            OfflineEntry *entry = g_hash_table_lookup(store->index, candidate->url);
-            if (entry == NULL) {
-                continue;
-            }
+            OfflineEntry *entry = candidate->entry;
             /* The file may still be referenced by another URL with the
              * same stored bytes: only the last reference deletes it. */
             gchar *file = g_strdup(entry->file);

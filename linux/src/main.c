@@ -414,31 +414,39 @@ static void on_cookies_fetched(GObject *source, GAsyncResult *result,
         WEBKIT_COOKIE_MANAGER(source), result, &error);
     /* Keep the cookies, not a flattened header: the crawler filters them per
      * request host. */
-    GList *snapshot = NULL;
-    gint count = 0;
-    gint bytes = 0;
-    for (GList *item = cookies; item != NULL; item = item->next) {
-        SoupCookie *cookie = item->data;
-        const gchar *name = soup_cookie_get_name(cookie);
-        const gchar *value = soup_cookie_get_value(cookie);
-        bytes += (gint)(strlen(name != NULL ? name : "")
-                        + strlen(value != NULL ? value : "") + 2);
-        snapshot = g_list_prepend(snapshot, soup_cookie_copy(cookie));
-        count++;
-    }
-    snapshot = g_list_reverse(snapshot);
-    g_list_free_full(cookies, (GDestroyNotify)soup_cookie_free);
+    gboolean have_session;
     if (error != NULL) {
+        /* A failed fetch says nothing about the jar: keep the last good
+         * snapshot instead of replacing it with an empty one. */
         debug_log_w("cookie snapshot failed: %s", error->message);
         g_error_free(error);
+        g_list_free_full(cookies, (GDestroyNotify)soup_cookie_free);
+        g_mutex_lock(&app.cookie_lock);
+        have_session = cookies_have_session(app.cookies);
+        g_mutex_unlock(&app.cookie_lock);
+    } else {
+        GList *snapshot = NULL;
+        gint count = 0;
+        gint bytes = 0;
+        for (GList *item = cookies; item != NULL; item = item->next) {
+            SoupCookie *cookie = item->data;
+            const gchar *name = soup_cookie_get_name(cookie);
+            const gchar *value = soup_cookie_get_value(cookie);
+            bytes += (gint)(strlen(name != NULL ? name : "")
+                            + strlen(value != NULL ? value : "") + 2);
+            snapshot = g_list_prepend(snapshot, soup_cookie_copy(cookie));
+            count++;
+        }
+        snapshot = g_list_reverse(snapshot);
+        g_list_free_full(cookies, (GDestroyNotify)soup_cookie_free);
+        g_mutex_lock(&app.cookie_lock);
+        GList *old = app.cookies;
+        app.cookies = snapshot;
+        have_session = cookies_have_session(app.cookies);
+        g_mutex_unlock(&app.cookie_lock);
+        g_list_free_full(old, (GDestroyNotify)soup_cookie_free);
+        debug_log_d("cookie snapshot: %d cookies, %d bytes", count, bytes);
     }
-    g_mutex_lock(&app.cookie_lock);
-    GList *old = app.cookies;
-    app.cookies = snapshot;
-    gboolean have_session = cookies_have_session(app.cookies);
-    g_mutex_unlock(&app.cookie_lock);
-    g_list_free_full(old, (GDestroyNotify)soup_cookie_free);
-    debug_log_d("cookie snapshot: %d cookies, %d bytes", count, bytes);
 
     if (app.pending_crawl_starts > 0) {
         app.pending_crawl_starts--;

@@ -198,13 +198,10 @@ static gchar *path_of_url(const gchar *url) {
     return result;
 }
 
-/* Dedup key: drops cosmetic / per-section query variants. */
-static gchar *canonicalize_url(const gchar *url) {
-    GUri *uri = g_uri_parse(url, G_URI_FLAGS_PARSE_RELAXED, NULL);
-    if (uri == NULL || g_uri_get_query(uri) == NULL) {
-        if (uri != NULL) {
-            g_uri_unref(uri);
-        }
+/* Dedup key: drops cosmetic / per-section query variants. uri is the
+ * caller's already-parsed copy of url, so the hot link path parses once. */
+static gchar *canonicalize_uri(const gchar *url, GUri *uri) {
+    if (g_uri_get_query(uri) == NULL) {
         return g_strdup(url);
     }
     gchar **parts = g_strsplit(g_uri_get_query(uri), "&", -1);
@@ -237,7 +234,6 @@ static gchar *canonicalize_url(const gchar *url) {
                                  NULL);
     gchar *result = g_uri_to_string(canonical);
     g_uri_unref(canonical);
-    g_uri_unref(uri);
     g_string_free(kept, TRUE);
     return result;
 }
@@ -655,7 +651,6 @@ static void enqueue_locked(SiteCrawler *crawler, const gchar *raw_url) {
                        || strstr(path_lower, "/delete") != NULL
                        || strstr(path_lower, "/auth/") != NULL;
     g_free(path_lower);
-    g_uri_unref(uri);
     gchar *url_lower = g_ascii_strdown(url, -1);
     if (strstr(url_lower, "select_language") != NULL
         || strstr(url_lower, "/account/configure") != NULL) {
@@ -663,14 +658,17 @@ static void enqueue_locked(SiteCrawler *crawler, const gchar *raw_url) {
     }
     g_free(url_lower);
     if (blocked) {
+        g_uri_unref(uri);
         g_free(url);
         return;
     }
     if (g_hash_table_size(crawler->seen) >= CRAWL_MAX_SEEN) {
+        g_uri_unref(uri);
         g_free(url);
         return;
     }
-    gchar *canonical = canonicalize_url(url);
+    gchar *canonical = canonicalize_uri(url, uri);
+    g_uri_unref(uri);
     guint64 *key = g_new(guint64, 1);
     *key = hash64(canonical);
     g_free(canonical);
