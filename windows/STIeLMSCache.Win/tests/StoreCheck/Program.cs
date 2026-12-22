@@ -1,0 +1,308 @@
+using System.Text;
+using STIeLMSCache;
+
+namespace StoreCheck;
+
+/// <summary>
+/// Exercises the real OfflineStore against a temp directory:
+/// - a text page is gzipped at rest, read back identical (also after reload);
+/// - two URLs with identical content share one file;
+/// - binary payloads are stored as-is;
+/// - a 6-column (old) index still loads and reads;
+/// - eviction never deletes a file another entry still references;
+/// - concurrent writers and readers stay consistent.
+/// </summary>
+internal static class Program
+{
+    private static int _failures;
+    private static readonly string Root = Path.Combine(
+        Path.GetTempPath(), "opencode", "storecheck", Guid.NewGuid().ToString("N"));
+
+    private static void Check(bool ok, string what)
+    {
+        Console.WriteLine((ok ? "PASS  " : "FAIL  ") + what);
+        if (!ok)
+        {
+            _failures++;
+        }
+    }
+
+    private static string NewDir(string name)
+    {
+        string dir = Path.Combine(Root, name);
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    private static int Main()
+    {
+        Directory.CreateDirectory(Root);
+        try
+        {
+            GzipRoundTrip();
+            Dedupe();
+            BinaryStoredRaw();
+            OldIndexFormat();
+            EvictionKeepsSharedFile();
+            ConcurrentWritersAndReader();
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(Root, recursive: true);
+            }
+            catch (IOException)
+            {
+            }
+        }
+        Console.WriteLine(_failures == 0 ? "ALL CHECKS PASSED" : _failures + " CHECK(S) FAILED");
+        return _failures == 0 ? 0 : 1;
+    }
+
+    // ------------------------------------------------------------------ tests
+
+    private static void GzipRoundTrip()
+    {
+        Console.WriteLine("-- gzip round trip, reload from disk");
+        string dir = NewDir("roundtrip");
+        const string url = "https://elms.sti.edu/student_course/123/";
+        byte[] page = Encoding.UTF8.GetBytes(HtmlPage(80 * 1024));
+
+        var store = new OfflineStore(dir);
+        Check(store.Put(url, "text/html", page, 7), "put stores the page");
+        Check(store.Read(url)!.SequenceEqual(page), "read returns identical bytes");
+        Check(store.MimeOf(url) == "text/html", "mime preserved");
+
+        string file = IndexFileOf(dir, url);
+        byte[] raw = File.ReadAllBytes(Path.Combine(dir, file));
+        Check(raw.Length >= 2 && raw[0] == 0x1f && raw[1] == 0x8b, "payload on disk is gzip");
+        Check(raw.Length < page.Length / 4,
+            $"80 KB page stored as {raw.Length} bytes ({Percent(raw.Length, page.Length)})");
+        Check(IndexGzColumn(dir, url) == "1", "index line marks gz=1");
+
+        var reloaded = new OfflineStore(dir);
+        Check(reloaded.Count == 1, "index reloaded from disk");
+        Check(reloaded.Read(url)!.SequenceEqual(page), "reload: read returns identical bytes");
+        var open = reloaded.Open(url);
+        Check(open != null, "reload: open works");
+        if (open != null)
+        {
+            Check(open.Value.Stream.CanSeek, "open stream is seekable (WebView2 IStream)");
+            using var copy = new MemoryStream();
+            open.Value.Stream.CopyTo(copy);
+            open.Value.Stream.Dispose();
+            Check(copy.ToArray().SequenceEqual(page), "open stream returns identical bytes");
+        }
+    }
+
+    private static void Dedupe()
+    {
+        Console.WriteLine("-- content dedupe");
+        string dir = NewDir("dedupe");
+        string urlA = "https://elms.sti.edu/course/1/";
+        string urlB = "https://elms.sti.edu/course/1/?section_id=2";
+        byte[] page = Encoding.UTF8.GetBytes(HtmlPage(20 * 1024));
+        var store = new OfflineStore(dir);
+
+        Check(store.Put(urlA, "text/html", page, 7), "put A");
+        Check(store.Put(urlB, "text/html", page, 7), "put B");
+        Check(store.Count == 2, "two index entries");
+        Check(IndexFileOf(dir, urlA) == IndexFileOf(dir, urlB), "identical content -> same file");
+        int payloads = Directory.GetFiles(dir).Count(f => !f.EndsWith("index.tsv"));
+        Check(payloads == 1, $"one payload file on disk (found {payloads})");
+        Check(store.Read(urlA)!.SequenceEqual(page) && store.Read(urlB)!.SequenceEqual(page),
+            "both URLs read identical bytes");
+
+        // A re-put with different content must not break the still-shared old file.
+        byte[] other = Encoding.UTF8.GetBytes(HtmlPage(10 * 1024) + "<!-- different -->");
+        Check(store.Put(urlB, "text/html", other, 7), "put B with different content");
+        Check(store.Read(urlA)!.SequenceEqual(page), "A still reads its bytes");
+        Check(store.Read(urlB)!.SequenceEqual(other), "B reads the new bytes");
+    }
+
+    private static void BinaryStoredRaw()
+    {
+        Console.WriteLine("-- binary payloads stay uncompressed");
+        string dir = NewDir("binary");
+        const string url = "https://elms.sti.edu/files/photo.png";
+        byte[] png = new byte[4096];
+        new Random(1).NextBytes(png);
+        var store = new OfflineStore(dir);
+        Check(store.Put(url, "image/png", png, 5), "put png");
+        byte[] raw = File.ReadAllBytes(Path.Combine(dir, IndexFileOf(dir, url)));
+        Check(raw.SequenceEqual(png), "stored bytes are the original png");
+        Check(IndexGzColumn(dir, url) == "0", "index line marks gz=0");
+        Check(store.Read(url)!.SequenceEqual(png), "read returns identical bytes");
+    }
+
+    private static void OldIndexFormat()
+    {
+        Console.WriteLine("-- old 6-column index");
+        string dir = NewDir("oldindex");
+        const string url = "https://elms.sti.edu/old/page";
+        byte[] data = Encoding.UTF8.GetBytes("<html>from the old cache</html>");
+        const string name = "0123456789abcdef0123456789abcdef01234567";
+        File.WriteAllBytes(Path.Combine(dir, name), data);
+        File.WriteAllText(Path.Combine(dir, "index.tsv"),
+            url + "\t" + name + "\ttext/html\t123\t" + data.Length + "\t3\n");
+
+        var store = new OfflineStore(dir);
+        Check(store.Count == 1, "old line parsed");
+        Check(store.Read(url)!.SequenceEqual(data), "old entry reads identical bytes");
+        Check(store.MimeOf(url) == "text/html", "old entry keeps its mime");
+        string file = IndexFileOf(dir, url);
+        Check(file == name, "old file name kept as-is (opaque)");
+    }
+
+    private static void EvictionKeepsSharedFile()
+    {
+        Console.WriteLine("-- eviction respects shared files");
+        AppSettings.CacheLimitMb = 1; // 1 MB
+        try
+        {
+            string dir = NewDir("evict");
+            var store = new OfflineStore(dir);
+            string sharedA = "https://elms.sti.edu/shared/a";
+            string sharedB = "https://elms.sti.edu/shared/b";
+            byte[] shared = RandomBytes(400 * 1024, seed: 7);
+            // application/octet-stream: stored raw, so sizes are predictable.
+            store.Put(sharedA, "application/octet-stream", shared, 7);
+            store.Put(sharedB, "application/octet-stream", shared, 7);
+            string sharedFile = IndexFileOf(dir, sharedA);
+            Check(sharedFile == IndexFileOf(dir, sharedB), "shared entries point at one file");
+
+            store.Put("https://elms.sti.edu/victim", "application/octet-stream",
+                RandomBytes(400 * 1024, seed: 8), 0);
+            Check(File.Exists(Path.Combine(dir, sharedFile)), "shared file survives other evictions");
+
+            // Fill up until both shared entries are evicted. After every put the
+            // file must exist exactly while at least one entry references it.
+            bool anySharedLeft = true;
+            for (int i = 0; i < 4; i++)
+            {
+                store.Put("https://elms.sti.edu/filler/" + i, "application/octet-stream",
+                    RandomBytes(400 * 1024, seed: 100 + i), 7);
+                anySharedLeft = store.Has(sharedA) || store.Has(sharedB);
+                Check(File.Exists(Path.Combine(dir, sharedFile)) == anySharedLeft,
+                    $"after filler {i}: shared file exists iff still referenced ({anySharedLeft})");
+            }
+            Check(!anySharedLeft, "both shared entries eventually evicted");
+        }
+        finally
+        {
+            AppSettings.CacheLimitMb = 500;
+        }
+    }
+
+    private static void ConcurrentWritersAndReader()
+    {
+        Console.WriteLine("-- two writers + reader");
+        string dir = NewDir("concurrent");
+        var store = new OfflineStore(dir);
+        var pages = Enumerable.Range(0, 60)
+            .Select(i => Encoding.UTF8.GetBytes(HtmlPage(2 * 1024) + "<!-- page " + i + " -->"))
+            .ToArray();
+        var errors = new List<Exception>();
+        var mismatch = 0;
+
+        var writer1 = Task.Run(() =>
+        {
+            for (int i = 0; i < pages.Length; i += 2)
+            {
+                try { store.Put("https://elms.sti.edu/w/" + i, "text/html", pages[i], 7); }
+                catch (Exception e) { lock (errors) errors.Add(e); }
+            }
+        });
+        var writer2 = Task.Run(() =>
+        {
+            for (int i = 1; i < pages.Length; i += 2)
+            {
+                try { store.Put("https://elms.sti.edu/w/" + i, "text/html", pages[i], 7); }
+                catch (Exception e) { lock (errors) errors.Add(e); }
+            }
+        });
+        var reader = Task.Run(() =>
+        {
+            for (int i = 0; i < pages.Length; i++)
+            {
+                try
+                {
+                    byte[]? got = store.Read("https://elms.sti.edu/w/" + i);
+                    if (got != null && !got.SequenceEqual(pages[i]))
+                    {
+                        Interlocked.Increment(ref mismatch);
+                    }
+                }
+                catch (Exception e) { lock (errors) errors.Add(e); }
+            }
+        });
+        Task.WaitAll(writer1, writer2, reader);
+
+        Check(errors.Count == 0, "no exceptions under concurrent access"
+            + (errors.Count > 0 ? ": " + errors[0].Message : ""));
+        Check(mismatch == 0, "every successful read returned the right bytes");
+        int stored = Enumerable.Range(0, pages.Length)
+            .Count(i => { byte[]? got = store.Read("https://elms.sti.edu/w/" + i);
+                return got != null && got.SequenceEqual(pages[i]); });
+        Check(stored == pages.Length, $"all {pages.Length} pages stored ({stored})");
+
+        var reloaded = new OfflineStore(dir);
+        Check(reloaded.Count == pages.Length, "reloaded index has every entry");
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private static string HtmlPage(int targetBytes)
+    {
+        var sb = new StringBuilder();
+        sb.Append("<!DOCTYPE html><html><head><title>STI eLMS</title></head><body>");
+        int n = 0;
+        while (sb.Length < targetBytes)
+        {
+            sb.Append("<div class=\"card\"><a href=\"/course/view.php?id=")
+              .Append(n)
+              .Append("\">Module ").Append(n)
+              .Append("</a><p>Lorem ipsum dolor sit amet, consectetur adipiscing elit.</p></div>\n");
+            n++;
+        }
+        sb.Append("</body></html>");
+        return sb.ToString();
+    }
+
+    private static string IndexFileOf(string dir, string url)
+    {
+        foreach (string line in File.ReadLines(Path.Combine(dir, "index.tsv")))
+        {
+            string[] parts = line.Split('\t');
+            if (parts.Length >= 2 && parts[0] == url)
+            {
+                return parts[1];
+            }
+        }
+        throw new InvalidOperationException("no index entry for " + url);
+    }
+
+    private static string? IndexGzColumn(string dir, string url)
+    {
+        foreach (string line in File.ReadLines(Path.Combine(dir, "index.tsv")))
+        {
+            string[] parts = line.Split('\t');
+            if (parts.Length >= 2 && parts[0] == url)
+            {
+                return parts.Length > 6 ? parts[6] : "0";
+            }
+        }
+        return null;
+    }
+
+    private static byte[] RandomBytes(int length, int seed)
+    {
+        byte[] data = new byte[length];
+        new Random(seed).NextBytes(data);
+        return data;
+    }
+
+    private static string Percent(long part, long whole) =>
+        (part * 100 / whole) + "% of the original";
+}

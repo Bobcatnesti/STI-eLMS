@@ -32,4 +32,10 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
   </ItemGroup>
+
+  <ItemGroup>
+    <!-- tests/ holds a standalone check project that links OfflineStore.cs;
+         it must not be compiled into the app. -->
+    <Compile Remove="tests\**\*.cs" />
+  </ItemGroup>
 </Project>

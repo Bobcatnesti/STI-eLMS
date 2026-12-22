@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
@@ -13,8 +14,11 @@ internal sealed class OfflineEntry
     public string File = "";
     public string Mime = "";
     public long Time;
+    /// <summary>Stored (post-compression) bytes on disk.</summary>
     public long Size;
     public int KeepClass;
+    /// <summary>The stored file is gzip-compressed (text-like payloads only).</summary>
+    public bool Gz;
 }
 
 /// <summary>
@@ -42,11 +46,16 @@ internal sealed class OfflineStore
     private long _totalSize;
     private volatile bool _loaded;
 
-    private OfflineStore()
+    private OfflineStore() : this(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "STI eLMS Cache", "offline-cache"))
     {
-        _dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "STI eLMS Cache", "offline-cache");
+    }
+
+    /// <summary>Test seam: builds a store rooted at an arbitrary directory.</summary>
+    internal OfflineStore(string dir)
+    {
+        _dir = dir;
         Directory.CreateDirectory(_dir);
         _dirWithSeparator = Path.GetFullPath(_dir).TrimEnd(Path.DirectorySeparatorChar)
                             + Path.DirectorySeparatorChar;
@@ -121,7 +130,9 @@ internal sealed class OfflineStore
                                 Mime = parts[2],
                                 Time = long.Parse(parts[3]),
                                 Size = long.Parse(parts[4]),
-                                KeepClass = parts.Length > 5 ? int.Parse(parts[5]) : 0
+                                KeepClass = parts.Length > 5 ? int.Parse(parts[5]) : 0,
+                                // 7th column added later: old index lines mean "plain".
+                                Gz = parts.Length > 6 && parts[6] == "1"
                             };
                             loaded[parts[0]] = entry;
                         }
@@ -156,6 +167,42 @@ internal sealed class OfflineStore
                 }
                 // Only flag a complete load: a failed read is retried next time.
                 _loaded = true;
+            }
+            // Drop files no index entry references (crash leftovers, files of
+            // evicted entries that were still open, stale temp files): the
+            // index is truth. Safe under _ioLock - no writer can be mid-Put.
+            HashSet<string> referenced;
+            lock (_lock)
+            {
+                referenced = new HashSet<string>(
+                    _index.Values.Select(v => v.File), StringComparer.OrdinalIgnoreCase);
+            }
+            try
+            {
+                foreach (string path in Directory.GetFiles(_dir))
+                {
+                    if (string.Equals(path, _indexPath, StringComparison.OrdinalIgnoreCase)
+                        || referenced.Contains(Path.GetFileName(path)))
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        File.Delete(path);
+                    }
+                    catch (IOException)
+                    {
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                    }
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
             }
         }
     }
@@ -204,6 +251,7 @@ internal sealed class OfflineStore
         EnsureLoaded();
         string file;
         string mime;
+        bool gz;
         lock (_lock)
         {
             if (!_index.TryGetValue(url, out OfflineEntry? entry))
@@ -212,6 +260,7 @@ internal sealed class OfflineStore
             }
             file = entry.File;
             mime = entry.Mime;
+            gz = entry.Gz;
         }
         if (!TryResolveFile(file, out string path))
         {
@@ -225,7 +274,29 @@ internal sealed class OfflineStore
             var stream = new FileStream(path, FileMode.Open,
                 FileAccess.Read, FileShare.Read | FileShare.Delete,
                 64 * 1024, FileOptions.SequentialScan);
-            return (stream, mime);
+            if (!gz)
+            {
+                return (stream, mime);
+            }
+            // WebView2 needs an IStream it can query and seek; GZipStream is
+            // neither, so a compressed payload is inflated into memory first.
+            // Only text is compressed, and text responses are small.
+            using (stream)
+            using (var gzip = new GZipStream(stream, CompressionMode.Decompress))
+            {
+                var buffer = new MemoryStream();
+                try
+                {
+                    gzip.CopyTo(buffer);
+                }
+                catch
+                {
+                    buffer.Dispose();
+                    throw;
+                }
+                buffer.Position = 0;
+                return (buffer, mime);
+            }
         }
         catch (IOException)
         {
@@ -241,6 +312,7 @@ internal sealed class OfflineStore
     {
         EnsureLoaded();
         string file;
+        bool gz;
         lock (_lock)
         {
             if (!_index.TryGetValue(url, out OfflineEntry? entry))
@@ -248,6 +320,7 @@ internal sealed class OfflineStore
                 return null;
             }
             file = entry.File;
+            gz = entry.Gz;
         }
         if (!TryResolveFile(file, out string path))
         {
@@ -255,7 +328,18 @@ internal sealed class OfflineStore
         }
         try
         {
-            return File.ReadAllBytes(path);
+            using var stream = new FileStream(path, FileMode.Open,
+                FileAccess.Read, FileShare.Read | FileShare.Delete);
+            if (!gz)
+            {
+                using var plain = new MemoryStream();
+                stream.CopyTo(plain);
+                return plain.ToArray();
+            }
+            using var gzip = new GZipStream(stream, CompressionMode.Decompress);
+            using var inflated = new MemoryStream();
+            gzip.CopyTo(inflated);
+            return inflated.ToArray();
         }
         catch (IOException)
         {
@@ -283,39 +367,57 @@ internal sealed class OfflineStore
         {
             return false;
         }
-        string name = Sha1(url);
+        bool gz = IsTextualMime(mime);
+        byte[] stored = gz ? Gzip(data) : data;
+        // Files are named by content, so identical payloads share one file.
+        string name = Sha1(stored);
         // The payload write, the index update and the index append share
         // _ioLock so a concurrent Clear() cannot delete the payload between
         // the write and its index entry. Reads only take _lock, so a multi-MB
         // write still never stalls cache reads on the UI thread.
         lock (_ioLock)
         {
-            File.WriteAllBytes(Path.Combine(_dir, name), data);
+            if (!WriteFileIfMissing(Path.Combine(_dir, name), stored))
+            {
+                return false;
+            }
             var entry = new OfflineEntry
             {
                 File = name,
                 Mime = mime,
                 Time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                Size = data.Length,
-                KeepClass = keepClass
+                Size = stored.Length,
+                KeepClass = keepClass,
+                Gz = gz
             };
             List<string> evicted;
+            string? replaced;
             lock (_lock)
             {
+                replaced = null;
                 if (_index.TryGetValue(url, out OfflineEntry? old))
                 {
                     _totalSize -= old.Size;
+                    replaced = old.File;
                 }
                 _index[url] = entry;
-                _totalSize += data.Length;
+                _totalSize += stored.Length;
                 evicted = EvictIfNeeded();
             }
             // Index-file I/O happens outside _lock: the UI thread only ever
             // waits for the in-memory update above.
             AppendIndex(url, entry);
+            bool evictedAny = evicted.Count > 0;
+            if (replaced != null)
+            {
+                evicted.Add(replaced);
+            }
             if (evicted.Count > 0)
             {
-                DeleteFiles(evicted);
+                DeleteUnreferenced(evicted);
+            }
+            if (evictedAny)
+            {
                 CompactIndexLocked();
             }
         }
@@ -349,12 +451,23 @@ internal sealed class OfflineStore
         return victims;
     }
 
-    /// <summary>Deletes payload files; the caller holds _ioLock.</summary>
-    private void DeleteFiles(IEnumerable<string> names)
+    /// <summary>
+    /// Deletes payload files that no index entry references anymore.
+    /// Identical payloads share one content-addressed file, so a file can
+    /// outlive the entry being evicted. The caller holds _ioLock, so the
+    /// index cannot change between the snapshot and the deletes.
+    /// </summary>
+    private void DeleteUnreferenced(IEnumerable<string> names)
     {
-        foreach (string name in names)
+        HashSet<string> referenced;
+        lock (_lock)
         {
-            if (!TryResolveFile(name, out string path))
+            referenced = new HashSet<string>(
+                _index.Values.Select(v => v.File), StringComparer.OrdinalIgnoreCase);
+        }
+        foreach (string name in names.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (referenced.Contains(name) || !TryResolveFile(name, out string path))
             {
                 continue;
             }
@@ -380,8 +493,12 @@ internal sealed class OfflineStore
         // crawler appends to it.
         using var writer = new StreamWriter(
             new FileStream(_indexPath, FileMode.Append, FileAccess.Write, FileShare.Read));
-        writer.WriteLine($"{url}\t{entry.File}\t{entry.Mime}\t{entry.Time}\t{entry.Size}\t{entry.KeepClass}");
+        writer.WriteLine(IndexLine(url, entry));
     }
+
+    /// <summary>One TSV line: url, file, mime, time, size, keepClass, gz (old parsers read 6 columns).</summary>
+    private static string IndexLine(string url, OfflineEntry entry) =>
+        $"{url}\t{entry.File}\t{entry.Mime}\t{entry.Time}\t{entry.Size}\t{entry.KeepClass}\t{(entry.Gz ? 1 : 0)}";
 
     private void CompactIndex()
     {
@@ -404,8 +521,7 @@ internal sealed class OfflineStore
         {
             foreach (KeyValuePair<string, OfflineEntry> item in snapshot)
             {
-                OfflineEntry entry = item.Value;
-                writer.WriteLine($"{item.Key}\t{entry.File}\t{entry.Mime}\t{entry.Time}\t{entry.Size}\t{entry.KeepClass}");
+                writer.WriteLine(IndexLine(item.Key, item.Value));
             }
         }
         File.Move(temp, _indexPath, overwrite: true);
@@ -423,7 +539,7 @@ internal sealed class OfflineStore
         {
             lock (_ioLock)
             {
-                DeleteFiles(victims);
+                DeleteUnreferenced(victims);
                 CompactIndexLocked();
             }
         }
@@ -444,7 +560,8 @@ internal sealed class OfflineStore
                     Mime = old.Mime,
                     Time = old.Time,
                     Size = old.Size,
-                    KeepClass = keepClass
+                    KeepClass = keepClass,
+                    Gz = old.Gz
                 };
             }
         }
@@ -490,14 +607,80 @@ internal sealed class OfflineStore
         }
     }
 
-    private static string Sha1(string text)
+    private static string Sha1(byte[] data)
     {
-        byte[] hash = SHA1.HashData(Encoding.UTF8.GetBytes(text));
+        byte[] hash = SHA1.HashData(data);
         var sb = new StringBuilder(hash.Length * 2);
         foreach (byte b in hash)
         {
             sb.Append(b.ToString("x2"));
         }
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// True for text-like payloads (HTML, CSS, JS, JSON, XML, SVG...): they
+    /// gzip to a fraction of their size. Images, video, audio, PDF and ZIP are
+    /// already compressed and are stored as-is.
+    /// </summary>
+    private static bool IsTextualMime(string mime)
+    {
+        string m = mime.ToLowerInvariant();
+        return m.StartsWith("text/") || m.Contains("html") || m.Contains("xml")
+            || m.Contains("json") || m.Contains("javascript") || m.Contains("css")
+            || m.Contains("svg");
+    }
+
+    private static byte[] Gzip(byte[] data)
+    {
+        using var output = new MemoryStream();
+        using (var gzip = new GZipStream(output, CompressionLevel.Optimal, leaveOpen: true))
+        {
+            gzip.Write(data, 0, data.Length);
+        }
+        return output.ToArray();
+    }
+
+    /// <summary>
+    /// Writes a payload under its content-addressed name. The name is the
+    /// SHA-1 of the bytes, so an existing file already holds exactly this
+    /// content: skip the rewrite and never expose a half-written file.
+    /// The caller holds _ioLock.
+    /// </summary>
+    private static bool WriteFileIfMissing(string path, byte[] data)
+    {
+        if (File.Exists(path))
+        {
+            return true;
+        }
+        string temp = path + "." + Environment.CurrentManagedThreadId + ".tmp";
+        try
+        {
+            File.WriteAllBytes(temp, data);
+            if (File.Exists(path))
+            {
+                File.Delete(temp);
+                return true;
+            }
+            File.Move(temp, path);
+            return true;
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+        try
+        {
+            File.Delete(temp);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+        return File.Exists(path);
     }
 }

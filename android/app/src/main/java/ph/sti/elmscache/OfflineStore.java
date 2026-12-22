@@ -10,16 +10,21 @@ import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.PrintWriter;
+import java.security.DigestOutputStream;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 
 /**
  * Disk store for crawled pages/assets plus a small TSV index.
@@ -34,16 +39,20 @@ class OfflineStore {
         final String file;
         final String mime;
         final long time;
+        /** Stored (post-compression) bytes on disk. */
         final long size;
         /** Higher = kept longer when the store is full. */
         final int keepClass;
+        /** The stored file is gzip-compressed (text-like payloads only). */
+        final boolean gz;
 
-        Entry(String file, String mime, long time, long size, int keepClass) {
+        Entry(String file, String mime, long time, long size, int keepClass, boolean gz) {
             this.file = file;
             this.mime = mime;
             this.time = time;
             this.size = size;
             this.keepClass = keepClass;
+            this.gz = gz;
         }
     }
 
@@ -106,8 +115,10 @@ class OfflineStore {
                 if (parts.length >= 5) {
                     try {
                         int keepClass = parts.length >= 6 ? Integer.parseInt(parts[5]) : 0;
+                        // 7th column added later: old index lines mean "plain".
+                        boolean gz = parts.length >= 7 && "1".equals(parts[6]);
                         Entry entry = new Entry(parts[1], parts[2],
-                                Long.parseLong(parts[3]), Long.parseLong(parts[4]), keepClass);
+                                Long.parseLong(parts[3]), Long.parseLong(parts[4]), keepClass, gz);
                         Entry old = index.put(parts[0], entry);
                         if (old != null) {
                             totalSize -= old.size;
@@ -164,13 +175,30 @@ class OfflineStore {
             return null;
         }
         try {
-            InputStream in = new FileInputStream(file);
+            // The WebView always gets plain bytes: a gz entry is decompressed
+            // on read, so no Content-Encoding header is needed.
+            InputStream in = openStored(entry, file);
             String mime = entry.mime.toLowerCase(Locale.US);
             boolean textual = mime.startsWith("text/") || mime.contains("json")
                     || mime.contains("javascript") || mime.contains("xml");
             return new WebResourceResponse(entry.mime, textual ? "UTF-8" : null, in);
         } catch (IOException e) {
             return null;
+        }
+    }
+
+    /** Opens a stored payload, decompressing it when it was stored gzipped. */
+    private static InputStream openStored(Entry entry, File file) throws IOException {
+        InputStream in = new FileInputStream(file);
+        if (!entry.gz) {
+            return in;
+        }
+        try {
+            return new GZIPInputStream(in, 16 * 1024);
+        } catch (IOException e) {
+            // Corrupt gzip header: don't leak the file handle.
+            in.close();
+            throw e;
         }
     }
 
@@ -190,7 +218,7 @@ class OfflineStore {
         if (!file.isFile()) {
             return null;
         }
-        try (InputStream in = new FileInputStream(file)) {
+        try (InputStream in = openStored(entry, file)) {
             java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
             byte[] buffer = new byte[16 * 1024];
             int read;
@@ -209,19 +237,27 @@ class OfflineStore {
         if (data.length > maxTotalBytes) {
             return false;
         }
-        String name = sha1(url);
-        File file = new File(dir, name);
-        try (FileOutputStream out = new FileOutputStream(file)) {
-            out.write(data);
-        } catch (IOException e) {
+        boolean gz = isTextualMime(mime);
+        byte[] stored = gz ? gzip(data) : data;
+        if (stored == null) {
+            // Out of heap while compressing: keep the page uncompressed.
+            stored = data;
+            gz = false;
+        }
+        // Files are named by content, so identical payloads share one file.
+        String name = sha1(stored);
+        if (!writeFileAtomic(new File(dir, name), stored)) {
             return false;
         }
         Entry old = index.put(url,
-                new Entry(name, mime, System.currentTimeMillis(), data.length, keepClass));
+                new Entry(name, mime, System.currentTimeMillis(), stored.length, keepClass, gz));
         if (old != null) {
             totalSize -= old.size;
+            if (!old.file.equals(name)) {
+                deleteIfUnreferenced(old.file);
+            }
         }
-        totalSize += data.length;
+        totalSize += stored.length;
         boolean evicted = evictIfNeeded();
         appendIndex(url);
         if (evicted) {
@@ -243,42 +279,85 @@ class OfflineStore {
     boolean putStream(String url, String mime, InputStream in, long maxBytes, int keepClass) {
         ensureLoaded();
         long limit = maxBytes <= 0 ? maxTotalBytes : Math.min(maxBytes, maxTotalBytes);
-        String name = sha1(url);
-        File file = new File(dir, name);
+        boolean gz = isTextualMime(mime);
+        MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-1");
+        } catch (Exception e) {
+            return false;
+        }
+        // Stream to a temp file outside the lock: a big download must not
+        // stall the notification or a concurrent settings change. The digest
+        // sits under the gzip wrapper, so it hashes the stored bytes.
+        File temp = new File(dir, "stream." + Thread.currentThread().getId() + ".tmp");
         long written = 0;
-        // Stream to the final file outside the lock: a big download must not
-        // stall the notification or a concurrent settings change.
-        try (FileOutputStream out = new FileOutputStream(file)) {
+        boolean tooBig = false;
+        try (FileOutputStream fos = new FileOutputStream(temp)) {
+            DigestOutputStream hashed = new DigestOutputStream(fos, digest);
+            OutputStream out = gz ? new GZIPOutputStream(hashed, 64 * 1024) : hashed;
             byte[] buffer = new byte[64 * 1024];
             int read;
             while ((read = in.read(buffer)) != -1) {
                 written += read;
                 if (written > limit) {
-                    out.close();
-                    //noinspection ResultOfMethodCallIgnored
-                    file.delete();
-                    DebugLog.d("skip oversized stream " + url);
-                    return false;
+                    tooBig = true;
+                    break;
                 }
                 out.write(buffer, 0, read);
             }
+            if (!tooBig) {
+                if (out instanceof GZIPOutputStream) {
+                    ((GZIPOutputStream) out).finish();
+                }
+                out.flush();
+            }
         } catch (IOException e) {
             //noinspection ResultOfMethodCallIgnored
-            file.delete();
+            temp.delete();
             return false;
         }
-        synchronized (this) {
-            if (written > maxTotalBytes) {
+        if (tooBig) {
+            //noinspection ResultOfMethodCallIgnored
+            temp.delete();
+            DebugLog.d("skip oversized stream " + url);
+            return false;
+        }
+        String name = hex(digest.digest());
+        File file = new File(dir, name);
+        long storedSize = temp.length();
+        boolean fresh = !file.isFile();
+        if (fresh) {
+            if (!temp.renameTo(file)) {
                 //noinspection ResultOfMethodCallIgnored
-                file.delete();
+                temp.delete();
+                if (!file.isFile()) {
+                    return false;
+                }
+                fresh = false;
+                storedSize = file.length();
+            }
+        } else {
+            // Identical content is already stored: keep the existing file.
+            //noinspection ResultOfMethodCallIgnored
+            temp.delete();
+            storedSize = file.length();
+        }
+        synchronized (this) {
+            if (storedSize > maxTotalBytes) {
+                if (fresh) {
+                    deleteIfUnreferenced(name);
+                }
                 return false;
             }
             Entry old = index.put(url,
-                    new Entry(name, mime, System.currentTimeMillis(), written, keepClass));
+                    new Entry(name, mime, System.currentTimeMillis(), storedSize, keepClass, gz));
             if (old != null) {
                 totalSize -= old.size;
+                if (!old.file.equals(name)) {
+                    deleteIfUnreferenced(old.file);
+                }
             }
-            totalSize += written;
+            totalSize += storedSize;
             boolean evicted = evictIfNeeded();
             appendIndex(url);
             if (evicted) {
@@ -301,14 +380,27 @@ class OfflineStore {
             int byClass = Integer.compare(a.getValue().keepClass, b.getValue().keepClass);
             return byClass != 0 ? byClass : Long.compare(a.getValue().time, b.getValue().time);
         });
+        // Identical payloads share one file: delete it only with its last entry.
+        Map<String, Integer> references = new HashMap<>();
+        for (Entry entry : index.values()) {
+            Integer count = references.get(entry.file);
+            references.put(entry.file, count == null ? 1 : count + 1);
+        }
         for (Map.Entry<String, Entry> candidate : candidates) {
             if (totalSize <= maxTotalBytes) {
                 break;
             }
             index.remove(candidate.getKey());
-            //noinspection ResultOfMethodCallIgnored
-            new File(dir, candidate.getValue().file).delete();
             totalSize -= candidate.getValue().size;
+            String file = candidate.getValue().file;
+            Integer count = references.get(file);
+            if (count != null && count > 1) {
+                references.put(file, count - 1);
+            } else {
+                references.remove(file);
+                //noinspection ResultOfMethodCallIgnored
+                new File(dir, file).delete();
+            }
         }
         return true;
     }
@@ -319,18 +411,22 @@ class OfflineStore {
             return;
         }
         try (PrintWriter writer = new PrintWriter(new FileOutputStream(indexPath, true))) {
-            writer.println(url + "\t" + entry.file + "\t" + entry.mime + "\t"
-                    + entry.time + "\t" + entry.size + "\t" + entry.keepClass);
+            writer.println(indexLine(url, entry));
         } catch (IOException ignored) {
         }
+    }
+
+    /** One TSV line: url, file, mime, time, size, keepClass, gz (old parsers read 6 columns). */
+    private static String indexLine(String url, Entry entry) {
+        return url + "\t" + entry.file + "\t" + entry.mime + "\t"
+                + entry.time + "\t" + entry.size + "\t" + entry.keepClass
+                + "\t" + (entry.gz ? 1 : 0);
     }
 
     private synchronized void compactIndex() {
         try (PrintWriter writer = new PrintWriter(indexPath)) {
             for (Map.Entry<String, Entry> item : index.entrySet()) {
-                Entry entry = item.getValue();
-                writer.println(item.getKey() + "\t" + entry.file + "\t" + entry.mime + "\t"
-                        + entry.time + "\t" + entry.size + "\t" + entry.keepClass);
+                writer.println(indexLine(item.getKey(), item.getValue()));
             }
         } catch (IOException ignored) {
         }
@@ -353,7 +449,7 @@ class OfflineStore {
         ensureLoaded();
         for (Map.Entry<String, Entry> item : index.entrySet()) {
             Entry old = item.getValue();
-            item.setValue(new Entry(old.file, old.mime, old.time, old.size, keepClass));
+            item.setValue(new Entry(old.file, old.mime, old.time, old.size, keepClass, old.gz));
         }
         compactIndex();
     }
@@ -373,17 +469,91 @@ class OfflineStore {
 
     private static final char[] HEX = "0123456789abcdef".toCharArray();
 
-    private static String sha1(String text) {
+    private static String sha1(byte[] data) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-1");
-            byte[] hash = digest.digest(text.getBytes("UTF-8"));
-            StringBuilder sb = new StringBuilder(40);
-            for (byte b : hash) {
-                sb.append(HEX[(b >> 4) & 0xF]).append(HEX[b & 0xF]);
-            }
-            return sb.toString();
+            return hex(digest.digest(data));
         } catch (Exception e) {
-            return Integer.toHexString(text.hashCode());
+            return Integer.toHexString(java.util.Arrays.hashCode(data));
         }
+    }
+
+    private static String hex(byte[] hash) {
+        StringBuilder sb = new StringBuilder(hash.length * 2);
+        for (byte b : hash) {
+            sb.append(HEX[(b >> 4) & 0xF]).append(HEX[b & 0xF]);
+        }
+        return sb.toString();
+    }
+
+    /**
+     * True for text-like payloads (HTML, CSS, JS, JSON, XML, SVG...): they
+     * gzip to a fraction of their size. Images, video, audio, PDF and ZIP are
+     * already compressed and are stored as-is.
+     */
+    static boolean isTextualMime(String mime) {
+        if (mime == null) {
+            return false;
+        }
+        String m = mime.toLowerCase(Locale.US);
+        return m.startsWith("text/") || m.contains("html") || m.contains("xml")
+                || m.contains("json") || m.contains("javascript") || m.contains("css")
+                || m.contains("svg");
+    }
+
+    /** @return the gzipped bytes, or null when the heap could not hold them. */
+    private static byte[] gzip(byte[] data) {
+        try {
+            java.io.ByteArrayOutputStream out =
+                    new java.io.ByteArrayOutputStream(Math.max(64, data.length / 2));
+            try (GZIPOutputStream gz = new GZIPOutputStream(out)) {
+                gz.write(data);
+            }
+            return out.toByteArray();
+        } catch (IOException | OutOfMemoryError e) {
+            return null;
+        }
+    }
+
+    /**
+     * Writes a payload under its content-addressed name. The name is the
+     * SHA-1 of the bytes, so an existing file already holds exactly this
+     * content: skip the rewrite and never expose a half-written file.
+     */
+    private boolean writeFileAtomic(File target, byte[] data) {
+        if (target.isFile()) {
+            return true;
+        }
+        File temp = new File(dir,
+                target.getName() + "." + Thread.currentThread().getId() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(temp)) {
+            out.write(data);
+        } catch (IOException e) {
+            //noinspection ResultOfMethodCallIgnored
+            temp.delete();
+            return false;
+        }
+        if (target.isFile()) {
+            //noinspection ResultOfMethodCallIgnored
+            temp.delete();
+            return true;
+        }
+        if (temp.renameTo(target)) {
+            return true;
+        }
+        //noinspection ResultOfMethodCallIgnored
+        temp.delete();
+        return target.isFile();
+    }
+
+    /** Deletes a payload file once no index entry references it (files are shared by content). */
+    private void deleteIfUnreferenced(String name) {
+        for (Entry entry : index.values()) {
+            if (entry.file.equals(name)) {
+                return;
+            }
+        }
+        //noinspection ResultOfMethodCallIgnored
+        new File(dir, name).delete();
     }
 }

@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Standalone check for OfflineStore (gzip-at-rest, dedupe, index reload).
+       It links the app's real source file and runs against a temp directory,
+       so it never touches the user's cache. Run: dotnet run -c Release -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>StoreCheck</AssemblyName>
+    <RootNamespace>STIeLMSCache</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\OfflineStore.cs" Link="OfflineStore.cs" />
+  </ItemGroup>
+
+</Project>
