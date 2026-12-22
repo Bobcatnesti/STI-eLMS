@@ -54,6 +54,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { dotnet tool update --global wix --version 5.0.2 }
       - name: Publish
         run: dotnet publish windows/STIeLMSCache.Win -c Release -o out/windows
+      - name: Publish (ARM64)
+        run: dotnet publish windows/STIeLMSCache.Win -c Release -r win-arm64 -o out/windows-arm64
       - name: Build MSI installer
         shell: pwsh
         run: |
@@ -65,6 +67,11 @@ jobs:
         with:
           name: windows
           path: out/windows
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-arm64
+          path: out/windows-arm64
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
@@ -147,6 +154,7 @@ jobs:
           cd macos
           xcodebuild -project STIeLMSCache.xcodeproj -scheme STIeLMSCache \
             -configuration Release -destination 'platform=macOS' \
+            ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
       - name: Package DMG
@@ -183,6 +191,9 @@ jobs:
           if [ -d artifacts/windows ]; then
             (cd artifacts/windows && zip -qr "../../dist/STIeLMS-${V}-windows-x64.zip" .)
           fi
+          if [ -d artifacts/windows-arm64 ]; then
+            (cd artifacts/windows-arm64 && zip -qr "../../dist/STIeLMS-${V}-windows-arm64.zip" .)
+          fi
           if [ -f artifacts/windows-msi/STIeLMS.msi ]; then
             cp artifacts/windows-msi/STIeLMS.msi "dist/STIeLMS-${V}-windows-x64.msi"
           fi
@@ -214,8 +225,8 @@ jobs:
 
             | Architecture | Windows | Ubuntu | Android | iOS | macOS |
             | --- | --- | --- | --- | --- | --- |
-            | x86-64 (64-bit) | [EXE](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64-setup.exe) [MSI](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64.msi) [ZIP](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64.zip) | [DEB](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-amd64.deb) [Binary](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-x86_64) | [APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) [Debug](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-debug.apk) | - | - |
-            | ARM64 (ARM64) | - | - | [APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) | [IPA](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-unsigned.ipa) [Simulator](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-simulator.zip) | [DMG](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-macos.dmg) |
+            | x86-64 (64-bit) | [EXE](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64-setup.exe) [MSI](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64.msi) [ZIP](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64.zip) | [DEB](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-amd64.deb) [Binary](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-x86_64) | [APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) [Debug](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-debug.apk) | - | [DMG (universal)](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-macos.dmg) |
+            | ARM64 (ARM64) | [ZIP](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-arm64.zip) | - | [APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) | [IPA](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-unsigned.ipa) [Simulator](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-simulator.zip) | [DMG (universal)](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-macos.dmg) |
             | ARMv7 (32-bit) | - | - | [APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) | - | - |
             | RISC-V (64-bit) | - | - | [APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) | - | - |
             | x86 (32-bit) | - | - | [APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) | - | - |
