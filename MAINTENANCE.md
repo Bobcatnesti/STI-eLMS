@@ -40,9 +40,9 @@ the GTK GUI is only smoke-tested there.
 
 ## CI and releases
 
-`.github/workflows/build-release.yml` runs on every push to `main` (and
-manually via `workflow_dispatch`) and publishes a GitHub release when every
-build job succeeds:
+`.github/workflows/build-release.yml` runs on every push to `main` that
+changes at least one non-Markdown file (and manually via `workflow_dispatch`),
+and publishes a GitHub release when every build job succeeds:
 
 | Job | Runner | Produces |
 | --- | --- | --- |

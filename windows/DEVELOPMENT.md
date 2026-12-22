@@ -384,10 +384,10 @@ Build and MSI commands are in [PLATFORM_GUIDE.md](PLATFORM_GUIDE.md). Developer 
   own arguments (for example `/quiet`) and gives up after 30 minutes.
 - CI (`.github/workflows/build-release.yml`, `windows` job) is a matrix: x64 and x86 on
   `windows-latest`, ARM64 on `windows-11-arm`. Each leg installs .NET 8 and WiX 5.0.2, runs
-  `StoreCheck` (x64/ARM64), publishes `win-<arch>` to `out/windows[-<arch>]`, runs
-  `build-msi.ps1 -Version 0.1.<run_number> -Arch <arch>`, installs and uninstalls its MSI
-  (x64/ARM64), and uploads the publish plus MSI/setup exe. The release job repackages them as
-  per-arch zips and installers.
+  `StoreCheck` (x64/ARM64), runs `build-msi.ps1 -Version 0.1.<run_number> -Arch <arch>`
+  (which publishes `win-<arch>` to `out/win-single` once), installs and uninstalls its MSI
+  (x64/ARM64), and uploads `out/win-single` as the app ZIP plus the MSI/setup exe. The
+  release job repackages them as per-arch zips and installers.
 
 ## 10. Common maintenance tasks
 

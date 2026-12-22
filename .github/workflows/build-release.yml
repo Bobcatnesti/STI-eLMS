@@ -3,6 +3,9 @@ name: Build & Release
 on:
   push:
     branches: [main]
+    # Docs-only pushes cannot change an artifact; skip the whole pipeline.
+    paths-ignore:
+      - '**.md'
   workflow_dispatch:
     inputs:
       allow_partial_release:
@@ -58,6 +61,7 @@ jobs:
         with:
           name: android
           path: android/app/build/outputs/apk/**/*.apk
+          retention-days: 7
           if-no-files-found: error
 
   windows:
@@ -94,8 +98,8 @@ jobs:
       - name: Store check
         if: matrix.arch != 'x86'
         run: dotnet run --project windows/STIeLMSCache.Win/tests/StoreCheck -c Release
-      - name: Publish (${{ matrix.arch }})
-        run: dotnet publish windows/STIeLMSCache.Win -c Release -r win-${{ matrix.arch }} -o out/${{ matrix.artifact }}
+      # build-msi.ps1 publishes the single-file exe to out/win-single first;
+      # that same output is the app ZIP, so there is no second publish.
       - name: Build MSI + setup (${{ matrix.arch }})
         shell: pwsh
         run: |
@@ -126,12 +130,14 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
-          path: out/${{ matrix.artifact }}
+          path: out/win-single
+          retention-days: 7
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
           name: windows-msi-${{ matrix.arch }}
           path: out/windows-msi-${{ matrix.arch }}
+          retention-days: 7
           if-no-files-found: error
 
   linux:
@@ -179,6 +185,7 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: out/linux
+          retention-days: 7
           if-no-files-found: error
 
   ios:
@@ -233,6 +240,7 @@ jobs:
           path: |
             ios/STIeLMS-ios-simulator.zip
             ios/STIeLMS-unsigned.ipa
+          retention-days: 7
           if-no-files-found: error
 
   macos:
@@ -270,6 +278,7 @@ jobs:
         with:
           name: macos
           path: macos/STIeLMS.dmg
+          retention-days: 7
           if-no-files-found: error
 
   flatpak:
@@ -309,6 +318,7 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: STIeLMS.flatpak
+          retention-days: 7
           if-no-files-found: error
 
   release:

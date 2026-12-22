@@ -109,8 +109,9 @@ only. Credentials are **never** compiled into any app.
 
 ## Releases
 
-Every push to `main` is built by `.github/workflows/build-release.yml` and,
-when all build jobs succeed, published as tag `v0.1.<run_number>` with a
+Every push to `main` (except Markdown-only changes) is built by
+`.github/workflows/build-release.yml` and, when all build jobs succeed,
+published as tag `v0.1.<run_number>` with a
 universal Android APK, Windows EXE/MSI/ZIP (x64, x86 and ARM64), Linux
 `.deb`/raw binaries (x86-64 and ARM64), Flatpak bundles (x86-64 and ARM64),
 a universal iOS simulator zip plus an unsigned ARM64 IPA, and a universal
