@@ -29,8 +29,9 @@ code is put together and how to keep it running.
 
 ## Conventions
 
-- `docs/platforms/*` explains the code; `<platform>/README.md` explains how
-  to build, run and install. Build commands are not duplicated here.
+- `<platform>/DEVELOPMENT.md` explains the code; `<platform>/README.md`
+  explains how to build, run and install. Build commands are not duplicated
+  here.
 - Documents describe the code as committed. When code changes, update the
   matching document in the same change.
 - Audit reports in `docs/audit/` are point-in-time records: do not rewrite

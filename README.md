@@ -57,15 +57,16 @@ Platform differences:
 | `packaging/` | installer build scripts (.deb, MSI, Flatpak) |
 | `scripts/` | helper scripts, e.g. `make-icons.ps1` (Android, Linux, iOS and Windows icons) |
 | `assets/` | source STI logo and the trained `elms-dict.zstd` compression dictionary |
-| `docs/audit/` | audit reports and findings |
+| `docs/` | developer documentation; `docs/audit/` holds the audit reports and findings |
 | `.github/` | CI workflow that builds every platform and publishes releases |
 
 ## Documentation
 
-Developer docs live in `docs/`: `OVERVIEW.md` (what this is),
-`ARCHITECTURE.md` (how the wrappers are built), `MAINTENANCE.md` (builds,
-releases, common tasks) and the audit reports in `docs/audit/`. Each platform
-folder has a `DEVELOPMENT.md` code guide next to its README.
+Developer docs live in `docs/` - start at [`docs/README.md`](docs/README.md):
+`OVERVIEW.md` (what this is), `ARCHITECTURE.md` (how the wrappers are built),
+`MAINTENANCE.md` (builds, releases, common tasks) and the audit reports in
+`docs/audit/`. Each platform folder has a `DEVELOPMENT.md` code guide next to
+its README.
 
 ## Build
 
