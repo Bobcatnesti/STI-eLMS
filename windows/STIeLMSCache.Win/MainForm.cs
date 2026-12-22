@@ -6,6 +6,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.Json;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
@@ -341,6 +342,29 @@ public sealed class MainForm : Form
     // unchanged page costs one small script evaluation per tick.
     private readonly System.Windows.Forms.Timer _themeTimer = new() { Interval = 2000 };
 
+    // Runs in every document (AddScriptToExecuteOnDocumentCreated). The site
+    // toggles its theme with JavaScript, so a DOM mutation is the earliest
+    // signal that it changed; the observer debounces and only messages the
+    // host when the page's own luminance result differs from the last one.
+    // The host then runs the normal probe, so the scrollbar/chrome logic
+    // stays in one place. The timer above remains as a fallback for changes
+    // that produce no DOM mutation (e.g. prefers-color-scheme).
+    private const string ThemeWatcherScript =
+        "(function(){if(window.__stielmsThemeWatch)return;window.__stielmsThemeWatch=true;"
+        + "var last=null,pending=false;"
+        + "function check(){pending=false;"
+        + "var el=document.body||document.documentElement;"
+        + "var m=getComputedStyle(el).backgroundColor.match(/\\d+/g);"
+        + "var theme='light';"
+        + "if(m){var lum=(0.299*m[0]+0.587*m[1]+0.114*m[2])/255;theme=lum<0.5?'dark':'light';}"
+        + "if(theme!==last){last=theme;"
+        + "try{window.chrome.webview.postMessage({stielmsTheme:theme});}catch(e){}}}"
+        + "function schedule(){if(pending)return;pending=true;setTimeout(check,150);}"
+        + "try{new MutationObserver(schedule).observe(document,"
+        + "{subtree:true,childList:true,attributes:true,characterData:true});}catch(e){}"
+        + "if(document.readyState==='loading'){"
+        + "document.addEventListener('DOMContentLoaded',schedule);}else{schedule();}})()";
+
     /// <summary>
     /// Matches the window chrome to the page: the DWM title bar switches to
     /// dark mode and the form background (visible in the border area) gets a
@@ -435,6 +459,27 @@ public sealed class MainForm : Form
         {
             // The window can be closing while a probe is in flight.
             DebugLog.W("theme poll failed: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// The page's theme watcher reports a luminance change: re-probe now
+    /// instead of waiting for the next timer tick.
+    /// </summary>
+    private async void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(e.WebMessageAsJson);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("stielmsTheme", out _))
+            {
+                await UpdateWindowThemeAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            DebugLog.W("theme message failed: " + ex.Message);
         }
     }
 
@@ -885,6 +930,8 @@ public sealed class MainForm : Form
         core.NavigationStarting += OnNavigationStarting;
         core.NavigationCompleted += OnNavigationCompleted;
         core.ProcessFailed += OnProcessFailed;
+        core.WebMessageReceived += OnWebMessageReceived;
+        await core.AddScriptToExecuteOnDocumentCreatedAsync(ThemeWatcherScript);
 
         _themeTimer.Tick += OnThemeTimerTick;
         _themeTimer.Start();
