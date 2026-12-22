@@ -102,4 +102,6 @@ Verified dynamically:
   unused WebView2 WPF assembly was dropped; MSI upgrade 0.1.42 -> 0.1.43 works
   and a downgrade is refused.
 
-Not verified: the ARM64 artifact on real ARM hardware.
+ARM64 is now built and MSI install/uninstall-tested on GitHub's
+`windows-11-arm` runner. Not verified: the x86 MSI install (the x86 .NET
+Desktop Runtime is not installed on the x64 runner).

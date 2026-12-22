@@ -135,8 +135,8 @@ This project was written on Windows and has never been compiled. On a Mac:
 
 ## Audit notes
 
-No dynamic verification exists for this platform: every build/run check in the
-repository audits is marked NOT RUN because there is no Mac in the development
-environment. All findings are inspection-based, and the checklist above is the
-manual test plan for the first Mac build. Open code-level items are tracked in
+The app is compiled unsigned in CI on macOS runners (simulator and device
+builds), but there is no Mac in the development environment and no runtime
+verification: all behavior findings are inspection-based, and the checklist
+above is the manual test plan. Open code-level items are tracked in
 `DEVELOPMENT.md` (section 11).

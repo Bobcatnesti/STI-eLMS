@@ -408,9 +408,10 @@ There is no test target in `project.yml`. Verification is manual - the
 "Not verified here" checklist in `macos/PLATFORM_GUIDE.md` (login persistence, crawl
 growth, cache-first / data saver / Wi-Fi-only, Back/Forward/Home, offline
 fallback, limit eviction, Clear cache, debug Share/Save) is the current test
-plan. The project has never been compiled as checked in; `project.yml` carries
-a TODO noting API availability has never been checked by a compiler against
-the macOS 12 deployment target.
+plan. CI compiles the unsigned universal app on a macOS runner, but no one has
+run it from this project on a Mac; `project.yml` carries a TODO noting API
+availability has never been checked by a compiler against the macOS 12
+deployment target.
 
 CI (`.github/workflows/build-release.yml`, job `macos`) runs on
 `macos-latest`:

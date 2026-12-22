@@ -62,11 +62,11 @@ Platform differences:
 
 | Platform | Folder | Stack | Status |
 | --- | --- | --- | --- |
-| Android (primary) | `android/` | Native WebView, Java, Gradle, minSdk 21 | APK, tested on a phone |
-| Windows | `windows/` | .NET 8 WinForms + WebView2 | MSI + EXE installers, tested |
-| Linux | `linux/` | GTK3 + WebKitGTK 4.1, C | `.deb` + Flatpak, compiled on Ubuntu |
-| iOS | `ios/` | SwiftUI + WKWebView, XcodeGen | IPA (unsigned), needs a Mac to build |
-| macOS | `macos/` | SwiftUI + WKWebView, XcodeGen | DMG (universal), needs a Mac to build |
+| Android (primary) | `android/` | Native WebView, Java, Gradle, minSdk 21 | Universal APK, tested on a phone |
+| Windows | `windows/` | .NET 8 WinForms + WebView2 | MSI + EXE installers (x64/x86/ARM64) |
+| Linux | `linux/` | GTK3 + WebKitGTK 4.1, C | `.deb`/binary + Flatpak (x86-64/ARM64) |
+| iOS | `ios/` | SwiftUI + WKWebView, XcodeGen | IPA (unsigned) + universal simulator zip, built in CI |
+| macOS | `macos/` | SwiftUI + WKWebView, XcodeGen | DMG (universal), built in CI |
 
 ## Getting started
 
