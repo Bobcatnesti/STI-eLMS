@@ -298,6 +298,123 @@ public sealed class MainForm : Form
         }
     }
 
+    // ------------------------------------------------------------ window theme
+
+    // DWMWA_USE_IMMERSIVE_DARK_MODE: 20 on Windows 10 2004+ / 11, 19 on the
+    // pre-release builds that first shipped the attribute.
+    private const int DwmwaUseImmersiveDarkMode = 20;
+    private const int DwmwaUseImmersiveDarkModeLegacy = 19;
+
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
+        int x, int y, int cx, int cy, uint flags);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool RedrawWindow(IntPtr hWnd, IntPtr updateRect,
+        IntPtr updateRgn, uint flags);
+
+    private const uint SwpNoSize = 0x1, SwpNoMove = 0x2, SwpNoZOrder = 0x4,
+        SwpNoActivate = 0x10, SwpFrameChanged = 0x20;
+    private const uint RdwInvalidate = 0x1, RdwFrame = 0x400, RdwUpdateNow = 0x100;
+
+    // The dark title bar exists since Windows 10 1809 (build 17763).
+    private static readonly bool DarkTitleBarSupported =
+        OperatingSystem.IsWindowsVersionAtLeast(10, 0, 17763);
+
+    private static readonly Color DarkChromeColor = Color.FromArgb(32, 32, 32);
+
+    // Last theme applied to the chrome; null until the first page reports one.
+    private bool? _lastDarkTheme;
+
+    // eLMS toggles its theme with JavaScript (`javascript:void(0)`), so no
+    // navigation fires and the navigation hook alone would miss it. The probe
+    // runs on a timer instead; ApplyPageTheme() caches the result, so an
+    // unchanged page costs one small script evaluation per tick.
+    private readonly System.Windows.Forms.Timer _themeTimer = new() { Interval = 2000 };
+
+    /// <summary>
+    /// Matches the window chrome to the page: the DWM title bar switches to
+    /// dark mode and the form background (visible in the border area) gets a
+    /// near-black or the default color. Cached - redundant pages are no-ops.
+    /// </summary>
+    private void ApplyPageTheme(bool dark)
+    {
+        if (_lastDarkTheme == dark)
+        {
+            return;
+        }
+        _lastDarkTheme = dark;
+        BackColor = dark ? DarkChromeColor : SystemColors.Control;
+        if (!DarkTitleBarSupported || !IsHandleCreated)
+        {
+            return;
+        }
+        int value = dark ? 1 : 0;
+        int result = DwmSetWindowAttribute(Handle, DwmwaUseImmersiveDarkMode,
+            ref value, sizeof(int));
+        if (result != 0)
+        {
+            // Older builds only know the pre-release attribute number.
+            DwmSetWindowAttribute(Handle, DwmwaUseImmersiveDarkModeLegacy, ref value, sizeof(int));
+        }
+        // DWM keeps the old frame until the non-client area is refreshed.
+        SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0,
+            SwpNoMove | SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpFrameChanged);
+        RedrawWindow(Handle, IntPtr.Zero, IntPtr.Zero,
+            RdwFrame | RdwInvalidate | RdwUpdateNow);
+    }
+
+    /// <summary>
+    /// Reads the page background's luminance and switches the chrome to it.
+    /// Runs after every completed navigation.
+    /// </summary>
+    private async System.Threading.Tasks.Task UpdateWindowThemeAsync()
+    {
+        CoreWebView2? core = _webView.CoreWebView2;
+        if (core == null)
+        {
+            return;
+        }
+        string result;
+        try
+        {
+            result = await core.ExecuteScriptAsync(
+                "(function(){var el=document.body||document.documentElement;"
+                + "var c=getComputedStyle(el).backgroundColor;var m=c.match(/\\d+/g);"
+                + "if(!m)return 'light';"
+                + "var lum=(0.299*m[0]+0.587*m[1]+0.114*m[2])/255;"
+                + "return lum<0.5?'dark':'light';})()");
+        }
+        catch (Exception ex)
+        {
+            DebugLog.W("theme probe failed: " + ex.Message);
+            return;
+        }
+        // ExecuteScriptAsync returns JSON, so the value arrives quoted; a
+        // failed script yields null and must not reset the theme.
+        string theme = result.Trim().Trim('"');
+        if (theme == "dark" || theme == "light")
+        {
+            ApplyPageTheme(theme == "dark");
+        }
+    }
+
+    private async void OnThemeTimerTick(object? sender, EventArgs e)
+    {
+        try
+        {
+            await UpdateWindowThemeAsync();
+        }
+        catch (Exception ex)
+        {
+            // The window can be closing while a probe is in flight.
+            DebugLog.W("theme poll failed: " + ex.Message);
+        }
+    }
+
     // ----------------------------------------------------- cache categories
 
     /// <summary>
@@ -746,6 +863,9 @@ public sealed class MainForm : Form
         core.NavigationCompleted += OnNavigationCompleted;
         core.ProcessFailed += OnProcessFailed;
 
+        _themeTimer.Tick += OnThemeTimerTick;
+        _themeTimer.Start();
+
         core.Navigate(HomeUrl);
     }
 
@@ -871,6 +991,13 @@ public sealed class MainForm : Form
         if (_offlinePanel.Visible)
         {
             _offlinePanel.BringToFront();
+        }
+
+        // A canceled navigation (redirect, stop, newer navigation) is not a
+        // finished page: probing it would flash the old page's theme.
+        if (e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
+        {
+            await UpdateWindowThemeAsync();
         }
 
         string? url = _webView.Source?.ToString();
@@ -1326,6 +1453,8 @@ public sealed class MainForm : Form
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        _themeTimer.Stop();
+        _themeTimer.Dispose();
         _crawler?.Stop();
         if (_trayIcon != null)
         {
