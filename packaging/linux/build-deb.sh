@@ -31,7 +31,7 @@ Section: web
 Priority: optional
 Architecture: $ARCH
 Installed-Size: $INSTALLED_SIZE
-Depends: libglib2.0-0 (>= 2.74), libgtk-3-0 (>= 3.24), libwebkit2gtk-4.1-0 (>= 2.40), libsoup-3.0-0
+Depends: libglib2.0-0 (>= 2.74), libgtk-3-0 (>= 3.24), libwebkit2gtk-4.1-0 (>= 2.40), libsoup-3.0-0 (>= 3.4)
 Maintainer: STI eLMS <noreply@localhost>
 Description: STI eLMS desktop wrapper with offline caching
  WebView wrapper for elms.sti.edu with a persistent session,

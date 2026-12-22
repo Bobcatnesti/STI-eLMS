@@ -168,9 +168,34 @@ jobs:
           path: macos/STIeLMS.dmg
           if-no-files-found: error
 
+  flatpak:
+    name: Flatpak
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install flatpak tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub \
+            https://flathub.org/repo/flathub.flatpakrepo
+      - name: Install runtime and SDK
+        run: flatpak install --user -y flathub org.gnome.Platform//46 org.gnome.Sdk//46
+      - name: Build
+        run: |
+          flatpak-builder --user --force-clean --repo=out/flatpak-repo \
+            build-flatpak packaging/linux/ph.sti.elmscache.yml
+      - name: Bundle
+        run: flatpak build-bundle out/flatpak-repo STIeLMS.flatpak ph.sti.elmscache
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flatpak
+          path: STIeLMS.flatpak
+          if-no-files-found: error
+
   release:
     name: Release
-    needs: [android, windows, linux, ios, macos]
+    needs: [android, windows, linux, ios, macos, flatpak]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     steps:
@@ -214,6 +239,9 @@ jobs:
           fi
           if [ -f artifacts/macos/STIeLMS.dmg ]; then
             cp artifacts/macos/STIeLMS.dmg "dist/STIeLMS-${V}-macos.dmg"
+          fi
+          if [ -f artifacts/flatpak/STIeLMS.flatpak ]; then
+            cp artifacts/flatpak/STIeLMS.flatpak "dist/STIeLMS-${V}-x86_64.flatpak"
           fi
           ls -la dist
       - uses: softprops/action-gh-release@v2

@@ -1,0 +1,36 @@
+# Flatpak manifest for STI eLMS.
+# Build (from the repo root):
+#   flatpak-builder --user --force-clean --repo=out/flatpak-repo build-flatpak \
+#       packaging/linux/ph.sti.elmscache.yml
+#   flatpak build-bundle out/flatpak-repo STIeLMS.flatpak ph.sti.elmscache
+#
+# NOTE: the app needs GTK3 + WebKitGTK 4.1 development headers from the SDK.
+# If the pinned GNOME SDK no longer carries webkit2gtk-4.1, pin an older
+# runtime or port the app to GTK4/WebKitGTK 6.
+app-id: ph.sti.elmscache
+runtime: org.gnome.Platform
+runtime-version: "46"
+sdk: org.gnome.Sdk
+command: sti-elms
+
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=x11
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --device=dri
+  - --talk-name=org.freedesktop.Notifications
+
+modules:
+  - name: sti-elms
+    buildsystem: simple
+    build-commands:
+      - make -C linux
+      - install -Dm755 linux/sti-elms /app/bin/sti-elms
+      - install -Dm644 linux/data/ph.sti.elmscache.desktop /app/share/applications/ph.sti.elmscache.desktop
+      - install -Dm644 linux/data/sti-elms.png /app/share/icons/hicolor/256x256/apps/sti-elms.png
+    sources:
+      - type: dir
+        path: ../..
