@@ -58,7 +58,9 @@ The ARM64 legs cost Actions minutes on a private repository; they are what
 makes the ARM64 Windows/Linux/Flatpak installers real builds instead of
 cross-compiled guesses. The Windows legs also run `StoreCheck` and install +
 uninstall their MSI (except x86, whose runtime is not on the x64 runner); the
-Linux legs run `make check`, including the Xvfb GUI smoke test.
+Linux legs run `make check` (including the Xvfb GUI smoke test) and verify the
+`.deb` architecture; the Android job checks the universal APK's four ABIs and
+runs the desktop store check; the Apple jobs assert both slices with `lipo`.
 
 - The tag is `v0.1.<run_number>` (plus `.<run_attempt>` on retries), from the
   `RELEASE_TAG` environment variable.
@@ -69,9 +71,9 @@ Linux legs run `make check`, including the Xvfb GUI smoke test.
 - The release body is a download table generated in the workflow; the
   platform notes at its bottom (Android 5.0+, MSI behavior, unsigned Apple
   artifacts) are part of the workflow file and must be updated there.
-- The Android and Apple test suites still do not run in CI (there are no Apple
-  tests, and the Android store check's `run.ps1` is Windows-only). Run those
-  locally before pushing (see below).
+- Apple has no test suite, so only its builds are checked. The Android store
+  check runs in CI (`run.ps1` works with PowerShell 7 on Linux). Run anything
+  CI skips locally before pushing (see below).
 
 ### Versioning
 
