@@ -84,6 +84,9 @@ typedef struct {
     GMutex cookie_lock;
     gint pending_crawl_starts;
     gboolean pending_crawl_wifi;
+    /* Bumped for every crawl start: callbacks of a previous crawler that is
+     * still winding down are dropped instead of overwriting the new status. */
+    gint crawl_generation;
     gint64 last_cookie_us;
 } AppState;
 
@@ -159,7 +162,30 @@ static gboolean is_internal_uri(const gchar *uri_text) {
     return internal;
 }
 
+/* Schemes the page may hand to the system handler. Anything else (file:,
+ * javascript:, ...) is ignored: page content must not launch local files or
+ * arbitrary handlers. */
+static gboolean is_safe_external_scheme(const gchar *uri_text) {
+    if (uri_text == NULL) {
+        return FALSE;
+    }
+    GUri *uri = g_uri_parse(uri_text, G_URI_FLAGS_PARSE_RELAXED, NULL);
+    if (uri == NULL) {
+        return FALSE;
+    }
+    const gchar *scheme = g_uri_get_scheme(uri);
+    gboolean safe = g_strcmp0(scheme, "http") == 0 || g_strcmp0(scheme, "https") == 0
+                    || g_strcmp0(scheme, "mailto") == 0 || g_strcmp0(scheme, "tel") == 0
+                    || g_strcmp0(scheme, "sms") == 0;
+    g_uri_unref(uri);
+    return safe;
+}
+
 static void open_external(const gchar *uri) {
+    if (!is_safe_external_scheme(uri)) {
+        debug_log_w("ignoring external uri %s", uri != NULL ? uri : "(null)");
+        return;
+    }
     g_app_info_launch_default_for_uri(uri, NULL, NULL);
 }
 
@@ -168,7 +194,9 @@ static gboolean is_offline_render_uri(const gchar *uri_text) {
         return FALSE;
     }
     gchar *dir_uri = g_filename_to_uri(app.offline_render_dir, NULL, NULL);
-    gboolean matches = dir_uri != NULL && g_str_has_prefix(uri_text, dir_uri);
+    gchar *prefix = dir_uri != NULL ? g_strconcat(dir_uri, "/", NULL) : NULL;
+    gboolean matches = prefix != NULL && g_str_has_prefix(uri_text, prefix);
+    g_free(prefix);
     g_free(dir_uri);
     return matches;
 }
@@ -595,19 +623,23 @@ typedef struct {
     gint queued;
     gboolean paused;
     gchar *note;
+    gint generation;
 } ProgressInfo;
 
 typedef struct {
     gchar *reason;
     gint cached;
+    gint generation;
 } FinishedInfo;
 
 static gboolean on_progress_idle(gpointer data) {
     ProgressInfo *info = data;
-    if (info->paused) {
-        set_status("%s", info->note != NULL ? info->note : "Paused");
-    } else {
-        set_status("Caching: %d cached, %d queued", info->cached, info->queued);
+    if (info->generation == app.crawl_generation) {
+        if (info->paused) {
+            set_status("%s", info->note != NULL ? info->note : "Paused");
+        } else {
+            set_status("Caching: %d cached, %d queued", info->cached, info->queued);
+        }
     }
     g_free(info->note);
     g_free(info);
@@ -621,12 +653,15 @@ static void crawler_progress(gint cached, gint queued, gboolean paused,
     info->queued = queued;
     info->paused = paused;
     info->note = g_strdup(note);
+    info->generation = GPOINTER_TO_INT(user_data);
     g_idle_add(on_progress_idle, info);
 }
 
 static gboolean on_finished_idle(gpointer data) {
     FinishedInfo *info = data;
-    set_status("%s - %d pages cached", info->reason, info->cached);
+    if (info->generation == app.crawl_generation) {
+        set_status("%s - %d pages cached", info->reason, info->cached);
+    }
     g_free(info->reason);
     g_free(info);
     return G_SOURCE_REMOVE;
@@ -636,6 +671,7 @@ static void crawler_finished(const gchar *reason, gint cached, gpointer user_dat
     FinishedInfo *info = g_new0(FinishedInfo, 1);
     info->reason = g_strdup(reason);
     info->cached = cached;
+    info->generation = GPOINTER_TO_INT(user_data);
     g_idle_add(on_finished_idle, info);
 }
 
@@ -678,10 +714,11 @@ static void start_crawl_now(gboolean require_wifi) {
                 offline_store_count(app.store),
                 offline_store_bytes(app.store) / (1024 * 1024));
 
+    app.crawl_generation++;
     SiteCrawlerListener listener = {
         .on_progress = crawler_progress,
         .on_finished = crawler_finished,
-        .user_data = NULL,
+        .user_data = GINT_TO_POINTER(app.crawl_generation),
     };
     app.crawler = site_crawler_new(app.store, start_url, user_agent != NULL ? user_agent : "",
                                    crawler_cookie_provider, NULL, require_wifi, &listener);
@@ -949,7 +986,9 @@ static void save_debug_log(GtkTextBuffer *buffer) {
         gtk_text_buffer_get_bounds(buffer, &start, &end);
         gchar *text = gtk_text_buffer_get_text(buffer, &start, &end, FALSE);
         GError *error = NULL;
-        if (g_file_set_contents(filename, text, -1, &error)) {
+        if (filename == NULL) {
+            set_status("Save failed: no file selected");
+        } else if (g_file_set_contents(filename, text, -1, &error)) {
             set_status("Saved: %s", filename);
         } else {
             set_status("Save failed: %s", error->message);
@@ -1288,6 +1327,8 @@ static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event,
         if (app.crawler != NULL) {
             site_crawler_stop(app.crawler);
         }
+        /* A later login in this session may auto-crawl again. */
+        app.auto_crawl_started = FALSE;
         set_status("Logged out - caching stopped");
     }
     if (uri != NULL && strstr(uri, "user_dashboard") != NULL) {

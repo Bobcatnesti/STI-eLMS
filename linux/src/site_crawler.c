@@ -631,7 +631,9 @@ static gboolean should_cache_category(gint category, const gchar *mime,
 /* Caller holds the lock. */
 static void enqueue_locked(SiteCrawler *crawler, const gchar *raw_url) {
     gchar *url = strip_fragment(raw_url);
-    if (!g_str_has_prefix(url, "http://") && !g_str_has_prefix(url, "https://")) {
+    /* https only: the session cookie must never go over plain http (the
+     * site is https-only and plain http links are never crawled). */
+    if (!g_str_has_prefix(url, "https://")) {
         g_free(url);
         return;
     }
@@ -755,13 +757,15 @@ typedef struct {
 } FetchResult;
 
 /* The Cookie header is re-applied before every request on the wire (initial
- * request and each redirect), and only when the target host is allowed. This
- * keeps the session cookie from leaking to a cross-host redirect target. */
+ * request and each redirect), and only when the target is an https URL on an
+ * allowed host. This keeps the session cookie from leaking to a cross-host
+ * redirect target and from ever going over plain http. */
 static void apply_cookie_header(SoupMessage *message, SiteCrawler *crawler) {
     SoupMessageHeaders *headers = soup_message_get_request_headers(message);
     soup_message_headers_remove(headers, "Cookie");
     GUri *uri = soup_message_get_uri(message);
     if (uri == NULL || crawler->cookie_provider == NULL
+        || g_strcmp0(g_uri_get_scheme(uri), "https") != 0
         || !host_allowed(g_uri_get_host(uri))) {
         return;
     }
@@ -849,7 +853,9 @@ static FetchResult fetch_url(SiteCrawler *crawler, SoupSession *session,
             } else {
                 /* Stream with a hard cap instead of buffering the whole body
                  * before the MIME/size checks. */
-                GByteArray *buffer = g_byte_array_new();
+                GByteArray *buffer = g_byte_array_sized_new(
+                    declared > 0 ? (guint)MIN((gint64)G_MAXUINT, MIN(declared, cap))
+                                 : 4096);
                 GError *read_error = NULL;
                 gboolean too_big = FALSE;
                 guint8 chunk[65536];
@@ -1158,7 +1164,14 @@ static gpointer crawler_worker(gpointer data) {
 
 void site_crawler_start(SiteCrawler *crawler) {
     g_mutex_lock(&crawler->lock);
-    if (crawler->running) {
+    if (crawler->running || crawler->workers_left > 0) {
+        /* A previous run's workers may still be exiting: they decrement the
+         * shared worker counter and the last one finishes the crawl. Starting
+         * a second generation now would let both generations see "last
+         * worker" and finish/unref twice. */
+        if (!crawler->running) {
+            debug_log_d("crawl start ignored: previous workers still exiting");
+        }
         g_mutex_unlock(&crawler->lock);
         return;
     }

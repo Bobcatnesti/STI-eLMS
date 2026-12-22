@@ -40,7 +40,9 @@ check-deps:
 	@pkg-config --exists libzstd || \
 		{ echo "libzstd development files are required (zstd.h, -lzstd)"; exit 1; }
 
-sti-elms: check-deps $(SRC) $(HDR)
+# check-deps is phony: keep it order-only so it still runs first but does not
+# force a full LTO relink on every make invocation.
+sti-elms: $(SRC) $(HDR) | check-deps
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDFLAGS) $(LDLIBS)
 
 check: sti-elms

@@ -602,12 +602,18 @@ GBytes *offline_store_read(OfflineStore *store, const gchar *url) {
     return bytes;
 }
 
-static gint compare_entry_ptrs(gconstpointer a, gconstpointer b, gpointer user_data) {
-    OfflineStore *store = user_data;
-    const gchar *url_a = *(const gchar *const *)a;
-    const gchar *url_b = *(const gchar *const *)b;
-    const OfflineEntry *entry_a = g_hash_table_lookup(store->index, url_a);
-    const OfflineEntry *entry_b = g_hash_table_lookup(store->index, url_b);
+/* One index entry captured for the eviction sort: the comparator reads the
+ * fields directly instead of hashing the URL twice per comparison. */
+typedef struct {
+    const gchar *url; /* owned by the index */
+    OfflineEntry *entry;
+} EvictCandidate;
+
+static gint compare_candidates(gconstpointer a, gconstpointer b) {
+    const EvictCandidate *candidate_a = a;
+    const EvictCandidate *candidate_b = b;
+    const OfflineEntry *entry_a = candidate_a->entry;
+    const OfflineEntry *entry_b = candidate_b->entry;
     /* Past its TTL goes first, whatever its keep class: it is stale anyway. */
     gint64 now = g_get_real_time() / 1000;
     gboolean expired_a = now - entry_a->time > OFFLINE_STORE_TTL_MS;
@@ -621,12 +627,12 @@ static gint compare_entry_ptrs(gconstpointer a, gconstpointer b, gpointer user_d
     if (entry_a->time != entry_b->time) {
         return entry_a->time < entry_b->time ? -1 : 1;
     }
-    /* g_ptr_array_sort is not stable: break ties on the URL so equal
+    /* g_array_sort is not stable: break ties on the URL so equal
      * keep-class + timestamp evicts deterministically. */
-    return g_strcmp0(url_a, url_b);
+    return g_strcmp0(candidate_a->url, candidate_b->url);
 }
 
-/* Expired entries are evicted first (see compare_entry_ptrs), then lowest
+/* Expired entries are evicted first (see compare_candidates), then lowest
  * keepClass, oldest first within a class. Caller holds the lock. Returns TRUE
  * when something was evicted. */
 static gboolean evict_if_needed_locked(OfflineStore *store) {
@@ -635,17 +641,18 @@ static gboolean evict_if_needed_locked(OfflineStore *store) {
     }
     gboolean evicted = FALSE;
     while (store->total_size > store->max_bytes && g_hash_table_size(store->index) > 0) {
-        GPtrArray *candidates = g_ptr_array_new();
+        GArray *candidates = g_array_new(FALSE, FALSE, sizeof(EvictCandidate));
         GHashTableIter iter;
         gpointer key, value;
         g_hash_table_iter_init(&iter, store->index);
         while (g_hash_table_iter_next(&iter, &key, &value)) {
-            g_ptr_array_add(candidates, key);
+            EvictCandidate candidate = {key, value};
+            g_array_append_val(candidates, candidate);
         }
-        g_ptr_array_sort_with_data(candidates, compare_entry_ptrs, store);
+        g_array_sort(candidates, compare_candidates);
         for (guint i = 0; i < candidates->len && store->total_size > store->max_bytes; i++) {
-            const gchar *url = g_ptr_array_index(candidates, i);
-            OfflineEntry *entry = g_hash_table_lookup(store->index, url);
+            const EvictCandidate *candidate = &g_array_index(candidates, EvictCandidate, i);
+            OfflineEntry *entry = g_hash_table_lookup(store->index, candidate->url);
             if (entry == NULL) {
                 continue;
             }
@@ -653,12 +660,12 @@ static gboolean evict_if_needed_locked(OfflineStore *store) {
              * same stored bytes: only the last reference deletes it. */
             gchar *file = g_strdup(entry->file);
             store->total_size -= entry->size;
-            g_hash_table_remove(store->index, url);
+            g_hash_table_remove(store->index, candidate->url);
             file_unref_locked(store, file);
             g_free(file);
             evicted = TRUE;
         }
-        g_ptr_array_free(candidates, TRUE);
+        g_array_free(candidates, TRUE);
     }
     return evicted;
 }
@@ -676,22 +683,38 @@ static void append_index_locked(OfflineStore *store, const gchar *url,
     fclose(file);
 }
 
-/* Caller holds the lock. */
+/* Caller holds the lock. Writes the in-memory index to a temp file and
+ * renames it over index.tsv: a crash or a full disk never truncates the live
+ * index, and the whole table goes out in one write instead of one fprintf
+ * per entry. */
 static void compact_index_locked(OfflineStore *store) {
-    FILE *file = g_fopen(store->index_path, "w");
-    if (file == NULL) {
-        return;
-    }
+    GString *out = g_string_new(NULL);
     GHashTableIter iter;
     gpointer key, value;
     g_hash_table_iter_init(&iter, store->index);
     while (g_hash_table_iter_next(&iter, &key, &value)) {
         OfflineEntry *entry = value;
-        g_fprintf(file, "%s\t%s\t%s\t%" G_GINT64_FORMAT "\t%" G_GINT64_FORMAT "\t%d\t%d\n",
-                  (const gchar *)key, entry->file, entry->mime, entry->time,
-                  entry->size, entry->keep_class, entry->encoding);
+        g_string_append_printf(out,
+            "%s\t%s\t%s\t%" G_GINT64_FORMAT "\t%" G_GINT64_FORMAT "\t%d\t%d\n",
+            (const gchar *)key, entry->file, entry->mime, entry->time,
+            entry->size, entry->keep_class, entry->encoding);
     }
-    fclose(file);
+    gchar *uuid = g_uuid_string_random();
+    gchar *temp_path = g_strdup_printf("%s.tmp-%s", store->index_path, uuid);
+    g_free(uuid);
+    GError *error = NULL;
+    if (g_file_set_contents(temp_path, out->str, (gssize)out->len, &error)) {
+        if (g_rename(temp_path, store->index_path) != 0) {
+            g_warning("offline store: could not replace %s: %s", store->index_path,
+                      g_strerror(errno));
+            g_unlink(temp_path);
+        }
+    } else {
+        g_warning("offline store: could not write %s: %s", temp_path, error->message);
+        g_error_free(error);
+    }
+    g_free(temp_path);
+    g_string_free(out, TRUE);
 }
 
 gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *mime,
