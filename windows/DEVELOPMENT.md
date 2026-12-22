@@ -2,7 +2,7 @@
 
 This is the developer-facing guide to the Windows wrapper: how the code is organized, how data moves
 through it, and what to watch out for when changing it. Build, publish and installer commands are
-documented in [README.md](README.md) and are not repeated here. Installer internals live in
+documented in [PLATFORM_GUIDE.md](PLATFORM_GUIDE.md) and are not repeated here. Installer internals live in
 `packaging/windows/` and are summarized in section 9.
 
 ## 1. What this platform is
@@ -365,7 +365,7 @@ UI-thread cost is `OnWebResourceRequested`, whose store lookups run on the UI th
 
 ## 9. Build, test and CI
 
-Build and MSI commands are in [README.md](README.md). Developer notes beyond that file:
+Build and MSI commands are in [PLATFORM_GUIDE.md](PLATFORM_GUIDE.md). Developer notes beyond that file:
 
 - The store check runs from `windows/STIeLMSCache.Win/tests/StoreCheck` with `dotnet run -c Release`.
   It links the app's real `OfflineStore.cs`, uses `AppSettingsStub` for the cache limit and writes to a
@@ -414,7 +414,7 @@ Build and MSI commands are in [README.md](README.md). Developer notes beyond tha
 
 ## 11. Gotchas and known limitations
 
-- `windows/README.md` lists the cycle-2 audit items left open on purpose (W2-07, W2-08, W2-11, W2-14,
+- `windows/PLATFORM_GUIDE.md` lists the cycle-2 audit items left open on purpose (W2-07, W2-08, W2-11, W2-14,
   W2-15, W2-20, W2-21). They are not repeated here.
 - The system menu is owned by Windows: custom ids must stay 16-aligned, and the popups must be detached
   and destroyed (`RemoveSystemMenuPopups`) or the window leaks dangling menu handles.

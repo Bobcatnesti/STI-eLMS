@@ -132,3 +132,11 @@ This project was written on Windows and has never been compiled. On a Mac:
 5. Go offline, open a crawled page and confirm the `loadFileURL` fallback shows.
 6. Check the cache limit slider evicts entries and "Clear cache" empties the store.
 7. Debug log sheet: Share and Save work.
+
+## Audit notes
+
+No dynamic verification exists for this platform: every build/run check in the
+repository audits is marked NOT RUN because there is no Mac in the development
+environment. All findings are inspection-based, and the checklist above is the
+manual test plan for the first Mac build. Open code-level items are tracked in
+`DEVELOPMENT.md` (section 11).

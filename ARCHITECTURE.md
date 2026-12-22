@@ -28,6 +28,12 @@ installer format and UI conventions, and stays small. The cost is that
 behavior must be kept in sync by hand - see
 [MAINTENANCE.md](MAINTENANCE.md#sync-the-shared-apple-sources).
 
+The `ios/` and `macos/` shared files stay duplicated rather than symlinked or
+moved into a shared framework: each XcodeGen project compiles its own folder,
+and a symlink would make the Windows checkout unreliable. A structure audit
+confirmed that no directory rename or merge would improve navigation, so the
+repository keeps the flat per-platform layout.
+
 ## Layer 1: the WebView shell
 
 Every app is a single WebView (plus menus) pointed at `https://elms.sti.edu/`.
@@ -98,7 +104,10 @@ One implementation per platform, same on-disk format:
   framework has no dictionary API, so the Apple apps write gzip and cannot
   read encoding 2.
 - **Dictionary.** `assets/elms-dict.zstd`, trained on eLMS text. How each app
-  finds it is described in its platform guide.
+  finds it is described in its platform guide. Measured on 400 real eLMS
+  pages, on a holdout of 100 unseen pages: zstd with the dictionary was 90.4%
+  smaller than gzip; the final 256 KB fastcover dictionary reached 94.3%
+  smaller than gzip.
 - **Limit and eviction.** Default 500 MB, configurable 100 MB - 8 GB. When
   space is needed, entries are evicted by keep class (finished courses first,
   then other pages, files, calendar, to-do, notifications, messages, enrolled
@@ -129,6 +138,18 @@ or UserDefaults):
 The menu that edits them is platform-specific: a floating button on Android,
 the window system menu on Windows, a toolbar menu on Linux, a floating menu on
 iOS and a toolbar plus floating menu on macOS.
+
+## Where the data lives
+
+| Platform | Web profile (cookies, HTTP cache) | Offline store | Settings |
+| --- | --- | --- | --- |
+| Android | WebView app storage | `filesDir/offline-cache` | SharedPreferences |
+| Windows | `%LOCALAPPDATA%\STI eLMS Cache\WebView2` | `%LOCALAPPDATA%\STI eLMS Cache\offline-cache` | `%LOCALAPPDATA%\STI eLMS Cache\settings.conf` |
+| Linux | `~/.local/share/STIeLMSCache` + `~/.cache/STIeLMSCache` | `~/.local/share/STIeLMSCache/offline-cache` | `~/.local/share/STIeLMSCache/settings.conf` |
+| iOS / macOS | WKWebsiteDataStore default | `Application Support/STIeLMSCache/offline-cache` | UserDefaults |
+
+XDG variables are honored on Linux. Uninstalling or clearing app data removes
+all of it; nothing is sent anywhere else.
 
 ## Data flow
 
@@ -201,6 +222,25 @@ Details, class lists and quirks are in `android/DEVELOPMENT.md`,
   the cache shrinks when something new needs room.
 - **Honest platform limits.** Linux and Apple cannot intercept HTTPS
   requests, so their offline serving is documented as best-effort instead of
-  being faked. The audit documents follow the same rule.
+  being faked. The documentation follows the same rule.
 - **Security boundaries.** HTTPS-only crawling, cookies scoped to `*.sti.edu`
   even across redirects, and no automatic in-app opening of external links.
+
+## Vocabulary
+
+- **eLMS** - the STI learning site at `elms.sti.edu` (NeoLMS).
+- **wrapper** - an app that hosts one site in a native WebView.
+- **WebView** - the platform's embedded browser engine (Android WebView,
+  WebView2, WebKitGTK, WKWebView).
+- **Entra ID** - Microsoft's identity service the site redirects to for login.
+- **crawler** - the in-app worker that walks the site with the session and
+  fills the offline store.
+- **offline store** - the app-owned cache: a TSV index plus payload files.
+- **keep class** - an entry's eviction priority (enrolled courses are kept
+  longest, finished courses are dropped first).
+- **TTL** - entries older than 30 days are evicted first; nothing is deleted
+  on a timer.
+- **cache-first** - prefer cached content over the network.
+- **data saver** - block images while browsing.
+- **dictionary** - `assets/elms-dict.zstd`, a zstd dictionary trained on eLMS
+  text to compress pages better.

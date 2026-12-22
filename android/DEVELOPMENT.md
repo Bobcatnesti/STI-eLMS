@@ -1,6 +1,6 @@
 # Android wrapper - code and maintenance guide
 
-This document is the developer-facing guide to the Android wrapper: how the code is organized, how a request flows from the WebView to the offline store, and where to touch things when maintaining it. Build, install and user-facing behavior notes live in `android/README.md`; the commands are not repeated here.
+This document is the developer-facing guide to the Android wrapper: how the code is organized, how a request flows from the WebView to the offline store, and where to touch things when maintaining it. Build, install and user-facing behavior notes live in `android/PLATFORM_GUIDE.md`; the commands are not repeated here.
 
 ## 1. What this platform is
 
@@ -20,7 +20,7 @@ Toolchain facts from the Gradle files:
 
 - Gradle 8.9 (wrapper), Android Gradle Plugin 8.7.3.
 - `compileSdk 35`, `minSdk 21`, `targetSdk 34`, namespace/applicationId `ph.sti.elmscache`, versionCode 1, versionName "1.0".
-- Java 17 source/target compatibility; `android/README.md` lists the JDK/SDK requirements, CI builds with Temurin JDK 21.
+- Java 17 source/target compatibility; `android/PLATFORM_GUIDE.md` lists the JDK/SDK requirements, CI builds with Temurin JDK 21.
 - `gradle.properties` enables the configuration cache and build cache and gives the Gradle daemon 2 GB of heap.
 
 | Path | Role |
@@ -294,7 +294,7 @@ Main-thread cost to watch: `onPrepareOptionsMenu` calls `offlineStore.visitEntri
 
 ## 9. Build, test and CI
 
-- Build/install commands are in `android/README.md` (`gradle assembleDebug` / `assembleRelease` from `android/`, JDK 17+ and an Android SDK configured in the git-ignored `local.properties`). The Gradle 8.9 wrapper (`gradlew`) is checked in.
+- Build/install commands are in `android/PLATFORM_GUIDE.md` (`gradle assembleDebug` / `assembleRelease` from `android/`, JDK 17+ and an Android SDK configured in the git-ignored `local.properties`). The Gradle 8.9 wrapper (`gradlew`) is checked in.
 - Release builds enable R8 minification and resource shrinking, and are intentionally signed with the debug key (personal-use APK). `proguard-rules.pro` keeps `ph.sti.elmscache.**` and `com.github.luben.zstd.**`.
 - There are no app unit or instrumentation tests. `android/tools/storecheck` is the test for `OfflineStore`: `run.ps1` compiles the real `OfflineStore.java` plus `OfflineStoreCheck.java` against small Android stubs with `javac`, then runs it on the desktop JVM with the repo dictionary (`-Delms.assets.dir=<repo>/assets`) and the full zstd-jni jar (staged by `gradlew :app:copyStoreCheckRuntime` into `app/build/storecheck-libs` when missing). It checks zstd round trips and reload, legacy gzip entries, content dedupe, raw binary storage, old 6-column index lines, streamed text/binary payloads and oversized-stream rejection, shared-file eviction and removal, and concurrent writers plus a reader. It needs PowerShell and a JDK and is not part of the Gradle build.
 - CI: `.github/workflows/build-release.yml` runs an Android job on `ubuntu-latest` with Temurin JDK 21 and the Gradle action, executes `./gradlew assembleDebug assembleRelease` in `android/`, uploads `android/app/build/outputs/apk/**/*.apk`, and the release job publishes them as `STIeLMS-<tag>-android-debug.apk` / `-android-release.apk`. The storecheck is not run in CI.

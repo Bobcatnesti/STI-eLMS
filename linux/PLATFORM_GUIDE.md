@@ -179,3 +179,21 @@ the full 10 s, prints stderr, checks for leftover processes in the app's own
 session (killing only those), and always cleans up its temporary files and
 HOME (needs `xvfb-run`, `dbus-run-session`, `xwininfo`, `setsid` and
 `pgrep`/`pkill`; build the app first). It exits non-zero on failure.
+
+## Audit notes
+
+Recorded during the repository audits on the Ubuntu box (`wyse-muse`); they
+describe the audited commit.
+
+Verified dynamically:
+
+- `make` builds with 0 warnings; `make check` passes (store stress over
+  several seeds with the dictionary, one gzip-fallback run, the threaded test
+  and the GUI smoke test under Xvfb with a private D-Bus session).
+- The store stress test is clean under ASan/UBSan. TSan is not usable with
+  stock GLib mutexes (false races).
+- Binary sizes at audit time: 84,168 B final build, 75,976 B in the .deb test
+  package.
+
+Not verified: a real login, crawling and offline-fallback rendering in a real
+desktop session.

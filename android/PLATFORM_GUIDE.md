@@ -97,3 +97,23 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
   the real `OfflineStore.java` against Android stubs and verifies zstd round
   trips, legacy gzip entries, dedupe, eviction and concurrent access on the
   desktop JVM.
+
+## Audit notes
+
+Recorded during the repository audits; they describe the audited commit, not
+necessarily the current code.
+
+Verified dynamically:
+
+- Cycle-1 phone checks (Android 10, API 29): 11/11 passed - debug and release
+  builds, install, cold launches at 754-791 ms over three runs, floating menu,
+  debug log dialog, 1,555 cached files / 248 MB, no crashes.
+- Cycle-2 re-verification: 13/13 executed checks passed (builds, three cold
+  launches at 581-631 ms, menu, debug dialog, session-expiry self-stop,
+  injected-seed crawl, stop, memory pause, store integrity with 1,675 entries
+  and 0 orphans, manifest flags).
+- `tools/storecheck` passes; lint reports 0 errors and no NewApi findings.
+
+Not verified: login/Entra popup/account switch and the API 21 runtime need
+credentials or an API 21 device. Open low-severity items are tracked in
+`DEVELOPMENT.md` (section 11).

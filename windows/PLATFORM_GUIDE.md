@@ -83,3 +83,19 @@ to start.
 The cycle-2 Windows re-audit left these items open on purpose
 (documented as known limitations, not fixed): W2-07, W2-08, W2-11,
 W2-14, W2-15, W2-20 and W2-21.
+
+## Audit notes
+
+Recorded during the repository audits; they describe the audited commit, not
+necessarily the current code.
+
+Verified dynamically:
+
+- Cycle-1 desktop checks: 11/11 passed - Release build, launch, CDP attach
+  and navigation, crawl progress (48 -> 96 -> 143 cached in ~40 s, 1-2
+  pages/s), system menu, no crashes in 15 minutes, MSI install and uninstall.
+- `StoreCheck` (13 groups) passes; Release builds with 0 warnings after the
+  unused WebView2 WPF assembly was dropped; MSI upgrade 0.1.42 -> 0.1.43 works
+  and a downgrade is refused.
+
+Not verified: the ARM64 artifact on real ARM hardware.

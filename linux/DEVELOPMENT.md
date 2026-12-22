@@ -1,6 +1,6 @@
 # Linux wrapper - code and maintenance guide
 
-Developer-facing guide to the Linux wrapper (C, GTK3, WebKitGTK 4.1): how the code is organized, how the pieces interact, and what to watch out for when changing them. Dependency packages and build/run/install commands live in `linux/README.md` - this document does not repeat them.
+Developer-facing guide to the Linux wrapper (C, GTK3, WebKitGTK 4.1): how the code is organized, how the pieces interact, and what to watch out for when changing them. Dependency packages and build/run/install commands live in `linux/PLATFORM_GUIDE.md` - this document does not repeat them.
 
 ## 1. What this platform is
 
@@ -219,7 +219,7 @@ Performance choices worth preserving: content-hash dedupe, per-thread zstd conte
 
 ## 9. Build, test and CI
 
-Dependency installation and the basic commands are in `linux/README.md`. Makefile targets:
+Dependency installation and the basic commands are in `linux/PLATFORM_GUIDE.md`. Makefile targets:
 
 - `all` (default): builds `sti-elms`.
 - `check-deps`: version checks; it is an order-only prerequisite of the link, so it runs first without forcing an LTO relink every time.
@@ -233,7 +233,7 @@ Tests:
 - `tests/store_threads.c` runs concurrent put/read/has/set_limit/clear on private URLs plus a few shared ones, with a barrier periodically cross-checking count, bytes, content and MIME against per-thread models.
 - `tests/run_stress.sh <binary> <first> <last> <ops> <rounds> <log>` runs one seed per invocation and exits non-zero if any seed failed.
 - `tests/gui_smoke.sh` needs `xvfb-run`, `dbus-run-session`, `xwininfo`, `pgrep`/`pkill`, `ps` and `setsid`, plus a built `./sti-elms`. It uses a private HOME and Xvfb display, runs the app for 10 s in its own session, expects the timeout wrapper to report 124 (app survived), asserts "STI eLMS" is in the window tree, prints stderr, and kills only leftovers belonging to the app's own session.
-- ASan/UBSan builds are documented in `linux/README.md`. ThreadSanitizer is not useful with stock GLib: it cannot see GLib's futex-based `GMutex` and reports false races.
+- ASan/UBSan builds are documented in `linux/PLATFORM_GUIDE.md`. ThreadSanitizer is not useful with stock GLib: it cannot see GLib's futex-based `GMutex` and reports false races.
 
 Packaging: `packaging/linux/build-deb.sh <version> <binary>` stages `/usr/bin/sti-elms`, the desktop file, icon and dictionary, and writes a `sti-elms_<version>_<arch>.deb` whose Depends are GLib >= 2.74, GTK >= 3.24, WebKitGTK 4.1 >= 2.40, libsoup >= 3.4 and libzstd. `packaging/linux/ph.sti.elmscache.yml` is the Flatpak manifest (runtime `org.gnome.Platform` 46): it builds `make -C linux` and installs the binary, desktop file, icon and dictionary under `/app`; finish args include network, IPC, Wayland/X11, PulseAudio, DRI, `xdg-download` and notifications.
 

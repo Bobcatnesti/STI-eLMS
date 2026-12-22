@@ -2,7 +2,7 @@
 
 This is the developer-facing guide to the macOS app: how the SwiftUI/WKWebView
 shell, the crawler and the offline store fit together, and what to watch when
-maintaining them. Build and install commands live in `macos/README.md`; this
+maintaining them. Build and install commands live in `macos/PLATFORM_GUIDE.md`; this
 document does not repeat them. The project is an Xcode/XcodeGen project and
 **cannot be built on Windows** - it needs macOS with Xcode 15+ and XcodeGen.
 
@@ -399,13 +399,13 @@ Close uses the cancel action.
 
 ## 9. Build, test and CI
 
-Local build (details in `macos/README.md`): `cd macos`, `xcodegen generate`,
+Local build (details in `macos/PLATFORM_GUIDE.md`): `cd macos`, `xcodegen generate`,
 `open STIeLMSCache.xcodeproj`, set the signing team, run. Xcode 15+ and
 XcodeGen (`brew install xcodegen`) are required. This cannot be done on
 Windows.
 
 There is no test target in `project.yml`. Verification is manual - the
-"Not verified here" checklist in `macos/README.md` (login persistence, crawl
+"Not verified here" checklist in `macos/PLATFORM_GUIDE.md` (login persistence, crawl
 growth, cache-first / data saver / Wi-Fi-only, Back/Forward/Home, offline
 fallback, limit eviction, Clear cache, debug Share/Save) is the current test
 plan. The project has never been compiled as checked in; `project.yml` carries
