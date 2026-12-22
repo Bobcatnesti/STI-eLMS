@@ -96,8 +96,17 @@ final class WebController: NSObject, ObservableObject {
     }
 
     func reload() {
+        let retry = isOffline
         isOffline = false
-        if webView.url != nil {
+        // Retry from the offline panel targets the page that failed, not the
+        // page still shown behind it. Refresh reloads what is shown; a
+        // file:// offline preview falls back to the last real request.
+        let shown = webView.url
+        if !retry, let shown = shown, !shown.isFileURL {
+            webView.reload()
+        } else if let url = lastRequestedURL, !url.isFileURL {
+            webView.load(request(for: url))
+        } else if let shown = shown, !shown.isFileURL {
             webView.reload()
         } else {
             webView.load(request(for: Self.homeURL))
@@ -426,7 +435,7 @@ extension WebController: WKNavigationDelegate {
             decisionHandler(.allow)
             return
         }
-        if navigationAction.targetFrame?.isMainFrame != false {
+        if navigationAction.targetFrame?.isMainFrame != false, !url.isFileURL {
             Task { @MainActor in
                 self.lastRequestedURL = url
                 // Only remember real LMS pages: a login page (Entra, /log_in)
@@ -443,6 +452,10 @@ extension WebController: WKNavigationDelegate {
         }
         if !Self.isInternal(url) {
             decisionHandler(.cancel)
+            guard Self.isSafeExternalScheme(url) else {
+                DebugLog.w("ignoring external uri \(url.absoluteString)")
+                return
+            }
             Task { @MainActor in
                 UIApplication.shared.open(url)
             }
@@ -561,6 +574,15 @@ extension WebController: WKNavigationDelegate {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = url.host?.lowercased() else { return false }
         return host == "sti.edu" || host.hasSuffix(".sti.edu")
+    }
+
+    /// Schemes the page may hand to the system handler. Anything else
+    /// (custom app schemes, ...) is ignored: page content must not launch
+    /// arbitrary handlers. Same allow-list as the Linux port.
+    private nonisolated static func isSafeExternalScheme(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        return scheme == "http" || scheme == "https"
+            || scheme == "mailto" || scheme == "tel" || scheme == "sms"
     }
 
     private nonisolated static let internalHostSuffixes = [

@@ -78,6 +78,7 @@ final class OfflineStore {
         for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
             let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map { String($0) }
             guard parts.count >= 5,
+                  Self.isPayloadName(parts[1]),
                   let time = Int64(parts[3]),
                   let size = Int64(parts[4]) else { continue }
             let keepClass = parts.count > 5 ? (Int(parts[5]) ?? 0) : 0
@@ -102,8 +103,10 @@ final class OfflineStore {
         // Payload files are content-addressed and only reachable through the
         // index, so anything unreferenced is an orphan (a crash between
         // writing a file and appending its index line) that would otherwise
-        // take disk space forever. This runs under the store lock: no put is
-        // writing a file right now.
+        // take disk space forever. This runs under the store lock: no index
+        // entry is being added right now. A payload that a concurrent put
+        // wrote outside the lock but has not indexed yet may be swept here;
+        // put re-creates it when it takes the lock.
         if let files = try? FileManager.default.contentsOfDirectory(
             at: dir, includingPropertiesForKeys: nil) {
             for file in files
@@ -111,6 +114,14 @@ final class OfflineStore {
                 try? FileManager.default.removeItem(at: file)
             }
         }
+    }
+
+    /// Payload files are named by the SHA1 of their stored bytes. A corrupt
+    /// or hostile index line must never make the store read or delete a file
+    /// outside its directory (the Windows store applies the same rule).
+    private static func isPayloadName(_ name: String) -> Bool {
+        let hex = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
+        return name.count == 40 && name.rangeOfCharacter(from: hex.inverted) == nil
     }
 
     /// Drops one reference to a stored file. Content-addressed files are
@@ -246,13 +257,25 @@ final class OfflineStore {
         // Content-addressed: identical stored bytes are written once
         // and shared by every URL that returns them.
         let name = Self.sha1(stored)
+        let file = dir.appendingPathComponent(name)
+        // The payload write is the largest I/O of a put: do it outside the
+        // store lock so the UI (menu labels) and the other workers keep
+        // reading the index meanwhile. Content-addressed files hold the
+        // same bytes for the same name, so an overlapping write by another
+        // worker is harmless (atomic replace). Same direction as L2-06 and
+        // the Windows store.
+        if !FileManager.default.fileExists(atPath: file.path) {
+            do {
+                try stored.write(to: file, options: .atomic)
+            } catch {
+                return false
+            }
+        }
         return withLock {
-            // Content-addressed: when another entry already references this
-            // file, the exact same bytes are on disk - rewriting them would
-            // be a full payload write per duplicate (shared CSS, JS, icons).
-            // The existence check heals a file deleted outside the app.
-            let file = dir.appendingPathComponent(name)
-            if fileRefs[name] == nil || !FileManager.default.fileExists(atPath: file.path) {
+            // clear() or an eviction of the last reference may have removed
+            // the file between the write above and this lock: rewrite it
+            // here (rare) instead of indexing a missing payload.
+            if !FileManager.default.fileExists(atPath: file.path) {
                 do {
                     try stored.write(to: file, options: .atomic)
                 } catch {
