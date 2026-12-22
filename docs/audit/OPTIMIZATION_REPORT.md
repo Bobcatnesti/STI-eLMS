@@ -98,6 +98,12 @@ Holdout gain vs gzip: **90.4%** (vs plain zstd: 89.7%). The dictionary
 captures eLMS's shared boilerplate (navigation, inline CSS/JS), so it
 generalizes to unseen pages of the same site.
 
+Final tuning round (same holdout): a 256 KB dictionary trained with
+fastcover at compression level 19 gives **86,743 B = 94.3% smaller than
+gzip** (93.9% vs plain zstd), so it replaced the 110 KB one as
+`assets/elms-dict.zstd`. Store checks on Windows, Android and Linux pass
+with it.
+
 Decision: implement zstd+dictionary for textual payloads on all platforms,
 keeping gzip readable for legacy entries.
 
