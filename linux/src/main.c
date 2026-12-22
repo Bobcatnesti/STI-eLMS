@@ -59,6 +59,9 @@ typedef struct {
     GtkWidget *window;
     GtkWidget *offline_bar;
     GtkWidget *status_label;
+    GtkWidget *toolbar;
+    GtkCssProvider *chrome_css;
+    gchar *page_theme; /* last applied page theme: "dark" or "light" */
     GtkWidget *menu;
     GtkWidget *menu_button;
     GtkWidget *stop_item;
@@ -1314,6 +1317,78 @@ static gboolean on_load_failed(WebKitWebView *view, WebKitLoadEvent load_event,
     return TRUE; /* suppress the default error page */
 }
 
+/* ------------------------------------------------------ page theme follow */
+
+/* eLMS pages come in light and dark variants. After every main-frame load the
+ * page background is sampled in the WebView and the GTK chrome follows it:
+ * the toolkit dark theme plus explicit toolbar/status colors. The last applied
+ * value is cached so an unchanged theme does not touch GTK again. */
+static const gchar PAGE_THEME_SCRIPT[] =
+    "(function(){var el=document.body||document.documentElement;"
+    "var c=getComputedStyle(el).backgroundColor;var m=c.match(/\\d+/g);"
+    "if(!m)return 'light';"
+    "var lum=(0.299*m[0]+0.587*m[1]+0.114*m[2])/255;"
+    "return lum<0.5?'dark':'light';})()";
+
+static void apply_chrome_theme(const gchar *theme) {
+    if (app.window == NULL || app.chrome_css == NULL || app.toolbar == NULL) {
+        return; /* window already destroyed: nothing to recolor */
+    }
+    gboolean dark = g_strcmp0(theme, "dark") == 0;
+    const gchar *name = dark ? "dark" : "light";
+    if (g_strcmp0(app.page_theme, name) == 0) {
+        return; /* already applied */
+    }
+    g_free(app.page_theme);
+    app.page_theme = g_strdup(name);
+    g_object_set(gtk_settings_get_default(),
+                 "gtk-application-prefer-dark-theme", dark, NULL);
+    const gchar *css = dark
+        ? "#elms-toolbar { background-color: #2b2b2b; }"
+          "#elms-toolbar * { background-image: none; background-color: #2b2b2b;"
+          " color: #f0f0f0; }"
+          "#elms-toolbar button { background-image: none; background-color: #3d3d3d;"
+          " border-color: #5a5a5a; outline-color: #5a5a5a; box-shadow: none; }"
+          "#elms-toolbar button * { background-image: none; background-color: #3d3d3d;"
+          " border-color: #5a5a5a; outline-color: #5a5a5a; box-shadow: none; }"
+          "#elms-toolbar button:hover * { background-color: #4a4a4a; }"
+          "#elms-status { background-color: #2b2b2b; color: #e6e6e6; }"
+        : "#elms-toolbar { background-color: #ececec; }"
+          "#elms-toolbar * { background-image: none; background-color: #ececec;"
+          " color: #202020; }"
+          "#elms-toolbar button { background-image: none; background-color: #e0e0e0;"
+          " border-color: #b8b8b8; outline-color: #b8b8b8; box-shadow: none; }"
+          "#elms-toolbar button * { background-image: none; background-color: #e0e0e0;"
+          " border-color: #b8b8b8; outline-color: #b8b8b8; box-shadow: none; }"
+          "#elms-toolbar button:hover * { background-color: #d6d6d6; }"
+          "#elms-status { background-color: #ececec; color: #202020; }";
+    gtk_css_provider_load_from_data(app.chrome_css, css, -1, NULL);
+    debug_log_d("page theme: %s", name);
+}
+
+static void on_page_theme_evaluated(GObject *source, GAsyncResult *result,
+                                    gpointer user_data) {
+    GError *error = NULL;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(
+        WEBKIT_WEB_VIEW(source), result, &error);
+    if (error != NULL) {
+        debug_log_w("theme check failed: %s", error->message);
+        g_error_free(error);
+    } else if (value != NULL) {
+        gchar *theme = jsc_value_to_string(value);
+        if (theme != NULL) {
+            g_strstrip(theme);
+            if (g_strcmp0(theme, "dark") == 0 || g_strcmp0(theme, "light") == 0) {
+                apply_chrome_theme(theme);
+            }
+            g_free(theme);
+        }
+    }
+    if (value != NULL) {
+        g_object_unref(value);
+    }
+}
+
 static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event,
                             gpointer user_data) {
     if (event != WEBKIT_LOAD_FINISHED) {
@@ -1353,6 +1428,10 @@ static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event,
         app.last_cookie_us = now;
         refresh_cookies(HOME_URL);
     }
+    /* Follow the page's own light/dark background on the app chrome. */
+    webkit_web_view_evaluate_javascript(view, PAGE_THEME_SCRIPT, -1,
+                                       NULL, NULL, NULL,
+                                       on_page_theme_evaluated, NULL);
 }
 
 static void on_retry_clicked(GtkButton *button, gpointer user_data) {
@@ -1436,6 +1515,13 @@ static void on_window_destroy(GtkWidget *widget, gpointer data) {
     app.web_view = NULL;
     app.status_label = NULL;
     app.offline_bar = NULL;
+    app.toolbar = NULL;
+    if (app.chrome_css != NULL) {
+        gtk_style_context_remove_provider_for_screen(gdk_screen_get_default(),
+            GTK_STYLE_PROVIDER(app.chrome_css));
+        g_clear_object(&app.chrome_css);
+    }
+    g_clear_pointer(&app.page_theme, g_free);
     app.menu = NULL;
     app.menu_button = NULL;
     app.stop_item = NULL;
@@ -1476,6 +1562,14 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
     }
     /* Light UI: no toolkit animations. */
     g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, NULL);
+
+    /* One screen-level provider for the chrome colors: its selectors only
+     * match the named toolbar/status widgets (see apply_chrome_theme). */
+    if (app.chrome_css == NULL) {
+        app.chrome_css = gtk_css_provider_new();
+        gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
+            GTK_STYLE_PROVIDER(app.chrome_css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
 
     app.gtk_app = gtk_app;
 
@@ -1527,6 +1621,8 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
     GtkWidget *toolbar = gtk_button_box_new(GTK_ORIENTATION_HORIZONTAL);
     gtk_button_box_set_layout(GTK_BUTTON_BOX(toolbar), GTK_BUTTONBOX_START);
     gtk_widget_set_halign(toolbar, GTK_ALIGN_FILL);
+    gtk_widget_set_name(toolbar, "elms-toolbar");
+    app.toolbar = toolbar;
 
     GtkWidget *back_button = gtk_button_new_with_label("Back");
     g_signal_connect_swapped(back_button, "clicked",
@@ -1565,6 +1661,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
 
     /* Status line (crawl progress, cache limit, ...) */
     app.status_label = gtk_label_new("Ready");
+    gtk_widget_set_name(app.status_label, "elms-status");
     gtk_widget_set_halign(app.status_label, GTK_ALIGN_START);
     gtk_label_set_ellipsize(GTK_LABEL(app.status_label), PANGO_ELLIPSIZE_END);
     gtk_widget_set_margin_start(app.status_label, 6);

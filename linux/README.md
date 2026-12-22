@@ -79,6 +79,9 @@ sudo make install   # binary, .desktop entry, icon and zstd dictionary (PREFIX=/
   files are never overwritten); the status line reports finished/failed
   downloads.
 - Status line at the bottom for crawl progress and cache messages.
+- The app chrome follows the eLMS page theme: after every main-frame load the
+  page background is sampled in the WebView and the toolbar/status line switch
+  between light and dark colors (GTK's dark theme preference is toggled too).
 
 ## Offline serving (limitation)
 
