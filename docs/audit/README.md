@@ -5,7 +5,7 @@ optimization-first + two-loop (static / dynamic) methodology.
 
 ## Baseline
 
-- Repository: `apkelms` (GitHub `Bobcatnesti/STI-Cache`), branch `main`.
+- Repository: `apkelms` (GitHub `Bobcatnesti/STI-eLMS`), branch `main`.
 - Baseline commit: `f679862` (iOS and macOS full port).
 - Platforms: Android (`android/`), Windows (`windows/`),
   Linux (`linux/`), iOS (`ios/`), macOS (`macos/`).
