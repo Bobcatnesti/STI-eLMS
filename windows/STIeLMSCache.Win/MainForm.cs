@@ -1190,6 +1190,8 @@ public sealed class MainForm : Form
         base.OnFormClosing(e);
     }
 
+    private readonly Dictionary<ToolStripMenuItem, int> _trayCommands = new();
+
     private void ShowTrayIcon()
     {
         if (_trayIcon != null)
@@ -1199,7 +1201,32 @@ public sealed class MainForm : Form
         }
         _trayMenu = new ContextMenuStrip();
         _trayMenu.Items.Add("Show window", null, (_, _) => RestoreFromTray());
-        _trayMenu.Items.Add("Stop caching", null, (_, _) => _crawler?.Stop());
+        _trayMenu.Items.Add(new ToolStripSeparator());
+
+        AddTrayCommand("Cache site", SysCacheSite);
+        AddTrayCommand("Stop caching", SysStopCaching);
+        _trayMenu.Items.Add(new ToolStripSeparator());
+        AddTrayCommand("Cache-first mode", SysCacheFirst);
+        AddTrayCommand("Data saver", SysDataSaver);
+        AddTrayCommand("Wi-Fi Cache only", SysWifiOnly);
+        AddTrayCommand("Auto-crawl", SysAutoCrawl);
+
+        var cacheMenu = new ToolStripMenuItem("What to cache");
+        for (int i = 0; i < CacheItems.Length; i++)
+        {
+            var item = new ToolStripMenuItem(CacheItems[i].Label);
+            int command = SysCacheItemBase + i * 16;
+            item.Click += (_, _) => HandleSystemMenuCommand(command);
+            _trayCommands[item] = command;
+            cacheMenu.DropDownItems.Add(item);
+        }
+        _trayMenu.Items.Add(cacheMenu);
+
+        AddTrayCommand("Cache limit...", SysCacheLimit);
+        AddTrayCommand("Clear cache", SysClearCache);
+        _trayMenu.Items.Add(new ToolStripSeparator());
+        AddTrayCommand("Debug logging", SysDebugLogging);
+        AddTrayCommand("Debug log...", SysDebugLogDialog);
         _trayMenu.Items.Add(new ToolStripSeparator());
         _trayMenu.Items.Add("Exit", null, (_, _) =>
         {
@@ -1207,6 +1234,8 @@ public sealed class MainForm : Form
             // After the click handler unwinds: the menu is disposed by exit.
             BeginInvoke(Close);
         });
+        _trayMenu.Opening += (_, _) => SyncTrayMenuChecks();
+
         _trayIcon = new NotifyIcon
         {
             Icon = Icon ?? SystemIcons.Application,
@@ -1215,6 +1244,44 @@ public sealed class MainForm : Form
             ContextMenuStrip = _trayMenu
         };
         _trayIcon.DoubleClick += (_, _) => RestoreFromTray();
+    }
+
+    private void AddTrayCommand(string text, int command)
+    {
+        var item = new ToolStripMenuItem(text);
+        item.Click += (_, _) => HandleSystemMenuCommand(command);
+        _trayCommands[item] = command;
+        _trayMenu!.Items.Add(item);
+    }
+
+    /** Keeps tray checkmarks and enabled states in sync with the settings. */
+    private void SyncTrayMenuChecks()
+    {
+        foreach (KeyValuePair<ToolStripMenuItem, int> pair in _trayCommands)
+        {
+            int command = pair.Value;
+            pair.Key.Checked = command switch
+            {
+                SysCacheFirst => AppSettings.CacheFirst,
+                SysDataSaver => AppSettings.DataSaver,
+                SysWifiOnly => AppSettings.WifiOnly,
+                SysAutoCrawl => AppSettings.AutoCrawl,
+                SysDebugLogging => AppSettings.DebugEnabled,
+                >= SysCacheItemBase and < SysCacheItemBase + 16 * 16 =>
+                    IsCacheItemChecked(command),
+                _ => false
+            };
+            if (command == SysStopCaching)
+            {
+                pair.Key.Enabled = _crawler?.IsRunning == true;
+            }
+        }
+    }
+
+    private static bool IsCacheItemChecked(int command)
+    {
+        string key = CacheItems[(command - SysCacheItemBase) / 16].Key;
+        return AppSettings.GetBool(key, SiteCrawler.Config.DefaultFor(key));
     }
 
     private void RestoreFromTray()
