@@ -53,6 +53,11 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
   courses go first, then other pages, files, calendar, to-do, notifications,
   messages, and enrolled-course pages last; ties are broken oldest-first.
   Entries demoted after an account switch are evicted before everything else.
+  Entries older than 30 days (TTL) are evicted before all of the above - but
+  nothing is ever deleted on a timer, only when something new needs the space.
+- "What to cache" shows the stored size per category (e.g. `Video (312.4 MB)`).
+  Unchecking a category stops future caching and prunes it from the crawl queue;
+  a confirmation then offers to delete its already-cached data immediately.
 - **Wi-Fi only** (auto-crawl): every request re-checks that the active network
   is Wi-Fi with internet. A phone hotspot counts as Wi-Fi (it is a Wi-Fi
   transport), and metered Wi-Fi is not distinguished - the check is transport

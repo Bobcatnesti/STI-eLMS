@@ -45,7 +45,10 @@ import android.widget.Toast;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.net.URI;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * Thin WebView wrapper around https://elms.sti.edu/ that keeps the HTTP cache
@@ -674,22 +677,22 @@ public class MainActivity extends Activity {
         menu.add(Menu.NONE, 14, 6, "Wi-Fi Cache only").setCheckable(true);
 
         SubMenu cacheMenu = menu.addSubMenu(Menu.NONE, 12, 7, "What to cache");
-        cacheMenu.add(Menu.NONE, 20, 0, "Enrolled course").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 27, 1, "Finished course").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 28, 2, "Messages").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 29, 3, "Notifications").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 30, 4, "To-do").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 31, 5, "Calendar").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 32, 6, "Files and uploads").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 33, 7, "Other pages").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 21, 8, "Images").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 22, 9, "Styles").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 25, 10, "Scripts").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 23, 11, "Documents").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 35, 12, "PDF").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 24, 13, "Video").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 26, 14, "Audio").setCheckable(true);
-        cacheMenu.add(Menu.NONE, 34, 15, "Large files (over 10 MB)").setCheckable(true);
+        addCacheItem(cacheMenu, 20, 0, "Enrolled course");
+        addCacheItem(cacheMenu, 27, 1, "Finished course");
+        addCacheItem(cacheMenu, 28, 2, "Messages");
+        addCacheItem(cacheMenu, 29, 3, "Notifications");
+        addCacheItem(cacheMenu, 30, 4, "To-do");
+        addCacheItem(cacheMenu, 31, 5, "Calendar");
+        addCacheItem(cacheMenu, 32, 6, "Files and uploads");
+        addCacheItem(cacheMenu, 33, 7, "Other pages");
+        addCacheItem(cacheMenu, 21, 8, "Images");
+        addCacheItem(cacheMenu, 22, 9, "Styles");
+        addCacheItem(cacheMenu, 25, 10, "Scripts");
+        addCacheItem(cacheMenu, 23, 11, "Documents");
+        addCacheItem(cacheMenu, 35, 12, "PDF");
+        addCacheItem(cacheMenu, 24, 13, "Video");
+        addCacheItem(cacheMenu, 26, 14, "Audio");
+        addCacheItem(cacheMenu, 34, 15, "Large files (over 10 MB)");
         menu.add(Menu.NONE, 16, 8, "Cache limit");
         menu.add(Menu.NONE, 5, 9, "Clear cache");
         menu.add(Menu.NONE, 11, 10, "Hide menu button");
@@ -711,11 +714,19 @@ public class MainActivity extends Activity {
         if (autoCrawl != null) {
             autoCrawl.setChecked(prefs.getBoolean("auto_crawl", true));
         }
+        Map<String, Long> usage = new HashMap<>();
+        offlineStore.visitEntries((url, mime, size) ->
+                usage.merge(cacheKeyFor(url, mime), size, Long::sum));
         for (int id : CACHE_IDS) {
             MenuItem item = menu.findItem(id);
             if (item != null) {
                 String key = cacheKey(id);
                 item.setChecked(prefs.getBoolean(key, SiteCrawler.defaultFor(key)));
+                Long bytes = usage.get(key);
+                String label = cacheLabels.getOrDefault(id, String.valueOf(id));
+                item.setTitle(bytes == null || bytes == 0
+                        ? label
+                        : label + " (" + formatSize(bytes) + ")");
             }
         }
         MenuItem stopCaching = menu.findItem(8);
@@ -803,13 +814,34 @@ public class MainActivity extends Activity {
             case 26:
             case 34:
             case 35: {
-                String key = cacheKey(item.getItemId());
+                int id = item.getItemId();
+                String key = cacheKey(id);
                 boolean value = !prefs.getBoolean(key, SiteCrawler.defaultFor(key));
                 prefs.edit().putBoolean(key, value).apply();
                 item.setChecked(value);
                 // Prune on a worker: it scans the whole queue under the crawler lock.
                 new Thread(CrawlService::pruneQueue, "queue-prune").start();
-                Toast.makeText(this, item.getTitle() + (value ? ": cached" : ": skipped"),
+                String label = cacheLabels.getOrDefault(id, key);
+                if (!value) {
+                    long stored = storedBytes(key);
+                    if (stored > 0) {
+                        new AlertDialog.Builder(this)
+                                .setTitle(label)
+                                .setMessage("Delete the cached " + label + " ("
+                                        + formatSize(stored) + ") now?")
+                                .setPositiveButton("Delete", (dialog, which) ->
+                                        new Thread(() -> {
+                                            long freed = offlineStore.removeMatching(
+                                                    (u, m) -> key.equals(cacheKeyFor(u, m)));
+                                            runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                                                    "Freed " + formatSize(freed),
+                                                    Toast.LENGTH_SHORT).show());
+                                        }, "cache-delete").start())
+                                .setNegativeButton("Keep", null)
+                                .show();
+                    }
+                }
+                Toast.makeText(this, label + (value ? ": cached" : ": skipped"),
                         Toast.LENGTH_SHORT).show();
                 return true;
             }
@@ -870,6 +902,83 @@ public class MainActivity extends Activity {
                         Toast.makeText(this, "Caching site", Toast.LENGTH_SHORT).show();
                     }
                 });
+    }
+
+    private final Map<Integer, String> cacheLabels = new HashMap<>();
+
+    private void addCacheItem(SubMenu menu, int id, int order, String label) {
+        menu.add(Menu.NONE, id, order, label).setCheckable(true);
+        cacheLabels.put(id, label);
+    }
+
+    private static String cacheKeyFor(String url, String mime) {
+        String m = mime == null ? "" : mime.toLowerCase(Locale.US);
+        if (m.contains("html") || m.contains("xml") || m.contains("json")) {
+            String path = url.toLowerCase(Locale.US);
+            try {
+                URI uri = URI.create(url);
+                if (uri.getPath() != null) {
+                    path = uri.getPath().toLowerCase(Locale.US);
+                }
+            } catch (Exception ignored) {
+            }
+            if (path.contains("/inbox") || path.contains("/message")) {
+                return "cache_messages";
+            }
+            if (path.contains("/notification")) {
+                return "cache_notifications";
+            }
+            if (path.contains("to_do") || path.contains("todo")) {
+                return "cache_todo";
+            }
+            if (path.contains("calendar")) {
+                return "cache_calendar";
+            }
+            if (path.contains("/files/") || path.contains("/uploads/")
+                    || path.contains("/download") || path.contains("/documents/")) {
+                return "cache_files";
+            }
+            if (path.contains("/student_") || path.contains("/course") || path.contains("dashboard")) {
+                return "cache_enrolled";
+            }
+            return "cache_other_pages";
+        }
+        if (m.startsWith("image/")) {
+            return "cache_images";
+        }
+        if (m.contains("css") || m.contains("font") || m.contains("woff")) {
+            return "cache_styles";
+        }
+        if (m.contains("javascript")) {
+            return "cache_scripts";
+        }
+        if (m.startsWith("video/")) {
+            return "cache_video";
+        }
+        if (m.startsWith("audio/")) {
+            return "cache_audio";
+        }
+        if (m.contains("pdf")) {
+            return "cache_pdf";
+        }
+        return "cache_docs";
+    }
+
+    private long storedBytes(String key) {
+        long[] total = {0};
+        offlineStore.visitEntries((url, mime, size) -> {
+            if (key.equals(cacheKeyFor(url, mime))) {
+                total[0] += size;
+            }
+        });
+        return total[0];
+    }
+
+    private static String formatSize(long bytes) {
+        if (bytes >= 1024L * 1024L) {
+            return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
+        }
+        return Math.max(1, bytes / 1024) + " KB";
     }
 
     private static final int[] CACHE_IDS = {20, 27, 28, 29, 30, 31, 32, 33, 21, 22, 25, 23, 35, 24, 26, 34};

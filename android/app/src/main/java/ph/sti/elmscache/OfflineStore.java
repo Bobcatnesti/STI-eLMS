@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -38,6 +39,8 @@ import com.github.luben.zstd.ZstdOutputStreamNoFinalizer;
 class OfflineStore {
 
     static final long DEFAULT_LIMIT_BYTES = 500L * 1024 * 1024;
+    /** Entries older than this are evicted first when space is needed (never deleted on a timer). */
+    static final long TTL_MS = 30L * 24 * 60 * 60 * 1000;
 
     /** Index encoding codes for stored payloads. */
     static final int ENC_RAW = 0;
@@ -493,6 +496,13 @@ class OfflineStore {
         List<Map.Entry<String, Entry>> candidates = new ArrayList<>(index.entrySet());
         // Collections.sort (API 1) instead of List#sort (API 24).
         Collections.sort(candidates, (a, b) -> {
+            // Expired (older than the TTL) goes first, then keep class, then age.
+            final long now = System.currentTimeMillis();
+            boolean aExpired = now - a.getValue().time > TTL_MS;
+            boolean bExpired = now - b.getValue().time > TTL_MS;
+            if (aExpired != bExpired) {
+                return aExpired ? -1 : 1;
+            }
             int byClass = Integer.compare(a.getValue().keepClass, b.getValue().keepClass);
             return byClass != 0 ? byClass : Long.compare(a.getValue().time, b.getValue().time);
         });
@@ -569,6 +579,55 @@ class OfflineStore {
         if (indexPath.length() > 2 * liveThreshold) {
             compactIndex();
         }
+    }
+
+    interface EntryVisitor {
+        void visit(String url, String mime, long size);
+    }
+
+    /** Read-only walk over every stored entry (used for per-category sizes). */
+    synchronized void visitEntries(EntryVisitor visitor) {
+        ensureLoaded();
+        for (Map.Entry<String, Entry> item : index.entrySet()) {
+            Entry entry = item.getValue();
+            visitor.visit(item.getKey(), entry.mime, entry.size);
+        }
+    }
+
+    interface EntryFilter {
+        boolean matches(String url, String mime);
+    }
+
+    /** Removes every matching entry (file deleted when no longer referenced). @return bytes freed. */
+    synchronized long removeMatching(EntryFilter filter) {
+        ensureLoaded();
+        long freed = 0;
+        Iterator<Map.Entry<String, Entry>> it = index.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, Entry> item = it.next();
+            Entry entry = item.getValue();
+            if (!filter.matches(item.getKey(), entry.mime)) {
+                continue;
+            }
+            it.remove();
+            totalSize -= entry.size;
+            freed += entry.size;
+            boolean shared = false;
+            for (Entry other : index.values()) {
+                if (other.file.equals(entry.file)) {
+                    shared = true;
+                    break;
+                }
+            }
+            if (!shared) {
+                //noinspection ResultOfMethodCallIgnored
+                new File(dir, entry.file).delete();
+            }
+        }
+        if (freed > 0) {
+            compactIndex();
+        }
+        return freed;
     }
 
     /** Lowers the priority of every entry, e.g. when another account logs in. */
