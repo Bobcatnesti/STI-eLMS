@@ -45,7 +45,8 @@ struct ContentView: View {
                     },
                     onClearCache: clearCache,
                     onCacheLimit: { showCacheLimit = true },
-                    onDebugLog: { showDebugLog = true }
+                    onDebugLog: { showDebugLog = true },
+                    onStatus: { status = $0 }
                 )
             }
             .overlay(alignment: .bottomLeading) {
@@ -205,6 +206,17 @@ struct CacheMenu: View {
     let onClearCache: () -> Void
     let onCacheLimit: () -> Void
     let onDebugLog: () -> Void
+    let onStatus: (String) -> Void
+
+    /// Entry unchecked by the user, waiting for the delete confirmation.
+    private struct PendingDeletion {
+        let key: String
+        let label: String
+        let bytes: Int64
+    }
+
+    @State private var pendingDeletion: PendingDeletion?
+    @State private var showDeleteAlert = false
 
     var body: some View {
         Menu {
@@ -221,10 +233,14 @@ struct CacheMenu: View {
             Toggle("Wi-Fi Cache only", isOn: $model.wifiOnly)
             Toggle("Auto-crawl dashboard", isOn: $model.autoCrawl)
             Menu("What to cache") {
+                let usage = model.storedBytesByKey()
                 ForEach(Settings.cacheItems) { item in
-                    Toggle(item.label, isOn: Binding(
+                    Toggle(cacheLabel(item, bytes: usage[item.key]), isOn: Binding(
                         get: { model.cacheItem(item.key) },
-                        set: { model.setCacheItem(item.key, $0) }
+                        set: { value in
+                            model.setCacheItem(item.key, value)
+                            if !value { promptDeletion(of: item) }
+                        }
                     ))
                 }
             }
@@ -241,6 +257,49 @@ struct CacheMenu: View {
                 .background(.ultraThinMaterial, in: Circle())
         }
         .padding()
+        .alert(pendingDeletion?.label ?? "Delete cached content",
+               isPresented: $showDeleteAlert) {
+            Button("Delete", role: .destructive) { deletePending() }
+            Button("Keep", role: .cancel) { pendingDeletion = nil }
+        } message: {
+            if let pending = pendingDeletion {
+                Text("Delete the cached \(pending.label) (\(Settings.formatSize(pending.bytes))) now?")
+            }
+        }
+    }
+
+    /// "Video (312.4 MB)" once the category has stored entries.
+    private func cacheLabel(_ item: CacheItem, bytes: Int64?) -> String {
+        guard let bytes = bytes, bytes > 0 else { return item.label }
+        return "\(item.label) (\(Settings.formatSize(bytes)))"
+    }
+
+    /// Asks before deleting, and only when that category has stored data.
+    private func promptDeletion(of item: CacheItem) {
+        let stored = model.storedBytes(for: item.key)
+        guard stored > 0 else { return }
+        let pending = PendingDeletion(key: item.key, label: item.label, bytes: stored)
+        // Let the menu close before the alert is presented.
+        DispatchQueue.main.async {
+            pendingDeletion = pending
+            showDeleteAlert = true
+        }
+    }
+
+    /// Deletes the unchecked category off the main thread.
+    private func deletePending() {
+        guard let pending = pendingDeletion else { return }
+        pendingDeletion = nil
+        onStatus("Deleting \(pending.label)...")
+        let key = pending.key
+        DispatchQueue.global(qos: .utility).async {
+            let freed = OfflineStore.shared.removeMatching { url, mime in
+                Settings.cacheKeyFor(url, mime) == key
+            }
+            DispatchQueue.main.async {
+                onStatus("Freed \(Settings.formatSize(freed))")
+            }
+        }
     }
 }
 

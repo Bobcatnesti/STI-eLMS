@@ -26,6 +26,10 @@ struct OfflineEntry {
 final class OfflineStore {
     static let shared = OfflineStore()
 
+    /// Entries older than this are evicted first when space is needed.
+    /// Nothing is deleted on a timer: the TTL only reorders eviction.
+    static let ttlMs: Int64 = 30 * 24 * 60 * 60 * 1000
+
     private let lock = NSLock()
     private let dir: URL
     private let indexPath: URL
@@ -257,10 +261,16 @@ final class OfflineStore {
         }
     }
 
-    /// Evicts lowest keep-class, then oldest, until the store fits the limit.
+    /// Evicts expired entries first, then lowest keep-class, then oldest,
+    /// until the store fits the limit. Expiry only reorders eviction:
+    /// nothing is deleted on a timer.
     private func evictIfNeeded() -> Bool {
         if totalSize <= limitBytes { return false }
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
         let victims = index.sorted { a, b in
+            let aExpired = now - a.value.time > Self.ttlMs
+            let bExpired = now - b.value.time > Self.ttlMs
+            if aExpired != bExpired { return aExpired }
             if a.value.keepClass != b.value.keepClass {
                 return a.value.keepClass < b.value.keepClass
             }
@@ -306,6 +316,43 @@ final class OfflineStore {
             if evictIfNeeded() {
                 compactIndex()
             }
+        }
+    }
+
+    /// Read-only walk over every stored entry, e.g. to sum sizes per
+    /// "What to cache" category. The visitor runs under the store lock, so it
+    /// must not call back into the store.
+    func visitEntries(_ visit: (_ url: String, _ mime: String, _ size: Int64) -> Void) {
+        withLock {
+            for (url, entry) in index {
+                visit(url, entry.mime, entry.size)
+            }
+        }
+    }
+
+    /// Removes every matching entry. Payload files are content-addressed and
+    /// shared, so a file is deleted only when no remaining entry references
+    /// it; the index is compacted afterwards.
+    /// - Returns: bytes freed.
+    @discardableResult
+    func removeMatching(_ matches: (_ url: String, _ mime: String) -> Bool) -> Int64 {
+        withLock {
+            // Collect first: mutating `index` while iterating it is unsafe.
+            var removed: [(String, OfflineEntry)] = []
+            for (url, entry) in index where matches(url, entry.mime) {
+                removed.append((url, entry))
+            }
+            var freed: Int64 = 0
+            for (url, entry) in removed {
+                index.removeValue(forKey: url)
+                totalSize -= entry.size
+                freed += entry.size
+                releaseFile(entry.file)
+            }
+            if freed > 0 {
+                compactIndex()
+            }
+            return freed
         }
     }
 

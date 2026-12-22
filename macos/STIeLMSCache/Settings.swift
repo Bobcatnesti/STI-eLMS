@@ -36,6 +36,48 @@ enum Settings {
         key != "cache_finished"
     }
 
+    /// "312.4 MB" / "512 KB": the suffix shown on the "What to cache" menu
+    /// entries, formatted like the Android app.
+    static func formatSize(_ bytes: Int64) -> String {
+        if bytes >= 1024 * 1024 {
+            return String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
+        }
+        return "\(max(1, bytes / 1024)) KB"
+    }
+
+    /// Which "What to cache" entry a stored URL belongs to: the MIME type
+    /// decides for assets, the URL path for page types. Mirrors the Android
+    /// app's cacheKeyFor, so an entry lands in the same category on every
+    /// platform.
+    static func cacheKeyFor(_ url: String, _ mime: String) -> String {
+        let m = mime.lowercased()
+        if m.contains("html") || m.contains("xml") || m.contains("json") {
+            var path = url.lowercased()
+            if let parsed = URL(string: url) {
+                path = parsed.path.lowercased()
+            }
+            if path.contains("/inbox") || path.contains("/message") { return "cache_messages" }
+            if path.contains("/notification") { return "cache_notifications" }
+            if path.contains("to_do") || path.contains("todo") { return "cache_todo" }
+            if path.contains("calendar") { return "cache_calendar" }
+            if path.contains("/files/") || path.contains("/uploads/")
+                || path.contains("/download") || path.contains("/documents/") {
+                return "cache_files"
+            }
+            if path.contains("/student_") || path.contains("/course") || path.contains("dashboard") {
+                return "cache_enrolled"
+            }
+            return "cache_other_pages"
+        }
+        if m.hasPrefix("image/") { return "cache_images" }
+        if m.contains("css") || m.contains("font") || m.contains("woff") { return "cache_styles" }
+        if m.contains("javascript") { return "cache_scripts" }
+        if m.hasPrefix("video/") { return "cache_video" }
+        if m.hasPrefix("audio/") { return "cache_audio" }
+        if m.contains("pdf") { return "cache_pdf" }
+        return "cache_docs"
+    }
+
     static func bool(_ key: String, _ fallback: Bool) -> Bool {
         guard defaults.object(forKey: key) != nil else { return fallback }
         return defaults.bool(forKey: key)
@@ -135,6 +177,24 @@ final class AppModel: ObservableObject {
     func setCacheItem(_ key: String, _ value: Bool) {
         cacheItems[key] = value
         Settings.setBool(key, value)
+    }
+
+    /// Stored bytes per "What to cache" key, for the menu labels.
+    func storedBytesByKey() -> [String: Int64] {
+        var usage: [String: Int64] = [:]
+        OfflineStore.shared.visitEntries { url, mime, size in
+            usage[Settings.cacheKeyFor(url, mime), default: 0] += size
+        }
+        return usage
+    }
+
+    /// Stored bytes for one "What to cache" key.
+    func storedBytes(for key: String) -> Int64 {
+        var total: Int64 = 0
+        OfflineStore.shared.visitEntries { url, mime, size in
+            if Settings.cacheKeyFor(url, mime) == key { total += size }
+        }
+        return total
     }
 
     /// Applies a new limit to the store immediately (evicts if needed).
