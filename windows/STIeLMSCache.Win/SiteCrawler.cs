@@ -481,23 +481,22 @@ internal sealed class SiteCrawler
                 DebugLog.D($"skip type {mime} {url}");
                 return result;
             }
-            // Check the advertised size before downloading: a large video with
-            // "large files" off should not be buffered into memory first.
+            // Cap the read at what could ever be kept: the 10 MB large-file
+            // threshold when large files are off, otherwise the store limit
+            // (Put drops anything above it). The advertised length is checked
+            // for every body first - reading 500 MB only to have Put reject it
+            // wastes bandwidth and spikes memory - and chunked bodies without
+            // a length are abandoned as soon as they pass the cap.
+            long cap = _config.LargeFiles
+                ? _store.LimitBytes
+                : Math.Min(LargeFileBytes, _store.LimitBytes);
             long? contentLength = response.Content.Headers.ContentLength;
-            if (!_config.LargeFiles && contentLength > LargeFileBytes)
+            if (contentLength > cap)
             {
                 DebugLog.D($"skip large ({contentLength}B) {url}");
                 return result;
             }
-            // Responses without a length (chunked) were buffered whole. Cap the
-            // read at what could ever be kept: the 10 MB large-file threshold
-            // when large files are off, otherwise the store limit (Put drops
-            // anything above it). Oversized bodies are abandoned early instead
-            // of being read into memory in full.
-            long cap = _config.LargeFiles
-                ? _store.LimitBytes
-                : Math.Min(LargeFileBytes, _store.LimitBytes);
-            byte[]? data = await ReadCappedAsync(response.Content, cap, token);
+            byte[]? data = await ReadCappedAsync(response.Content, cap, contentLength, token);
             if (data == null)
             {
                 DebugLog.D($"skip large (over {cap}B) {url}");
@@ -512,10 +511,14 @@ internal sealed class SiteCrawler
 
     /// <summary>Reads the body, or null when it exceeds <paramref name="cap"/> bytes.</summary>
     private static async Task<byte[]?> ReadCappedAsync(HttpContent content, long cap,
-        CancellationToken token)
+        long? contentLength, CancellationToken token)
     {
         await using Stream stream = await content.ReadAsStreamAsync(token);
-        using var buffer = new MemoryStream();
+        // One exact allocation when the length is known and sane; no growth
+        // doubling for the usual page.
+        int capacity = contentLength is long length && length > 0 && length <= cap
+            && length <= int.MaxValue ? (int)length : 0;
+        using var buffer = new MemoryStream(capacity);
         byte[] chunk = new byte[81920];
         int read;
         while ((read = await stream.ReadAsync(chunk, token)) > 0)

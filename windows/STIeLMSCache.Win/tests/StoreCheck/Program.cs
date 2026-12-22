@@ -48,6 +48,8 @@ internal static class Program
             BinaryStoredRaw();
             OldIndexFormat();
             EvictionKeepsSharedFile();
+            ImmediateEvictionIsNotCounted();
+            CorruptCompressedPayloadIsRefused();
             RemoveMatchingPrunesSharedFiles();
             TtlEvictsExpiredFirst();
             ConcurrentWritersAndReader();
@@ -230,6 +232,51 @@ internal static class Program
         {
             AppSettings.CacheLimitMb = 500;
         }
+    }
+
+    private static void ImmediateEvictionIsNotCounted()
+    {
+        Console.WriteLine("-- a put evicted on arrival reports false");
+        AppSettings.CacheLimitMb = 1; // 1 MB
+        try
+        {
+            string dir = NewDir("selfevict");
+            var store = new OfflineStore(dir);
+            byte[] a = RandomBytes(400 * 1024, seed: 21);
+            byte[] b = RandomBytes(400 * 1024, seed: 22);
+            byte[] c = RandomBytes(400 * 1024, seed: 23);
+            Check(store.Put("https://elms.sti.edu/keep/a", "application/octet-stream", a, 7), "put A");
+            Check(store.Put("https://elms.sti.edu/keep/b", "application/octet-stream", b, 7), "put B");
+            // C has the lowest keep class in a full store, so eviction picks it
+            // first: Put must report that it was not stored.
+            Check(!store.Put("https://elms.sti.edu/low/c", "application/octet-stream", c, 0),
+                "put of the eviction victim returns false");
+            Check(!store.Has("https://elms.sti.edu/low/c"), "victim is not served");
+            Check(store.Count == 2, "victim is not in the index");
+            Check(store.Bytes == 800L * 1024, "byte total counts only kept entries");
+            var reloaded = new OfflineStore(dir);
+            Check(reloaded.Count == 2, "reloaded index has no victim line");
+        }
+        finally
+        {
+            AppSettings.CacheLimitMb = 500;
+        }
+    }
+
+    private static void CorruptCompressedPayloadIsRefused()
+    {
+        Console.WriteLine("-- corrupt compressed payload is refused");
+        string dir = NewDir("corrupt");
+        const string url = "https://elms.sti.edu/corrupt";
+        const string name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        // zstd magic followed by garbage: decompression fails.
+        File.WriteAllBytes(Path.Combine(dir, name),
+            new byte[] { 0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x01, 0x02, 0x03 });
+        File.WriteAllText(Path.Combine(dir, "index.tsv"),
+            url + "\t" + name + "\ttext/html\t123\t8\t3\t2\n");
+        var store = new OfflineStore(dir);
+        Check(store.Read(url) == null, "read of corrupt zstd returns null, no throw");
+        Check(store.Open(url) == null, "open of corrupt zstd returns null, no throw");
     }
 
     private static void RemoveMatchingPrunesSharedFiles()

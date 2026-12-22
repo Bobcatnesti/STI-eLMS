@@ -934,6 +934,8 @@ public sealed class MainForm : Form
     {
         _crawler?.Stop();
         Text = "STI eLMS";
+        // A later login in this session may auto-crawl again.
+        _autoCrawlStarted = false;
     }
 
     // ------------------------------------------------------------- dialogs
@@ -1174,7 +1176,14 @@ public sealed class MainForm : Form
             if (WindowState == FormWindowState.Minimized)
             {
                 // Freeze the browser process while hidden: no CPU, low memory.
-                await _webView.CoreWebView2.TrySuspendAsync();
+                bool suspended = await _webView.CoreWebView2.TrySuspendAsync();
+                // The window can be restored while the suspend is still in
+                // flight (the Resume below then hits a not-yet-suspended view):
+                // resume again so the page is not frozen while visible.
+                if (suspended && WindowState != FormWindowState.Minimized)
+                {
+                    _webView.CoreWebView2.Resume();
+                }
             }
             else if (WindowState is FormWindowState.Normal or FormWindowState.Maximized)
             {

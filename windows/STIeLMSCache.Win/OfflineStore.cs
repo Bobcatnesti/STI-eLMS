@@ -82,6 +82,17 @@ internal sealed class OfflineStore
     public long LimitBytes => Math.Max(1, AppSettings.CacheLimitMb) * 1024L * 1024L;
 
     /// <summary>
+    /// Upper bound for one stored payload, compressed or plain. Nothing larger
+    /// than the cache limit is ever stored (Put enforces it), with a 64 MB
+    /// floor for entries written before the limit was lowered. A corrupt or
+    /// hostile file is refused instead of being inflated into an OOM.
+    /// </summary>
+    private long MaxPayloadBytes => Math.Max(64L * 1024 * 1024, LimitBytes);
+
+    /// <summary>The zstd API takes an int; the cap itself may exceed 2 GB.</summary>
+    private int MaxInflateBytes => (int)Math.Min(int.MaxValue, MaxPayloadBytes);
+
+    /// <summary>
     /// Resolves an index file name to a full path. Rejects anything that is
     /// not a plain SHA-1 hex name or that would land outside the cache dir.
     /// </summary>
@@ -300,37 +311,20 @@ internal sealed class OfflineStore
             // memory first. Only text is compressed, and text responses are small.
             using (stream)
             {
-                var buffer = new MemoryStream();
-                try
+                byte[]? plain = encoding switch
                 {
-                    if (encoding == EncGzip)
-                    {
-                        using var gzip = new GZipStream(stream, CompressionMode.Decompress);
-                        gzip.CopyTo(buffer);
-                    }
-                    else if (encoding == EncZstd)
-                    {
-                        byte[]? plain = ZstdDecompress(ReadAll(stream));
-                        if (plain == null)
-                        {
-                            buffer.Dispose();
-                            return null;
-                        }
-                        buffer.Write(plain, 0, plain.Length);
-                    }
-                    else
-                    {
-                        buffer.Dispose();
-                        return null;
-                    }
-                }
-                catch
+                    EncGzip => InflateGzip(stream, MaxInflateBytes),
+                    EncZstd => ReadAll(stream, MaxPayloadBytes) is { } stored
+                        ? ZstdDecompress(stored, MaxInflateBytes)
+                        : null,
+                    _ => null
+                };
+                if (plain == null)
                 {
-                    buffer.Dispose();
-                    throw;
+                    return null;
                 }
-                buffer.Position = 0;
-                return (buffer, mime);
+                // MemoryStream over the inflated array: no second copy of the page.
+                return (new MemoryStream(plain, writable: false), mime);
             }
         }
         catch (IOException)
@@ -339,6 +333,11 @@ internal sealed class OfflineStore
         }
         catch (UnauthorizedAccessException)
         {
+            return null;
+        }
+        catch (InvalidDataException)
+        {
+            // Corrupt compressed payload: same as missing, never a crash.
             return null;
         }
     }
@@ -367,20 +366,19 @@ internal sealed class OfflineStore
                 FileAccess.Read, FileShare.Read | FileShare.Delete);
             if (encoding == EncRaw)
             {
-                using var plain = new MemoryStream();
+                using var plain = new MemoryStream(
+                    (int)Math.Min(stream.Length, 16 * 1024 * 1024));
                 stream.CopyTo(plain);
                 return plain.ToArray();
             }
             if (encoding == EncGzip)
             {
-                using var gzip = new GZipStream(stream, CompressionMode.Decompress);
-                using var inflated = new MemoryStream();
-                gzip.CopyTo(inflated);
-                return inflated.ToArray();
+                return InflateGzip(stream, MaxInflateBytes);
             }
             if (encoding == EncZstd)
             {
-                return ZstdDecompress(ReadAll(stream));
+                byte[]? stored = ReadAll(stream, MaxPayloadBytes);
+                return stored == null ? null : ZstdDecompress(stored, MaxInflateBytes);
             }
             return null;
         }
@@ -389,6 +387,10 @@ internal sealed class OfflineStore
             return null;
         }
         catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
+        catch (InvalidDataException)
         {
             return null;
         }
@@ -446,6 +448,7 @@ internal sealed class OfflineStore
             };
             List<string> evicted;
             string? replaced;
+            bool kept;
             lock (_lock)
             {
                 replaced = null;
@@ -457,10 +460,18 @@ internal sealed class OfflineStore
                 _index[url] = entry;
                 _totalSize += stored.Length;
                 evicted = EvictIfNeeded();
+                // The new entry can be the first victim (lowest keep class in
+                // a full store). Then nothing was stored: no index line and no
+                // "cached" count for it - and the compaction below drops any
+                // older line this URL still has.
+                kept = _index.ContainsKey(url);
             }
             // Index-file I/O happens outside _lock: the UI thread only ever
             // waits for the in-memory update above.
-            AppendIndex(url, entry);
+            if (kept)
+            {
+                AppendIndex(url, entry);
+            }
             bool evictedAny = evicted.Count > 0;
             if (replaced != null)
             {
@@ -474,8 +485,8 @@ internal sealed class OfflineStore
             {
                 CompactIndexLocked();
             }
+            return kept;
         }
-        return true;
     }
 
     /// <summary>
@@ -835,8 +846,11 @@ internal sealed class OfflineStore
         }
     }
 
-    /// <summary>@return the plain bytes, or null when the payload or dictionary is unusable.</summary>
-    private static byte[]? ZstdDecompress(byte[] stored)
+    /// <summary>
+    /// @return the plain bytes, or null when the payload or dictionary is
+    /// unusable or the frame inflates past <paramref name="maxBytes"/>.
+    /// </summary>
+    private static byte[]? ZstdDecompress(byte[] stored, int maxBytes)
     {
         Decompressor? decompressor = ThreadDecompressor();
         if (decompressor == null)
@@ -845,7 +859,7 @@ internal sealed class OfflineStore
         }
         try
         {
-            return decompressor.Unwrap(stored).ToArray();
+            return decompressor.Unwrap(stored, maxBytes).ToArray();
         }
         catch (Exception)
         {
@@ -855,10 +869,37 @@ internal sealed class OfflineStore
         }
     }
 
-    private static byte[] ReadAll(Stream stream)
+    private static byte[]? InflateGzip(Stream stream, long cap)
     {
-        using var buffer = new MemoryStream();
-        stream.CopyTo(buffer);
+        using var gzip = new GZipStream(stream, CompressionMode.Decompress);
+        return ReadAll(gzip, cap);
+    }
+
+    /// <summary>
+    /// Reads the whole stream, or null when it is longer than
+    /// <paramref name="cap"/> bytes: a truncated/corrupt payload must not grow
+    /// memory without bound.
+    /// </summary>
+    private static byte[]? ReadAll(Stream stream, long cap)
+    {
+        if (stream.CanSeek && stream.Length > cap)
+        {
+            return null;
+        }
+        // Pre-size for the usual small payload instead of doubling repeatedly;
+        // the cap keeps a huge stream from reserving gigabytes up front.
+        using var buffer = new MemoryStream(
+            stream.CanSeek ? (int)Math.Min(stream.Length, 16 * 1024 * 1024) : 0);
+        byte[] chunk = new byte[81920];
+        int read;
+        while ((read = stream.Read(chunk, 0, chunk.Length)) > 0)
+        {
+            if (buffer.Length + read > cap)
+            {
+                return null;
+            }
+            buffer.Write(chunk, 0, read);
+        }
         return buffer.ToArray();
     }
 

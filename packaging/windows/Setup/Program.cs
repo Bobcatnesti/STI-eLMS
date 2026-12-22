@@ -12,6 +12,10 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        // High DPI and visual styles for the message boxes; the manifest no
+        // longer declares DPI awareness itself (WFAC010).
+        ApplicationConfiguration.Initialize();
+
         // Random name: two setups running at once (or a leftover file from a
         // killed run) must not collide in the temp directory.
         string msiPath = Path.Combine(Path.GetTempPath(),

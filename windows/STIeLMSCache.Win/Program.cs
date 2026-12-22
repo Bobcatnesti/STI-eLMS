@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace STIeLMSCache;
@@ -9,6 +10,28 @@ internal static class Program
     private static void Main()
     {
         ApplicationConfiguration.Initialize();
+
+        // One instance per session: both would write the same cache index with
+        // per-process locks, and WebView2 locks the shared profile folder
+        // anyway. A second launch just says so and exits.
+        using var mutex = new Mutex(false, @"Local\STIeLMSCache.SingleInstance");
+        bool owned;
+        try
+        {
+            owned = mutex.WaitOne(0);
+        }
+        catch (AbandonedMutexException)
+        {
+            // The previous instance crashed without releasing it: we own it now.
+            owned = true;
+        }
+        if (!owned)
+        {
+            MessageBox.Show(
+                "STI eLMS is already running. Look for it in the taskbar or the notification area.",
+                "STI eLMS", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
 
         // Catch anything that escapes the UI handlers or a background thread:
         // log it, tell the user, and keep the app alive where possible.

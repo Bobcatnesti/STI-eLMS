@@ -13,22 +13,31 @@ internal static class AppSettings
 
     public static void Init()
     {
-        string dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "STI eLMS Cache");
-        Directory.CreateDirectory(dir);
-        _path = Path.Combine(dir, "settings.conf");
-        if (!File.Exists(_path))
+        try
         {
-            return;
-        }
-        foreach (string line in File.ReadAllLines(_path))
-        {
-            int eq = line.IndexOf('=');
-            if (eq > 0)
+            string dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "STI eLMS Cache");
+            Directory.CreateDirectory(dir);
+            _path = Path.Combine(dir, "settings.conf");
+            if (!File.Exists(_path))
             {
-                Values[line[..eq]] = line[(eq + 1)..];
+                return;
             }
+            foreach (string line in File.ReadAllLines(_path))
+            {
+                int eq = line.IndexOf('=');
+                if (eq > 0)
+                {
+                    Values[line[..eq]] = line[(eq + 1)..];
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            // A locked or unreadable settings file must not stop startup:
+            // defaults apply for this session and the failure is logged.
+            DebugLog.E("settings load failed: " + ex.Message);
         }
     }
 

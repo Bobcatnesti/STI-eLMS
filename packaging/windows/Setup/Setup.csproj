@@ -9,6 +9,7 @@
     <AssemblyName>STIeLMS-setup</AssemblyName>
     <RootNamespace>STIeLMSSetup</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <Version>1.0.0</Version>
     <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
