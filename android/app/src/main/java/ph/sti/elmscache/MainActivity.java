@@ -87,6 +87,8 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences("settings", MODE_PRIVATE);
         DebugLog.setEnabled(prefs.getBoolean("debug_log", false));
         offlineStore = OfflineStore.getInstance(this);
+        // Parse the offline index off the main thread so the first request never janks.
+        new Thread(() -> offlineStore.count(), "store-preload").start();
 
         FrameLayout root = new FrameLayout(this);
 
@@ -796,8 +798,8 @@ public class MainActivity extends Activity {
                 boolean value = !prefs.getBoolean(key, SiteCrawler.defaultFor(key));
                 prefs.edit().putBoolean(key, value).apply();
                 item.setChecked(value);
-                CrawlService.pruneQueue(); // drop queued URLs of a type just disabled
-                Toast.makeText(this, item.getTitle() + (value ? ": cached" : ": skipped"),
+                // Prune on a worker: it scans the whole queue under the crawler lock.
+                new Thread(CrawlService::pruneQueue, "queue-prune").start();                Toast.makeText(this, item.getTitle() + (value ? ": cached" : ": skipped"),
                         Toast.LENGTH_SHORT).show();
                 return true;
             }

@@ -144,6 +144,8 @@ class SiteCrawler {
     private static final long MEMORY_PAUSE_TIMEOUT_MS = 60000;
     private static final int MIN_BATTERY = 15;
     private static final long LARGE_FILE_BYTES = 10L * 1024 * 1024;
+    /** Markup/CSS is parsed in memory, so it keeps a hard cap even with large files on. */
+    private static final long MARKUP_MAX_BYTES = 32L * 1024 * 1024;
 
     private static final Pattern LINK = Pattern.compile(
             "(?:href|src|action|data-src)\\s*=\\s*[\"']([^\"'#][^\"']*)[\"']",
@@ -607,10 +609,10 @@ class SiteCrawler {
             try (InputStream in = openStream(connection)) {
                 long maxBytes = config.largeFiles ? Long.MAX_VALUE : LARGE_FILE_BYTES;
                 if (isMarkup(mime) || mime.contains("css")) {
-                    // Markup and CSS are small and needed as text for link
-                    // extraction, so they stay in memory.
+                    // Markup and CSS are parsed in memory for link extraction,
+                    // so they keep a hard cap even when large files are allowed.
                     int hint = length > 0 ? (int) Math.min(length, 8L * 1024 * 1024) : 8192;
-                    byte[] data = readAll(in, maxBytes, hint);
+                    byte[] data = readAll(in, Math.min(maxBytes, MARKUP_MAX_BYTES), hint);
                     if (data != null) {
                         result.mime = mime;
                         result.data = data;
