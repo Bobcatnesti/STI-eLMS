@@ -151,7 +151,9 @@ final class SiteCrawler {
     private let startUrl: String
     private let userAgent: String
     private let cookieProvider: (String) -> String?
-    private let requireWifi: Bool
+    /// Read live on every network check: turning "Wi-Fi Cache only" off
+    /// while a crawl is paused waiting for Wi-Fi must let it continue.
+    private let wifiRequired: () -> Bool
     private let lowMemory: Bool
     private let delay: TimeInterval
     private let maxPages: Int
@@ -173,12 +175,12 @@ final class SiteCrawler {
     private var backoffUntil = Date.distantPast
 
     init(store: OfflineStore, startUrl: String, userAgent: String,
-         cookieProvider: @escaping (String) -> String?, requireWifi: Bool) {
+         cookieProvider: @escaping (String) -> String?, wifiRequired: @escaping () -> Bool) {
         self.store = store
         self.startUrl = startUrl
         self.userAgent = userAgent
         self.cookieProvider = cookieProvider
-        self.requireWifi = requireWifi
+        self.wifiRequired = wifiRequired
 
         // Weak hardware: fewer parallel downloads, longer pauses, fewer pages.
         let memory = ProcessInfo.processInfo.physicalMemory
@@ -395,7 +397,7 @@ final class SiteCrawler {
             return
         }
 
-        if requireWifi && !NetworkMonitor.shared.isWifiOrWiredNow {
+        if wifiRequired() && !NetworkMonitor.shared.isWifiOrWiredNow {
             requeue(item)
             report(paused: true, note: "Paused - waiting for Wi-Fi")
             Thread.sleep(forTimeInterval: 5)

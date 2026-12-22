@@ -50,8 +50,8 @@ struct ContentView: View {
                 )
             }
             .overlay(alignment: .bottomLeading) {
-                if !status.isEmpty {
-                    Text(status)
+                if !statusText.isEmpty {
+                    Text(statusText)
                         .font(.caption)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
@@ -90,6 +90,11 @@ struct ContentView: View {
             }
     }
 
+    /// Download messages take over the status capsule while active.
+    private var statusText: String {
+        web.downloadStatus.isEmpty ? status : web.downloadStatus
+    }
+
     // MARK: - Crawling
 
     private func startCrawl() {
@@ -126,7 +131,7 @@ struct ContentView: View {
                     startUrl: startUrl.absoluteString,
                     userAgent: web.userAgent.isEmpty ? WebController.fallbackUserAgent : web.userAgent,
                     cookieProvider: { url in jar.header(for: URL(string: url) ?? startUrl) },
-                    requireWifi: Settings.wifiOnly
+                    wifiRequired: { Settings.wifiOnly }
                 )
                 crawler.onCookiesReceived = { cookies in
                     jar.update(cookies)

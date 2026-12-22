@@ -20,6 +20,8 @@ final class WebController: NSObject, ObservableObject {
     /// Set when another eLMS account signs in on this install; the view shows
     /// it once and clears it.
     @Published var accountNotice: String?
+    /// Transient download message shown by ContentView's status capsule.
+    @Published var downloadStatus = ""
 
     private(set) var userAgent = ""
 
@@ -261,6 +263,43 @@ final class WebController: NSObject, ObservableObject {
             }
         }
     }
+
+    // MARK: - Downloads
+
+    /// Shows a download message in ContentView's status capsule. Finished
+    /// and failed messages clear themselves after a few seconds.
+    func showDownloadStatus(_ message: String, sticky: Bool) {
+        downloadStatus = message
+        guard !sticky else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            if self?.downloadStatus == message {
+                self?.downloadStatus = ""
+            }
+        }
+    }
+
+    /// Documents/Downloads, visible in Files (file sharing is enabled in
+    /// Info.plist). Existing files are never overwritten: "name (1).ext".
+    private nonisolated static func downloadDestination(_ suggestedFilename: String) -> URL? {
+        let manager = FileManager.default
+        guard let documents = manager.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let directory = documents.appendingPathComponent("Downloads", isDirectory: true)
+        try? manager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: nil)
+        var name = (suggestedFilename as NSString).lastPathComponent
+        if name.isEmpty { name = "download" }
+        var candidate = directory.appendingPathComponent(name)
+        let base = candidate.deletingPathExtension().lastPathComponent
+        let ext = candidate.pathExtension
+        var index = 1
+        while manager.fileExists(atPath: candidate.path) {
+            let numbered = ext.isEmpty ? "\(base) (\(index))" : "\(base) (\(index)).\(ext)"
+            candidate = directory.appendingPathComponent(numbered)
+            index += 1
+        }
+        return candidate
+    }
 }
 
 extension WebController: WKNavigationDelegate {
@@ -295,7 +334,29 @@ extension WebController: WKNavigationDelegate {
             }
             return
         }
+        // A link marked for download must not navigate the web view.
+        if navigationAction.shouldPerformDownload {
+            decisionHandler(.download)
+            return
+        }
         decisionHandler(.allow)
+    }
+
+    nonisolated func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        // Types the web view cannot display (archives, installers, ...)
+        // are downloaded instead of showing a blank page.
+        decisionHandler(navigationResponse.canShowMIMEType ? .allow : .download)
+    }
+
+    nonisolated func webView(_ webView: WKWebView, navigationAction: WKNavigationAction,
+                 didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    nonisolated func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse,
+                 didBecome download: WKDownload) {
+        download.delegate = self
     }
 
     nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -389,6 +450,31 @@ extension WebController: WKNavigationDelegate {
         "microsoftonline.com", "microsoftonline-p.com", "microsoft.com",
         "live.com", "office.com", "msauth.net", "msftauth.net", "windows.net"
     ]
+}
+
+extension WebController: WKDownloadDelegate {
+    nonisolated func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
+                 suggestedFilename: String,
+                 completionHandler: @escaping (URL?) -> Void) {
+        let destination = Self.downloadDestination(suggestedFilename)
+        let name = destination?.lastPathComponent ?? suggestedFilename
+        Task { @MainActor in
+            self.showDownloadStatus("Downloading \(name)...", sticky: true)
+        }
+        completionHandler(destination)
+    }
+
+    nonisolated func downloadDidFinish(_ download: WKDownload) {
+        Task { @MainActor in
+            self.showDownloadStatus("Download finished", sticky: false)
+        }
+    }
+
+    nonisolated func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        Task { @MainActor in
+            self.showDownloadStatus("Download failed: \(error.localizedDescription)", sticky: false)
+        }
+    }
 }
 
 extension WebController: WKUIDelegate {
