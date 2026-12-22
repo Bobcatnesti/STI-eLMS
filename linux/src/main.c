@@ -64,6 +64,7 @@ typedef struct {
     GtkWidget *stop_item;
     GtkCheckMenuItem *check_cache_first;
     GtkCheckMenuItem *check_data_saver;
+    GtkCheckMenuItem *check_auto_crawl;
     GtkCheckMenuItem *check_wifi_only;
     GtkCheckMenuItem *check_debug;
     GtkCheckMenuItem *check_cache_items[CACHE_ITEM_COUNT];
@@ -289,6 +290,8 @@ static void sync_menu_checks(void) {
                                    settings_get_bool("cache_first", FALSE));
     gtk_check_menu_item_set_active(app.check_data_saver,
                                    settings_get_bool("block_images", FALSE));
+    gtk_check_menu_item_set_active(app.check_auto_crawl,
+                                   settings_get_bool("auto_crawl", TRUE));
     gtk_check_menu_item_set_active(app.check_wifi_only,
                                    settings_get_bool("wifi_only", TRUE));
     gtk_check_menu_item_set_active(app.check_debug,
@@ -723,6 +726,19 @@ static void on_menu_data_saver(GtkCheckMenuItem *item, gpointer data) {
     set_status(value ? "Data saver on - images blocked" : "Data saver off");
 }
 
+static void on_menu_auto_crawl(GtkCheckMenuItem *item, gpointer data) {
+    if (app.syncing_menu) {
+        return;
+    }
+    gboolean value = gtk_check_menu_item_get_active(item);
+    settings_set_bool("auto_crawl", value);
+    set_status(value ? "Auto-crawl enabled" : "Auto-crawl disabled");
+    if (value && !site_crawler_is_running(app.crawler)) {
+        /* Turning it on means "start caching now", not "next launch". */
+        request_cookies_then_start_crawl(settings_get_bool("wifi_only", TRUE));
+    }
+}
+
 static void on_menu_wifi_only(GtkCheckMenuItem *item, gpointer data) {
     if (app.syncing_menu) {
         return;
@@ -1014,6 +1030,9 @@ static void build_menu(void) {
     app.check_data_saver = GTK_CHECK_MENU_ITEM(add_check_item(app.menu,
         "Data saver", settings_get_bool("block_images", FALSE),
         G_CALLBACK(on_menu_data_saver), NULL));
+    app.check_auto_crawl = GTK_CHECK_MENU_ITEM(add_check_item(app.menu,
+        "Auto-crawl", settings_get_bool("auto_crawl", TRUE),
+        G_CALLBACK(on_menu_auto_crawl), NULL));
     app.check_wifi_only = GTK_CHECK_MENU_ITEM(add_check_item(app.menu,
         "Wi-Fi Cache only", settings_get_bool("wifi_only", TRUE),
         G_CALLBACK(on_menu_wifi_only), NULL));
@@ -1373,6 +1392,7 @@ static void on_window_destroy(GtkWidget *widget, gpointer data) {
     app.stop_item = NULL;
     app.check_cache_first = NULL;
     app.check_data_saver = NULL;
+    app.check_auto_crawl = NULL;
     app.check_wifi_only = NULL;
     app.check_debug = NULL;
     for (guint i = 0; i < CACHE_ITEM_COUNT; i++) {

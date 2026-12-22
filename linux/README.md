@@ -48,6 +48,8 @@ sudo make install   # binary, .desktop entry, icon and zstd dictionary (PREFIX=/
   - **Cache-first**: switches WebKit's cache model between network-first
     (`WEB_BROWSER`) and cache-first (`DOCUMENT_VIEWER`).
   - **Data saver**: blocks images.
+  - **Auto-crawl**: starts caching automatically on the dashboard after login
+    (default on). Turning it on starts a crawl right away when none is running.
   - **Wi-Fi Cache only**: the crawler pauses while only mobile data is
     available (wired ethernet counts as allowed).
   - **What to cache**: per-type switches - enrolled/finished courses,
@@ -61,8 +63,9 @@ sudo make install   # binary, .desktop entry, icon and zstd dictionary (PREFIX=/
   - **Cache limit...**: 100-8000 MB (default 500 MB).
   - **Clear cache**
   - **Debug logging** and **Debug log...** (300-line in-app log, view/save)
-- The crawler starts automatically on the dashboard after login (can be turned
-  off with `auto_crawl=false` in `settings.conf`). It uses a priority queue
+- The crawler starts automatically on the dashboard after login (toggle
+  **Auto-crawl** in the menu or set `auto_crawl=false` in `settings.conf`). It
+  uses a priority queue
   ordered by content category, dedupes via canonical URL hashes, waits 750 ms
   between requests, backs off 30 s on HTTP 429/503, skips logout/delete URLs,
   and caps at 20000 pages / 100000 seen URLs. Session expiry is detected with
