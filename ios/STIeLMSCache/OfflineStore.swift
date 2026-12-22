@@ -7,14 +7,18 @@ struct OfflineEntry {
     var time: Int64
     var size: Int64
     var keepClass: Int
-    /// The file holds compressed bytes; read(_:) decompresses them.
-    var gz: Bool = false
+    /// Stored encoding of the payload file: 0 = raw, 1 = legacy compressed
+    /// (gzip on Linux, Compression/zlib here - still what this app writes),
+    /// 2 = zstd + eLMS dictionary (written by the Linux app; not readable
+    /// here). read(_:) returns plain bytes.
+    var encoding: Int = 0
 }
 
 /// Disk store for crawled pages/assets plus a TSV index
-/// (url \t file \t mime \t time \t size \t keepClass [\t gz] - same format as
-/// the Android, Windows and Linux apps; old lines without the trailing gz
-/// column stored plain bytes). Files live in
+/// (url \t file \t mime \t time \t size \t keepClass [\t encoding] - same
+/// format as the Android, Windows and Linux apps; old lines without the
+/// trailing column stored plain bytes, 1 is the legacy compressed encoding,
+/// 2 is zstd). Files live in
 /// Application Support/STIeLMSCache/offline-cache and are named by the SHA1
 /// of their stored bytes, so identical content is stored once and shared.
 /// Thread-safe: the crawler writes from its worker threads while the UI
@@ -66,10 +70,12 @@ final class OfflineStore {
                   let time = Int64(parts[3]),
                   let size = Int64(parts[4]) else { continue }
             let keepClass = parts.count > 5 ? (Int(parts[5]) ?? 0) : 0
-            // Old index lines have no gz column: they stored plain bytes.
-            let gz = parts.count > 6 && (Int(parts[6]) ?? 0) != 0
+            // Old index lines have no encoding column: they stored plain
+            // bytes. 1 is legacy gzip, 2 is zstd (written by the Linux app).
+            let encoding = parts.count > 6 ? (Int(parts[6]) ?? 0) : 0
             let entry = OfflineEntry(file: parts[1], mime: parts[2], time: time,
-                                     size: size, keepClass: keepClass, gz: gz)
+                                     size: size, keepClass: keepClass,
+                                     encoding: encoding)
             if let old = index[parts[0]] {
                 totalSize -= old.size
             }
@@ -119,11 +125,12 @@ final class OfflineStore {
         withLock { index[url]?.mime }
     }
 
-    /// Raw stored file, only for entries that are not compressed. A gz entry
-    /// has no plain file on disk: use read(_:) or previewFileURL(for:).
+    /// Raw stored file, only for entries that are not compressed. A
+    /// compressed entry has no plain file on disk: use read(_:) or
+    /// previewFileURL(for:).
     func fileURL(for url: String) -> URL? {
         withLock {
-            guard let entry = index[url], !entry.gz else { return nil }
+            guard let entry = index[url], entry.encoding == 0 else { return nil }
             let file = dir.appendingPathComponent(entry.file)
             return FileManager.default.fileExists(atPath: file.path) ? file : nil
         }
@@ -135,14 +142,21 @@ final class OfflineStore {
             guard let data = try? Data(contentsOf: dir.appendingPathComponent(entry.file)) else {
                 return nil
             }
-            if !entry.gz {
+            switch entry.encoding {
+            case 0:
                 return data
-            }
-            // Compressed at rest only: callers always get plain bytes.
-            guard let plain = try? (data as NSData).decompressed(using: .zlib) else {
+            case 1:
+                // Compressed at rest only: callers always get plain bytes.
+                guard let plain = try? (data as NSData).decompressed(using: .zlib) else {
+                    return nil
+                }
+                return plain as Data
+            default:
+                // TODO: code 2 is zstd + the eLMS dictionary. Apple's system
+                // frameworks (Compression) expose no dictionary API, so this
+                // app keeps gzip (code 1) and cannot read code 2.
                 return nil
             }
-            return plain as Data
         }
     }
 
@@ -192,13 +206,16 @@ final class OfflineStore {
             }
             // Text pages, CSS, JS, JSON and SVG shrink a lot; keep the
             // compressed form only when it is actually smaller.
+            // TODO: use zstd + the eLMS dictionary like the Linux app once a
+            // system framework provides it (Compression has no dictionary
+            // API). Code 1 keeps every entry this app wrote readable.
             var stored = data
-            var gz = false
+            var encoding = 0
             if Self.isTextual(mime), !data.isEmpty,
                let compressed = try? (data as NSData).compressed(using: .zlib),
                compressed.count < data.count {
                 stored = compressed as Data
-                gz = true
+                encoding = 1
             }
             // Content-addressed: identical stored bytes are written once
             // and shared by every URL that returns them.
@@ -222,7 +239,7 @@ final class OfflineStore {
                 time: Int64(Date().timeIntervalSince1970 * 1000),
                 size: Int64(data.count),
                 keepClass: keepClass,
-                gz: gz
+                encoding: encoding
             )
             index[url] = entry
             totalSize += entry.size
@@ -280,7 +297,7 @@ final class OfflineStore {
     }
 
     private static func indexLine(_ url: String, _ entry: OfflineEntry) -> String {
-        "\(url)\t\(entry.file)\t\(entry.mime)\t\(entry.time)\t\(entry.size)\t\(entry.keepClass)\t\(entry.gz ? 1 : 0)\n"
+        "\(url)\t\(entry.file)\t\(entry.mime)\t\(entry.time)\t\(entry.size)\t\(entry.keepClass)\t\(entry.encoding)\n"
     }
 
     /// Applies the current `cache_limit_mb` (evicts immediately if needed).

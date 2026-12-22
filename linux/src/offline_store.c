@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <zlib.h>
+#include <zstd.h>
 
 /* Updated URLs append a second index line; compact once there are enough
  * stale lines so the TSV cannot grow without bound. */
@@ -14,13 +15,35 @@
  * in progress, and are removed when the index is first loaded. */
 #define STALE_TMP_SECONDS (60 * 60)
 
+/* Trailing index column: how the payload file is encoded. 1 is the old gzip
+ * format and stays readable; 2 needs the trained dictionary. */
+#define ENCODING_RAW  0
+#define ENCODING_GZIP 1
+#define ENCODING_ZSTD 2
+
+/* zstd level for the dictionary compression: the dictionary does most of the
+ * work, 19 was the measured setting for the eLMS corpus. */
+#define ZSTD_DICT_LEVEL 19
+
+/* Environment override, then the paths the Linux packages install to:
+ * make install (PREFIX=/usr or /usr/local), .deb (/usr) and Flatpak (/app). */
+#define DICT_ENV "STI_ELMS_DICT"
+static const gchar *const dict_paths[] = {
+    "/usr/share/sti-elms/elms-dict.zstd",
+    "/usr/local/share/sti-elms/elms-dict.zstd",
+    "/app/share/sti-elms/elms-dict.zstd",
+};
+
+/* zstd frame magic, little endian (ZSTD_MAGICNUMBER). */
+static const guchar ZSTD_MAGIC_BYTES[4] = {0x28, 0xb5, 0x2f, 0xfd};
+
 typedef struct {
     gchar *file;
     gchar *mime;
     gint64 time;
-    gint64 size;
+    gint64 size; /* plain payload size; also the decompression bound */
     gint keep_class;
-    gboolean gz; /* file holds gzipped bytes; read() decompresses them */
+    gint encoding; /* ENCODING_*: how the file's bytes are stored */
 } OfflineEntry;
 
 struct OfflineStore {
@@ -37,6 +60,11 @@ struct OfflineStore {
     gboolean loaded;
     gint appends_since_compact;
     gint puts_in_flight; /* payload writes running outside the lock */
+    /* Dictionary compression, loaded once at creation (NULL = gzip only).
+     * CDict/DDict are immutable after creation and safe to share between
+     * threads; every call still gets its own CCtx/DCtx. */
+    ZSTD_CDict *cdict;
+    ZSTD_DDict *ddict;
 };
 
 static void offline_entry_free(OfflineEntry *entry) {
@@ -51,6 +79,8 @@ static void offline_entry_free(OfflineEntry *entry) {
 static void offline_store_destroy(OfflineStore *store) {
     g_hash_table_destroy(store->index);
     g_hash_table_destroy(store->file_refs);
+    ZSTD_freeCDict(store->cdict);
+    ZSTD_freeDDict(store->ddict);
     g_mutex_clear(&store->lock);
     g_free(store->dir);
     g_free(store->index_path);
@@ -185,6 +215,109 @@ static GBytes *gzip_decompress(const gchar *data, gsize length, gsize max_length
     return g_byte_array_free_to_bytes(out);
 }
 
+/* Locates the trained eLMS dictionary: $STI_ELMS_DICT wins, then the paths
+ * the Linux packages install it to. NULL when none exists (gzip fallback). */
+static gchar *find_dictionary_path(void) {
+    const gchar *env = g_getenv(DICT_ENV);
+    if (env != NULL && *env != '\0') {
+        if (g_file_test(env, G_FILE_TEST_IS_REGULAR)) {
+            return g_strdup(env);
+        }
+        g_warning("offline store: %s=%s is not a readable file", DICT_ENV, env);
+    }
+    for (guint i = 0; i < G_N_ELEMENTS(dict_paths); i++) {
+        if (g_file_test(dict_paths[i], G_FILE_TEST_IS_REGULAR)) {
+            return g_strdup(dict_paths[i]);
+        }
+    }
+    return NULL;
+}
+
+/* Loads the dictionary once per store. Both the compression and the
+ * decompression dictionary must exist, otherwise the store could write
+ * entries it cannot read back: keep gzip in that case. */
+static void load_dictionary(OfflineStore *store) {
+    gchar *path = find_dictionary_path();
+    if (path == NULL) {
+        return;
+    }
+    gchar *data = NULL;
+    gsize length = 0;
+    if (g_file_get_contents(path, &data, &length, NULL) && length > 0) {
+        store->cdict = ZSTD_createCDict(data, length, ZSTD_DICT_LEVEL);
+        store->ddict = ZSTD_createDDict(data, length);
+    }
+    if (store->cdict == NULL || store->ddict == NULL) {
+        ZSTD_freeCDict(store->cdict);
+        ZSTD_freeDDict(store->ddict);
+        store->cdict = NULL;
+        store->ddict = NULL;
+    }
+    g_free(data);
+    g_free(path);
+}
+
+/* zstd with the eLMS dictionary. FALSE when no dictionary is loaded or the
+ * payload cannot be compressed in one pass; the caller then stores plain
+ * bytes (or falls back to gzip). */
+static gboolean zstd_compress(OfflineStore *store, const gchar *data, gsize length,
+                              gchar **out, gsize *out_length) {
+    *out = NULL;
+    *out_length = 0;
+    if (store->cdict == NULL || length == 0) {
+        return FALSE;
+    }
+    size_t bound = ZSTD_compressBound(length);
+    if (bound == 0) {
+        return FALSE;
+    }
+    ZSTD_CCtx *context = ZSTD_createCCtx();
+    if (context == NULL) {
+        return FALSE;
+    }
+    gchar *buffer = g_malloc(bound);
+    size_t written = ZSTD_compress_usingCDict(context, buffer, bound, data, length,
+                                             store->cdict);
+    ZSTD_freeCCtx(context);
+    if (ZSTD_isError(written)) {
+        g_free(buffer);
+        return FALSE;
+    }
+    *out = buffer;
+    *out_length = written;
+    return TRUE;
+}
+
+/* Decompresses a dictionary-zstd payload, giving up unless the result is
+ * exactly max_length (the plain size recorded in the index): a corrupt or
+ * truncated file must not balloon into unbounded memory. */
+static GBytes *zstd_decompress(OfflineStore *store, const gchar *data, gsize length,
+                               gsize max_length) {
+    if (store->ddict == NULL || length == 0) {
+        return NULL;
+    }
+    /* The frame header records the plain size: it must agree with the index,
+     * so a corrupt index cannot request a huge allocation either. */
+    unsigned long long frame_size = ZSTD_getFrameContentSize(data, length);
+    if (frame_size == ZSTD_CONTENTSIZE_ERROR || frame_size == ZSTD_CONTENTSIZE_UNKNOWN
+        || frame_size != max_length) {
+        return NULL;
+    }
+    ZSTD_DCtx *context = ZSTD_createDCtx();
+    if (context == NULL) {
+        return NULL;
+    }
+    gchar *buffer = g_malloc(max_length > 0 ? max_length : 1);
+    size_t written = ZSTD_decompress_usingDDict(context, buffer, max_length, data,
+                                               length, store->ddict);
+    ZSTD_freeDCtx(context);
+    if (ZSTD_isError(written) || written != max_length) {
+        g_free(buffer);
+        return NULL;
+    }
+    return g_bytes_new_take(buffer, written);
+}
+
 /* Startup sweep: a .tmp-* file older than STALE_TMP_SECONDS is from a crash,
  * never a live write. Runs before the store is shared, without the lock. */
 static void clean_stale_temps(const gchar *dir) {
@@ -221,8 +354,14 @@ OfflineStore *offline_store_new(const gchar *base_dir, gint64 limit_bytes) {
                                         (GDestroyNotify)offline_entry_free);
     store->file_refs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     store->max_bytes = limit_bytes > 0 ? limit_bytes : 500 * 1024 * 1024;
+    load_dictionary(store);
     clean_stale_temps(store->dir);
     return store;
+}
+
+gboolean offline_store_has_dictionary(OfflineStore *store) {
+    /* cdict is set once in offline_store_new and never changes: no lock. */
+    return store != NULL && store->cdict != NULL;
 }
 
 OfflineStore *offline_store_ref(OfflineStore *store) {
@@ -290,8 +429,8 @@ static void sweep_dir_locked(OfflineStore *store, gint64 tmp_max_age_seconds) {
 
 /* Parses the index on first use instead of at startup. Lines whose file is
  * gone or no longer has the indexed size (crash between rename and append)
- * are dropped - for gz entries the gzip magic is checked instead, since the
- * index records the payload size, not the stored one. Unreferenced
+ * are dropped - for compressed entries the format magic is checked instead,
+ * since the index records the payload size, not the stored one. Unreferenced
  * leftovers are swept. Caller holds the lock. */
 static void ensure_loaded_locked(OfflineStore *store) {
     if (store->loaded) {
@@ -314,14 +453,22 @@ static void ensure_loaded_locked(OfflineStore *store) {
                 entry->time = g_ascii_strtoll(parts[3], NULL, 10);
                 entry->size = g_ascii_strtoll(parts[4], NULL, 10);
                 entry->keep_class = count >= 6 ? (gint)g_ascii_strtoll(parts[5], NULL, 10) : 0;
-                /* Old index lines have no gz column: they stored plain bytes. */
-                entry->gz = count >= 7 && g_ascii_strtoll(parts[6], NULL, 10) != 0;
-                OfflineEntry *old = g_hash_table_lookup(store->index, parts[0]);
-                if (old != NULL) {
-                    store->total_size -= old->size;
+                /* Old index lines have no encoding column: plain bytes.
+                 * 1 is legacy gzip, 2 is zstd with the dictionary. */
+                entry->encoding = count >= 7
+                    ? (gint)g_ascii_strtoll(parts[6], NULL, 10) : ENCODING_RAW;
+                if (entry->encoding < ENCODING_RAW || entry->encoding > ENCODING_ZSTD) {
+                    /* Unknown encoding from a newer version: unreadable here,
+                     * and it must not shadow an older readable line. */
+                    offline_entry_free(entry);
+                } else {
+                    OfflineEntry *old = g_hash_table_lookup(store->index, parts[0]);
+                    if (old != NULL) {
+                        store->total_size -= old->size;
+                    }
+                    g_hash_table_replace(store->index, g_strdup(parts[0]), entry);
+                    store->total_size += entry->size;
                 }
-                g_hash_table_replace(store->index, g_strdup(parts[0]), entry);
-                store->total_size += entry->size;
             }
             g_strfreev(parts);
         }
@@ -348,15 +495,20 @@ static void ensure_loaded_locked(OfflineStore *store) {
         GStatBuf st;
         gboolean exists = g_stat(path, &st) == 0 && S_ISREG(st.st_mode);
         gboolean valid = exists;
-        if (exists && entry->gz) {
+        if (exists && entry->encoding != ENCODING_RAW) {
             /* The stored size is the compressed one, so it cannot be compared
-             * to the payload size: at least require the gzip magic. */
-            gchar magic[2];
+             * to the payload size: at least require the format's magic. */
+            guchar magic[4] = {0};
             FILE *file = g_fopen(path, "rb");
-            valid = file != NULL && fread(magic, 1, 2, file) == 2
-                    && (guchar)magic[0] == 0x1f && (guchar)magic[1] == 0x8b;
+            gsize got = file != NULL ? fread(magic, 1, sizeof magic, file) : 0;
             if (file != NULL) {
                 fclose(file);
+            }
+            if (entry->encoding == ENCODING_GZIP) {
+                valid = got >= 2 && magic[0] == 0x1f && magic[1] == 0x8b;
+            } else {
+                valid = got == sizeof magic
+                        && memcmp(magic, ZSTD_MAGIC_BYTES, sizeof magic) == 0;
             }
         } else if (exists && (gint64)st.st_size != entry->size) {
             valid = FALSE;
@@ -433,9 +585,12 @@ GBytes *offline_store_read(OfflineStore *store, const gchar *url) {
         gchar *contents = NULL;
         gsize length = 0;
         if (g_file_get_contents(path, &contents, &length, NULL)) {
-            if (entry->gz) {
+            if (entry->encoding == ENCODING_GZIP) {
                 /* Compressed at rest only: callers always get plain bytes. */
                 bytes = gzip_decompress(contents, length, (gsize)entry->size);
+                g_free(contents);
+            } else if (entry->encoding == ENCODING_ZSTD) {
+                bytes = zstd_decompress(store, contents, length, (gsize)entry->size);
                 g_free(contents);
             } else {
                 bytes = g_bytes_new_take(contents, length);
@@ -509,7 +664,7 @@ static void append_index_locked(OfflineStore *store, const gchar *url,
     }
     g_fprintf(file, "%s\t%s\t%s\t%" G_GINT64_FORMAT "\t%" G_GINT64_FORMAT "\t%d\t%d\n",
               url, entry->file, entry->mime, entry->time, entry->size, entry->keep_class,
-              entry->gz ? 1 : 0);
+              entry->encoding);
     fclose(file);
 }
 
@@ -526,7 +681,7 @@ static void compact_index_locked(OfflineStore *store) {
         OfflineEntry *entry = value;
         g_fprintf(file, "%s\t%s\t%s\t%" G_GINT64_FORMAT "\t%" G_GINT64_FORMAT "\t%d\t%d\n",
                   (const gchar *)key, entry->file, entry->mime, entry->time,
-                  entry->size, entry->keep_class, entry->gz ? 1 : 0);
+                  entry->size, entry->keep_class, entry->encoding);
     }
     fclose(file);
 }
@@ -551,14 +706,23 @@ gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *m
     gchar *normalized_mime = g_strdup(mime != NULL && *mime != '\0'
                                          ? mime : "application/octet-stream");
     /* Text pages, CSS, JS, JSON and SVG shrink a lot; keep the compressed
-     * form only when it is actually smaller. */
+     * form only when it is actually smaller. With the dictionary loaded use
+     * zstd, otherwise gzip (also what old indexes used). */
     gchar *compressed = NULL;
     gsize compressed_length = 0;
-    gboolean gz = mime_is_textual(normalized_mime)
-                  && gzip_compress(raw, length, &compressed, &compressed_length)
-                  && compressed_length < length;
-    const gchar *stored = gz ? compressed : raw;
-    gsize stored_length = gz ? compressed_length : length;
+    gint encoding = ENCODING_RAW;
+    if (mime_is_textual(normalized_mime)) {
+        if (zstd_compress(store, raw, length, &compressed, &compressed_length)) {
+            if (compressed_length < length) {
+                encoding = ENCODING_ZSTD;
+            }
+        } else if (gzip_compress(raw, length, &compressed, &compressed_length)
+                   && compressed_length < length) {
+            encoding = ENCODING_GZIP;
+        }
+    }
+    const gchar *stored = encoding != ENCODING_RAW ? compressed : raw;
+    gsize stored_length = encoding != ENCODING_RAW ? compressed_length : length;
     /* Content-addressed: identical stored bytes are written once and shared
      * by every URL that returns them. */
     gchar *name = g_compute_checksum_for_data(G_CHECKSUM_SHA1,
@@ -617,7 +781,7 @@ gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *m
     entry->time = g_get_real_time() / 1000;
     entry->size = (gint64)length;
     entry->keep_class = keep_class;
-    entry->gz = gz;
+    entry->encoding = encoding;
     g_hash_table_replace(store->index, g_strdup(url), entry);
     store->total_size += entry->size;
 

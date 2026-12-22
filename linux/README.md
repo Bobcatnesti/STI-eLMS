@@ -7,9 +7,9 @@ WebKitGTK development packages.
 
 ## Dependencies
 
-- Debian/Ubuntu: `sudo apt install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev`
-- Fedora: `sudo dnf install gcc make pkgconf gtk3-devel webkit2gtk4.1-devel libsoup3-devel`
-- Arch: `sudo pacman -S base-devel pkgconf gtk3 webkit2gtk-4.1 libsoup3`
+- Debian/Ubuntu: `sudo apt install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libzstd-dev`
+- Fedora: `sudo dnf install gcc make pkgconf gtk3-devel webkit2gtk4.1-devel libsoup3-devel libzstd-devel`
+- Arch: `sudo pacman -S base-devel pkgconf gtk3 webkit2gtk-4.1 libsoup3 zstd`
 
 Minimum versions (checked by `make check-deps` and declared in the .deb):
 
@@ -29,7 +29,7 @@ compiler and `pkg-config`).
 cd linux
 make            # -O3 -flto, -Wall -Wextra
 ./sti-elms
-sudo make install   # binary, .desktop entry and icon (PREFIX=/usr/local)
+sudo make install   # binary, .desktop entry, icon and zstd dictionary (PREFIX=/usr/local)
 ```
 
 `make clean` removes the binary.
@@ -88,12 +88,21 @@ the "You're offline" info bar is shown with a Retry button.
 - `~/.local/share/STIeLMSCache/`
   - `settings.conf` - menu preferences
   - `offline-cache/index.tsv` + content-addressed payload files (SHA1 of the
-    stored bytes; text pages are gzipped, identical content is stored once)
+    stored bytes; text pages are compressed with zstd + the eLMS dictionary,
+    identical content is stored once)
   - `offline-render/offline-page.html` - last offline fallback page
   - WebKit website data (cookies, local storage, ...)
 - `~/.cache/STIeLMSCache/` - WebKit HTTP cache
 
 `$XDG_DATA_HOME` and `$XDG_CACHE_HOME` are honored.
+
+Textual payloads are compressed with zstd level 19 and the trained eLMS
+dictionary (`elms-dict.zstd`). `make install` puts it in
+`$(PREFIX)/share/sti-elms/`; the app also looks in `/usr/share/sti-elms/`,
+`/usr/local/share/sti-elms/` and `/app/share/sti-elms/` (Flatpak), and
+`STI_ELMS_DICT=/path/to/elms-dict.zstd` overrides all of them. Without the
+dictionary the store falls back to gzip, and old gzip entries stay readable
+either way.
 
 The offline store is capped (default 500 MB). When it overflows, entries are
 evicted by importance: finished courses first, then other pages, files,
@@ -108,8 +117,9 @@ and a status message says so.
 ## Tests
 
 `make check` builds and runs everything below in one command: the stress
-test over seeds 1-3, the threaded test and the GUI smoke test. Seeds, ops,
-rounds and thread count can be overridden (`CHECK_FIRST_SEED`,
+test over seeds 1-3 with the dictionary (`assets/elms-dict.zstd`, when
+present), one gzip-fallback run, the threaded test and the GUI smoke test.
+Seeds, ops, rounds and thread count can be overridden (`CHECK_FIRST_SEED`,
 `CHECK_LAST_SEED`, `CHECK_OPS`, `CHECK_ROUNDS`, `CHECK_THREADS`). The GUI
 part needs the test tools listed above.
 
@@ -119,8 +129,8 @@ part needs the test tools listed above.
 ```bash
 cd linux
 cc -O1 -g -I src tests/store_stress.c src/offline_store.c \
-    $(pkg-config --cflags --libs glib-2.0) -o store_stress
-./store_stress <seed> <ops> <rounds>
+    $(pkg-config --cflags --libs glib-2.0) -lz -lzstd -o store_stress
+STI_ELMS_DICT=../assets/elms-dict.zstd ./store_stress <seed> <ops> <rounds>
 ```
 
 Add `-fsanitize=address,undefined` for an ASan/UBSan build.
@@ -141,7 +151,7 @@ GLib):
 ```bash
 cc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I src \
     tests/store_threads.c src/offline_store.c \
-    $(pkg-config --cflags --libs glib-2.0) -o store_threads_asan
+    $(pkg-config --cflags --libs glib-2.0) -lz -lzstd -o store_threads_asan
 ./store_threads_asan <threads> <ops> <seed>
 ```
 

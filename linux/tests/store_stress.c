@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zlib.h>
 
 #define POOL 160
 
@@ -54,6 +55,32 @@ static guint64 hash_bytes(const gchar *data, gsize length) {
         hash *= G_GUINT64_CONSTANT(0x100000001b3);
     }
     return hash;
+}
+
+/* RFC 1952 gzip stream, as old versions of the store wrote it (code 1). */
+static gchar *gzip_bytes(const gchar *data, gsize length, gsize *out_length) {
+    z_stream stream;
+    memset(&stream, 0, sizeof stream);
+    if (length == 0
+        || deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8,
+                        Z_DEFAULT_STRATEGY) != Z_OK) {
+        return NULL;
+    }
+    uLong bound = deflateBound(&stream, (uLong)length);
+    gchar *buffer = g_malloc(bound > 0 ? bound : 1);
+    stream.next_in = (Bytef *)data;
+    stream.avail_in = (uInt)length;
+    stream.next_out = (Bytef *)buffer;
+    stream.avail_out = (uInt)bound;
+    gboolean ok = deflate(&stream, Z_FINISH) == Z_STREAM_END;
+    gsize written = (gsize)stream.total_out;
+    deflateEnd(&stream);
+    if (!ok) {
+        g_free(buffer);
+        return NULL;
+    }
+    *out_length = written;
+    return buffer;
 }
 
 static gchar *url_for(guint slot) {
@@ -470,6 +497,53 @@ static void check_legacy_index(const gchar *base_dir) {
     g_free(dir_path);
 }
 
+/* An index with the old gzip encoding (code 1) must stay readable, whether
+ * or not the zstd dictionary is installed: zlib is kept for legacy entries. */
+static void check_legacy_gzip_index(const gchar *base_dir) {
+    gchar *dir_path = g_strdup_printf("%s-legacy-gz", base_dir);
+    gchar *cache_dir = g_build_filename(dir_path, "offline-cache", NULL);
+    g_mkdir_with_parents(cache_dir, 0700);
+    const gchar *url = "https://elms.sti.edu/course/0/legacy-gz-page";
+    const gchar *payload = "<html><body><div class=\"course\">legacy gzip page"
+                           "</div></body></html>";
+    gsize length = strlen(payload);
+    gsize gz_length = 0;
+    gchar *gz = gzip_bytes(payload, length, &gz_length);
+    CHECK(gz != NULL, "legacy-gz: gzip helper failed");
+    if (gz != NULL) {
+        gchar *name = g_compute_checksum_for_data(G_CHECKSUM_SHA1,
+                                                 (const guchar *)gz, gz_length);
+        gchar *path = g_build_filename(cache_dir, name, NULL);
+        g_file_set_contents(path, gz, (gssize)gz_length, NULL);
+        gchar *index_path = g_build_filename(cache_dir, "index.tsv", NULL);
+        gchar *line = g_strdup_printf("%s\t%s\ttext/html\t1234\t%" G_GSIZE_FORMAT
+                                     "\t3\t1\n", url, name, length);
+        g_file_set_contents(index_path, line, -1, NULL);
+
+        OfflineStore *store = offline_store_new(dir_path, 1024 * 1024);
+        CHECK(offline_store_has(store, url), "legacy-gz: entry not loaded");
+        GBytes *data = offline_store_read(store, url);
+        gsize read_length = 0;
+        const gchar *bytes = data != NULL ? g_bytes_get_data(data, &read_length) : NULL;
+        CHECK(data != NULL && read_length == length
+              && memcmp(bytes, payload, length) == 0,
+              "legacy-gz: payload mismatch");
+        if (data != NULL) {
+            g_bytes_unref(data);
+        }
+        offline_store_free(store);
+
+        g_free(line);
+        g_free(index_path);
+        g_free(path);
+        g_free(name);
+        g_free(gz);
+    }
+    g_free(cache_dir);
+    remove_tree(dir_path);
+    g_free(dir_path);
+}
+
 /* Compression + dedupe: a text page must come back byte-identical after a
  * reload, two URLs with the same content must share one file, and evicting
  * one of them must not delete that shared file. */
@@ -496,19 +570,23 @@ static OfflineStore *check_compression_dedupe(OfflineStore *store, const gchar *
     guint files = count_payload_files(dir_path);
     CHECK(files == 1, "dedupe: %u files for two identical payloads", files);
 
-    /* The stored file is gzipped and smaller than the page; the index says so. */
+    /* The stored file is compressed and smaller than the page; the index
+     * says which encoder was used (2 = zstd+dictionary, 1 = gzip fallback). */
+    gboolean has_dict = offline_store_has_dictionary(store);
+    const gchar *expected_code = has_dict ? "2" : "1";
     gchar *index_path = g_build_filename(dir_path, "index.tsv", NULL);
     gchar *contents = NULL;
-    CHECK(g_file_get_contents(index_path, &contents, NULL, NULL), "gz: index.tsv missing");
+    CHECK(g_file_get_contents(index_path, &contents, NULL, NULL),
+          "compression: index.tsv missing");
     if (contents != NULL) {
         gchar **lines = g_strsplit(contents, "\n", -1);
-        gboolean saw_gz = FALSE;
+        gboolean saw_encoded = FALSE;
         gint64 stored_size = -1;
         for (gchar **line = lines; *line != NULL; line++) {
             gchar **fields = g_strsplit(*line, "\t", -1);
             if (g_strv_length(fields) >= 7 && g_strcmp0(fields[0], url_a) == 0
-                && g_strcmp0(fields[6], "1") == 0) {
-                saw_gz = TRUE;
+                && g_strcmp0(fields[6], expected_code) == 0) {
+                saw_encoded = TRUE;
                 gchar *file_path = g_build_filename(dir_path, fields[1], NULL);
                 GStatBuf st;
                 if (g_stat(file_path, &st) == 0) {
@@ -519,20 +597,26 @@ static OfflineStore *check_compression_dedupe(OfflineStore *store, const gchar *
             g_strfreev(fields);
         }
         g_strfreev(lines);
-        CHECK(saw_gz, "gz: text entry not marked gz=1");
+        CHECK(saw_encoded, "compression: text entry not marked encoding=%s",
+              expected_code);
         CHECK(stored_size > 0 && (gsize)stored_size < page_length,
-              "gz: stored %" G_GINT64_FORMAT "B for a %" G_GSIZE_FORMAT "B page",
+              "compression: stored %" G_GINT64_FORMAT "B for a %" G_GSIZE_FORMAT "B page",
               stored_size, page_length);
-        g_print("gz: text page %" G_GSIZE_FORMAT "B -> %" G_GINT64_FORMAT
-                "B on disk, 2 urls share 1 file\n", page_length, stored_size);
+        gsize gzip_length = 0;
+        gchar *gzip = gzip_bytes(page->str, page_length, &gzip_length);
+        g_print("compression: text page %" G_GSIZE_FORMAT "B -> %" G_GINT64_FORMAT
+                "B on disk (%s), gzip would be %" G_GSIZE_FORMAT
+                "B, 2 urls share 1 file\n",
+                page_length, stored_size, has_dict ? "zstd+dict" : "gzip",
+                gzip_length);
+        g_free(gzip);
     }
     g_free(contents);
-    g_free(index_path);
 
     /* Byte-identical round-trip after a reload (read() checks the hash). */
     store = reload_store(store, base_dir, offline_store_limit(store));
-    check_read(store, 0, "gz reload");
-    check_read(store, 1, "gz reload");
+    check_read(store, 0, "compression reload");
+    check_read(store, 1, "compression reload");
 
     /* Evicting one URL must keep the shared file for the other one. */
     offline_store_set_limit(store, (gint64)page_length);
@@ -557,6 +641,41 @@ static OfflineStore *check_compression_dedupe(OfflineStore *store, const gchar *
     check_read(store, 1, "replay");
     g_free(other);
 
+    /* A tiny payload cannot beat the compressor's frame overhead: it must be
+     * stored raw (code 0) instead of being expanded. */
+    const gchar *tiny = "<p>hi</p>";
+    gsize tiny_length = strlen(tiny);
+    CHECK(do_put(store, 2, "text/html", tiny, tiny_length, 7), "raw: put failed");
+    gchar *url_tiny = url_for(2);
+    gboolean raw_seen = FALSE;
+    gint64 tiny_stored = -1;
+    if (g_file_get_contents(index_path, &contents, NULL, NULL)) {
+        gchar **lines = g_strsplit(contents, "\n", -1);
+        for (gchar **line = lines; *line != NULL; line++) {
+            gchar **fields = g_strsplit(*line, "\t", -1);
+            if (g_strv_length(fields) >= 7 && g_strcmp0(fields[0], url_tiny) == 0
+                && g_strcmp0(fields[6], "0") == 0) {
+                raw_seen = TRUE;
+                gchar *file_path = g_build_filename(dir_path, fields[1], NULL);
+                GStatBuf st;
+                if (g_stat(file_path, &st) == 0) {
+                    tiny_stored = (gint64)st.st_size;
+                }
+                g_free(file_path);
+            }
+            g_strfreev(fields);
+        }
+        g_strfreev(lines);
+        g_free(contents);
+    }
+    CHECK(raw_seen, "raw: tiny text payload not stored with code 0");
+    CHECK(tiny_stored == (gint64)tiny_length,
+          "raw: stored %" G_GINT64_FORMAT "B for a %" G_GSIZE_FORMAT "B payload",
+          tiny_stored, tiny_length);
+    check_read(store, 2, "raw");
+    g_free(url_tiny);
+    g_free(index_path);
+
     g_free(url_a);
     g_free(url_b);
     g_free(dir_path);
@@ -572,8 +691,13 @@ static void run_round(guint seed, guint round, guint ops) {
                                      g_get_tmp_dir(), seed, round);
     remove_tree(base_dir);
     check_legacy_index(base_dir);
+    check_legacy_gzip_index(base_dir);
     gint64 limit = 128 * 1024 + (gint64)rnd(512 * 1024);
     OfflineStore *store = offline_store_new(base_dir, limit);
+    if (round == 0) {
+        g_print("dictionary: %s\n",
+                offline_store_has_dictionary(store) ? "zstd+dict" : "absent (gzip)");
+    }
     model_clear_all();
     store = check_index_compaction(store, base_dir);
     store = check_demote_all(store, base_dir);

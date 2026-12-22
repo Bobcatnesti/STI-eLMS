@@ -8,8 +8,11 @@ GLIB_MIN   := 2.74
 SOUP_MIN   := 3.4
 CFLAGS     += $(shell pkg-config --cflags $(PKGS)) -O3 -flto -DNDEBUG -Wall -Wextra -Wno-unused-parameter -fdata-sections -ffunction-sections
 LDFLAGS    += -flto -Wl,--gc-sections -Wl,-O1 -Wl,--as-needed -Wl,-s
-LDLIBS     += $(shell pkg-config --libs $(PKGS)) -lz
+LDLIBS     += $(shell pkg-config --libs $(PKGS)) -lz -lzstd
 PREFIX     ?= /usr/local
+# Trained zstd dictionary for the offline store. realpath is empty when the
+# file is absent: the store then falls back to gzip.
+ELMS_DICT  := $(realpath ../assets/elms-dict.zstd)
 
 SRC := src/main.c src/settings.c src/debug_log.c src/offline_store.c src/site_crawler.c
 HDR := src/settings.h src/debug_log.h src/offline_store.h src/site_crawler.h
@@ -34,6 +37,8 @@ check-deps:
 		{ echo "glib-2.0 >= $(GLIB_MIN) is required (G_APPLICATION_DEFAULT_FLAGS)"; exit 1; }
 	@pkg-config --atleast-version=$(SOUP_MIN) libsoup-3.0 || \
 		{ echo "libsoup-3.0 >= $(SOUP_MIN) is required (SoupMessage::restarted re-scopes cookies after redirects; older versions leak them)"; exit 1; }
+	@pkg-config --exists libzstd || \
+		{ echo "libzstd development files are required (zstd.h, -lzstd)"; exit 1; }
 
 sti-elms: check-deps $(SRC) $(HDR)
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDFLAGS) $(LDLIBS)
@@ -41,13 +46,15 @@ sti-elms: check-deps $(SRC) $(HDR)
 check: sti-elms
 	mkdir -p $(CHECK_DIR)
 	$(CC) -O1 -g -I src tests/store_stress.c src/offline_store.c \
-		$(GLIB_CFLAGS) $(GLIB_LIBS) -lz -o $(CHECK_DIR)/store_stress
+		$(GLIB_CFLAGS) $(GLIB_LIBS) -lz -lzstd -o $(CHECK_DIR)/store_stress
 	$(CC) -O1 -g -I src tests/store_threads.c src/offline_store.c \
-		$(GLIB_CFLAGS) $(GLIB_LIBS) -lz -o $(CHECK_DIR)/store_threads
-	bash tests/run_stress.sh $(CHECK_DIR)/store_stress \
+		$(GLIB_CFLAGS) $(GLIB_LIBS) -lz -lzstd -o $(CHECK_DIR)/store_threads
+	STI_ELMS_DICT=$(ELMS_DICT) bash tests/run_stress.sh $(CHECK_DIR)/store_stress \
 		$(CHECK_FIRST_SEED) $(CHECK_LAST_SEED) $(CHECK_OPS) $(CHECK_ROUNDS) \
 		$(CHECK_DIR)/stress.log
-	$(CHECK_DIR)/store_threads $(CHECK_THREADS) $(CHECK_OPS) 1
+	# One run without the dictionary: gzip is still written when zstd is absent.
+	STI_ELMS_DICT= $(CHECK_DIR)/store_stress $(CHECK_FIRST_SEED) $(CHECK_OPS) 1
+	STI_ELMS_DICT=$(ELMS_DICT) $(CHECK_DIR)/store_threads $(CHECK_THREADS) $(CHECK_OPS) 1
 	bash tests/gui_smoke.sh
 
 clean:
@@ -58,5 +65,6 @@ install: sti-elms
 	install -Dm755 sti-elms $(DESTDIR)$(PREFIX)/bin/sti-elms
 	install -Dm644 data/ph.sti.elmscache.desktop $(DESTDIR)$(PREFIX)/share/applications/ph.sti.elmscache.desktop
 	install -Dm644 data/sti-elms.png $(DESTDIR)$(PREFIX)/share/icons/hicolor/256x256/apps/sti-elms.png
+	install -Dm644 ../assets/elms-dict.zstd $(DESTDIR)$(PREFIX)/share/sti-elms/elms-dict.zstd
 
 .PHONY: all check check-deps clean install

@@ -2,10 +2,14 @@
  * STI eLMS Cache - Linux
  *
  * Disk store for crawled pages/assets plus a small TSV index:
- *   url \t file \t mime \t time \t size \t keepClass [\t gz]
- * The trailing gz column (missing on old indexes = 0) marks payloads stored
- * gzipped; read() always returns the plain bytes. File names are the SHA1 of
- * the stored bytes, so identical content is stored once and shared.
+ *   url \t file \t mime \t time \t size \t keepClass [\t encoding]
+ * The trailing encoding column (missing on old indexes = 0) is 0 for raw
+ * bytes, 1 for gzip (legacy, still readable) and 2 for zstd compressed with
+ * the trained eLMS dictionary; read() always returns the plain bytes. The
+ * dictionary is looked up once per store from $STI_ELMS_DICT or the installed
+ * path (/usr/share/sti-elms/elms-dict.zstd); without it textual payloads fall
+ * back to gzip. File names are the SHA1 of the stored bytes, so identical
+ * content is stored once and shared.
  * Thread-safe: the crawler writes from worker threads while the UI reads.
  */
 #ifndef STI_OFFLINE_STORE_H
@@ -24,6 +28,9 @@ gint64 offline_store_limit(OfflineStore *store);
 void offline_store_set_limit(OfflineStore *store, gint64 limit_bytes);
 
 gboolean offline_store_has(OfflineStore *store, const gchar *url);
+/* TRUE when zstd with the eLMS dictionary is active (dictionary found and
+ * loaded); FALSE means textual payloads fall back to gzip. Fixed at creation. */
+gboolean offline_store_has_dictionary(OfflineStore *store);
 gint offline_store_count(OfflineStore *store);
 gint64 offline_store_bytes(OfflineStore *store);
 gchar *offline_store_mime_of(OfflineStore *store, const gchar *url);

@@ -44,10 +44,14 @@ The crawler (`SiteCrawler.swift`) walks the site with the logged-in cookies,
 starting at the current page (or the last real STI page when an offline
 preview is showing), and stores pages/assets in
 `Application Support/STIeLMSCache/offline-cache` with a TSV index
-(`url \t file \t mime \t time \t size \t keepClass [\t gz]`) and
+(`url \t file \t mime \t time \t size \t keepClass [\t encoding]`) and
 content-addressed SHA1 file names: identical payloads are stored once and
-shared, and text pages are compressed at rest (the trailing gz column, absent
-on old index lines) - the same format as the Android, Windows and Linux apps.
+shared, and text pages are compressed at rest (encoding 1 via the Compression
+framework; 0 is raw and the column is absent on old index lines) - the same
+format as the Android, Windows and Linux apps. The Linux app also writes encoding 2 (zstd + a trained eLMS
+dictionary); Apple's Compression framework has no dictionary API, so the
+Apple apps keep gzip and cannot read encoding 2 (TODO when a system API
+exists).
 When the cache exceeds the limit,
 entries with the lowest keep class (finished courses first, then other pages,
 files, calendar, to-do, notifications, messages, enrolled courses) are evicted.
