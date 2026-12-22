@@ -87,7 +87,8 @@ the "You're offline" info bar is shown with a Retry button.
 
 - `~/.local/share/STIeLMSCache/`
   - `settings.conf` - menu preferences
-  - `offline-cache/index.tsv` + one file per cached URL (SHA1 of the URL)
+  - `offline-cache/index.tsv` + content-addressed payload files (SHA1 of the
+    stored bytes; text pages are gzipped, identical content is stored once)
   - `offline-render/offline-page.html` - last offline fallback page
   - WebKit website data (cookies, local storage, ...)
 - `~/.cache/STIeLMSCache/` - WebKit HTTP cache

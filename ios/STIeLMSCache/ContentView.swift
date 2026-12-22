@@ -64,6 +64,14 @@ struct ContentView: View {
             .sheet(isPresented: $showDebugLog) {
                 DebugLogView()
             }
+            .alert("Account changed", isPresented: Binding(
+                get: { web.accountNotice != nil },
+                set: { if !$0 { web.accountNotice = nil } }
+            )) {
+                Button("OK", role: .cancel) { web.accountNotice = nil }
+            } message: {
+                Text(web.accountNotice ?? "")
+            }
             .onChange(of: model.cacheFirst) { value in
                 web.setCacheFirst(value)
             }

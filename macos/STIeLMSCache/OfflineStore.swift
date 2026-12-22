@@ -7,12 +7,16 @@ struct OfflineEntry {
     var time: Int64
     var size: Int64
     var keepClass: Int
+    /// The file holds compressed bytes; read(_:) decompresses them.
+    var gz: Bool = false
 }
 
 /// Disk store for crawled pages/assets plus a TSV index
-/// (url \t file \t mime \t time \t size \t keepClass - same format as the
-/// Android and Windows apps). Files live in
-/// Application Support/STIeLMSCache/offline-cache with SHA1 names.
+/// (url \t file \t mime \t time \t size \t keepClass [\t gz] - same format as
+/// the Android, Windows and Linux apps; old lines without the trailing gz
+/// column stored plain bytes). Files live in
+/// Application Support/STIeLMSCache/offline-cache and are named by the SHA1
+/// of their stored bytes, so identical content is stored once and shared.
 /// Thread-safe: the crawler writes from its worker threads while the UI
 /// reads from the main thread.
 final class OfflineStore {
@@ -22,6 +26,9 @@ final class OfflineStore {
     private let dir: URL
     private let indexPath: URL
     private var index: [String: OfflineEntry] = [:]
+    /// Payload files are content-addressed, so several URLs can reference
+    /// the same file: file name -> reference count.
+    private var fileRefs: [String: Int] = [:]
     private var totalSize: Int64 = 0
     private var loaded = false
 
@@ -59,12 +66,35 @@ final class OfflineStore {
                   let time = Int64(parts[3]),
                   let size = Int64(parts[4]) else { continue }
             let keepClass = parts.count > 5 ? (Int(parts[5]) ?? 0) : 0
-            let entry = OfflineEntry(file: parts[1], mime: parts[2], time: time, size: size, keepClass: keepClass)
+            // Old index lines have no gz column: they stored plain bytes.
+            let gz = parts.count > 6 && (Int(parts[6]) ?? 0) != 0
+            let entry = OfflineEntry(file: parts[1], mime: parts[2], time: time,
+                                     size: size, keepClass: keepClass, gz: gz)
             if let old = index[parts[0]] {
                 totalSize -= old.size
             }
             index[parts[0]] = entry
             totalSize += entry.size
+        }
+        // Count references only after the whole index is parsed: counting
+        // line by line could transiently hit zero for a shared file that a
+        // later line still references.
+        for entry in index.values {
+            fileRefs[entry.file, default: 0] += 1
+        }
+    }
+
+    /// Drops one reference to a stored file. Content-addressed files are
+    /// shared, so only the last reference deletes it.
+    private func releaseFile(_ file: String) {
+        let refs = fileRefs[file] ?? 0
+        if refs > 1 {
+            fileRefs[file] = refs - 1
+        } else {
+            fileRefs.removeValue(forKey: file)
+            if refs == 1 {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(file))
+            }
         }
     }
 
@@ -89,9 +119,11 @@ final class OfflineStore {
         withLock { index[url]?.mime }
     }
 
+    /// Raw stored file, only for entries that are not compressed. A gz entry
+    /// has no plain file on disk: use read(_:) or previewFileURL(for:).
     func fileURL(for url: String) -> URL? {
         withLock {
-            guard let entry = index[url] else { return nil }
+            guard let entry = index[url], !entry.gz else { return nil }
             let file = dir.appendingPathComponent(entry.file)
             return FileManager.default.fileExists(atPath: file.path) ? file : nil
         }
@@ -100,7 +132,17 @@ final class OfflineStore {
     func read(_ url: String) -> Data? {
         withLock {
             guard let entry = index[url] else { return nil }
-            return try? Data(contentsOf: dir.appendingPathComponent(entry.file))
+            guard let data = try? Data(contentsOf: dir.appendingPathComponent(entry.file)) else {
+                return nil
+            }
+            if !entry.gz {
+                return data
+            }
+            // Compressed at rest only: callers always get plain bytes.
+            guard let plain = try? (data as NSData).decompressed(using: .zlib) else {
+                return nil
+            }
+            return plain as Data
         }
     }
 
@@ -148,21 +190,39 @@ final class OfflineStore {
             if Int64(data.count) > limitBytes {
                 return false
             }
-            let name = Self.sha1(url)
+            // Text pages, CSS, JS, JSON and SVG shrink a lot; keep the
+            // compressed form only when it is actually smaller.
+            var stored = data
+            var gz = false
+            if Self.isTextual(mime), !data.isEmpty,
+               let compressed = try? (data as NSData).compressed(using: .zlib),
+               compressed.count < data.count {
+                stored = compressed as Data
+                gz = true
+            }
+            // Content-addressed: identical stored bytes are written once
+            // and shared by every URL that returns them.
+            let name = Self.sha1(stored)
             do {
-                try data.write(to: dir.appendingPathComponent(name), options: .atomic)
+                try stored.write(to: dir.appendingPathComponent(name), options: .atomic)
             } catch {
                 return false
             }
+            // Reference the new file before releasing the old one:
+            // re-putting the same content must not drop the shared file's
+            // count to zero.
+            fileRefs[name, default: 0] += 1
             if let old = index[url] {
                 totalSize -= old.size
+                releaseFile(old.file)
             }
             let entry = OfflineEntry(
                 file: name,
                 mime: mime,
                 time: Int64(Date().timeIntervalSince1970 * 1000),
                 size: Int64(data.count),
-                keepClass: keepClass
+                keepClass: keepClass,
+                gz: gz
             )
             index[url] = entry
             totalSize += entry.size
@@ -192,7 +252,9 @@ final class OfflineStore {
         for (url, entry) in victims {
             if totalSize <= limitBytes { break }
             index.removeValue(forKey: url)
-            try? FileManager.default.removeItem(at: dir.appendingPathComponent(entry.file))
+            // The file may still be referenced by another URL with the same
+            // stored bytes: only the last reference deletes it.
+            releaseFile(entry.file)
             totalSize -= entry.size
         }
         return true
@@ -218,7 +280,7 @@ final class OfflineStore {
     }
 
     private static func indexLine(_ url: String, _ entry: OfflineEntry) -> String {
-        "\(url)\t\(entry.file)\t\(entry.mime)\t\(entry.time)\t\(entry.size)\t\(entry.keepClass)\n"
+        "\(url)\t\(entry.file)\t\(entry.mime)\t\(entry.time)\t\(entry.size)\t\(entry.keepClass)\t\(entry.gz ? 1 : 0)\n"
     }
 
     /// Applies the current `cache_limit_mb` (evicts immediately if needed).
@@ -230,9 +292,24 @@ final class OfflineStore {
         }
     }
 
+    /// Lowers the priority of every entry, e.g. when another account logs in.
+    /// Nothing is deleted: the old account's pages stay readable until
+    /// eviction replaces them with the new account's entries.
+    func demoteAll(keepClass: Int) {
+        withLock {
+            index = index.mapValues { entry in
+                var demoted = entry
+                demoted.keepClass = keepClass
+                return demoted
+            }
+            compactIndex()
+        }
+    }
+
     func clear() {
         withLock {
             index.removeAll()
+            fileRefs.removeAll()
             totalSize = 0
             let files = (try? FileManager.default.contentsOfDirectory(
                 at: dir, includingPropertiesForKeys: nil)) ?? []
@@ -292,8 +369,24 @@ final class OfflineStore {
             .appendingPathComponent("STIeLMSCache-preview", isDirectory: true)
     }
 
+    /// Textual payloads are worth compressing; images, video, audio, PDFs
+    /// and archives are already compressed.
+    private static func isTextual(_ mime: String) -> Bool {
+        let mime = mime.lowercased()
+        if mime.hasPrefix("text/") { return true }
+        for needle in ["html", "xml", "json", "javascript", "css", "svg"]
+        where mime.contains(needle) {
+            return true
+        }
+        return false
+    }
+
     private static func sha1(_ text: String) -> String {
-        let digest = Insecure.SHA1.hash(data: Data(text.utf8))
+        sha1(Data(text.utf8))
+    }
+
+    private static func sha1(_ data: Data) -> String {
+        let digest = Insecure.SHA1.hash(data: data)
         var result = ""
         result.reserveCapacity(40)
         for byte in digest {

@@ -8,7 +8,7 @@ GLIB_MIN   := 2.74
 SOUP_MIN   := 3.4
 CFLAGS     += $(shell pkg-config --cflags $(PKGS)) -O3 -flto -DNDEBUG -Wall -Wextra -Wno-unused-parameter -fdata-sections -ffunction-sections
 LDFLAGS    += -flto -Wl,--gc-sections -Wl,-O1 -Wl,--as-needed -Wl,-s
-LDLIBS     += $(shell pkg-config --libs $(PKGS))
+LDLIBS     += $(shell pkg-config --libs $(PKGS)) -lz
 PREFIX     ?= /usr/local
 
 SRC := src/main.c src/settings.c src/debug_log.c src/offline_store.c src/site_crawler.c
@@ -41,9 +41,9 @@ sti-elms: check-deps $(SRC) $(HDR)
 check: sti-elms
 	mkdir -p $(CHECK_DIR)
 	$(CC) -O1 -g -I src tests/store_stress.c src/offline_store.c \
-		$(GLIB_CFLAGS) $(GLIB_LIBS) -o $(CHECK_DIR)/store_stress
+		$(GLIB_CFLAGS) $(GLIB_LIBS) -lz -o $(CHECK_DIR)/store_stress
 	$(CC) -O1 -g -I src tests/store_threads.c src/offline_store.c \
-		$(GLIB_CFLAGS) $(GLIB_LIBS) -o $(CHECK_DIR)/store_threads
+		$(GLIB_CFLAGS) $(GLIB_LIBS) -lz -o $(CHECK_DIR)/store_threads
 	bash tests/run_stress.sh $(CHECK_DIR)/store_stress \
 		$(CHECK_FIRST_SEED) $(CHECK_LAST_SEED) $(CHECK_OPS) $(CHECK_ROUNDS) \
 		$(CHECK_DIR)/stress.log

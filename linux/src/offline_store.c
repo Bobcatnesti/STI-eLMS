@@ -4,6 +4,7 @@
 #include <glib/gstdio.h>
 #include <stdio.h>
 #include <string.h>
+#include <zlib.h>
 
 /* Updated URLs append a second index line; compact once there are enough
  * stale lines so the TSV cannot grow without bound. */
@@ -19,6 +20,7 @@ typedef struct {
     gint64 time;
     gint64 size;
     gint keep_class;
+    gboolean gz; /* file holds gzipped bytes; read() decompresses them */
 } OfflineEntry;
 
 struct OfflineStore {
@@ -27,6 +29,9 @@ struct OfflineStore {
     gchar *dir;
     gchar *index_path;
     GHashTable *index; /* url -> OfflineEntry* */
+    /* Payload files are content-addressed, so several URLs can reference the
+     * same file: file name -> reference count. */
+    GHashTable *file_refs;
     gint64 total_size;
     gint64 max_bytes;
     gboolean loaded;
@@ -45,10 +50,139 @@ static void offline_entry_free(OfflineEntry *entry) {
 
 static void offline_store_destroy(OfflineStore *store) {
     g_hash_table_destroy(store->index);
+    g_hash_table_destroy(store->file_refs);
     g_mutex_clear(&store->lock);
     g_free(store->dir);
     g_free(store->index_path);
     g_free(store);
+}
+
+/* Payload files are content-addressed, so several index entries may share
+ * one file. Caller holds the lock; the file is deleted with its last
+ * reference. */
+static void file_ref_locked(OfflineStore *store, const gchar *file) {
+    gpointer value = g_hash_table_lookup(store->file_refs, file);
+    gint refs = value != NULL ? GPOINTER_TO_INT(value) : 0;
+    g_hash_table_insert(store->file_refs, g_strdup(file), GINT_TO_POINTER(refs + 1));
+}
+
+/* Caller holds the lock. */
+static void file_unref_locked(OfflineStore *store, const gchar *file) {
+    gpointer value = g_hash_table_lookup(store->file_refs, file);
+    gint refs = value != NULL ? GPOINTER_TO_INT(value) : 0;
+    if (refs > 1) {
+        g_hash_table_insert(store->file_refs, g_strdup(file), GINT_TO_POINTER(refs - 1));
+        return;
+    }
+    g_hash_table_remove(store->file_refs, file);
+    if (refs == 1) {
+        gchar *path = g_build_filename(store->dir, file, NULL);
+        g_unlink(path);
+        g_free(path);
+    }
+}
+
+/* Textual payloads are worth compressing; images, video, audio, PDFs and
+ * archives are already compressed. */
+static gboolean mime_is_textual(const gchar *mime) {
+    if (mime == NULL || *mime == '\0') {
+        return FALSE;
+    }
+    gchar *lower = g_ascii_strdown(mime, -1);
+    gboolean textual = g_str_has_prefix(lower, "text/")
+                       || strstr(lower, "html") != NULL
+                       || strstr(lower, "xml") != NULL
+                       || strstr(lower, "json") != NULL
+                       || strstr(lower, "javascript") != NULL
+                       || strstr(lower, "css") != NULL
+                       || strstr(lower, "svg") != NULL;
+    g_free(lower);
+    return textual;
+}
+
+/* gzip (RFC 1952) via zlib. FALSE when the payload cannot be deflated in one
+ * pass (huge input) or zlib fails; the caller then stores the plain bytes. */
+static gboolean gzip_compress(const gchar *data, gsize length,
+                              gchar **out, gsize *out_length) {
+    *out = NULL;
+    *out_length = 0;
+    if (length == 0 || length > G_MAXUINT) {
+        return FALSE;
+    }
+    z_stream stream;
+    memset(&stream, 0, sizeof stream);
+    if (deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8,
+                     Z_DEFAULT_STRATEGY) != Z_OK) {
+        return FALSE;
+    }
+    uLong bound = deflateBound(&stream, (uLong)length);
+    if (bound > G_MAXUINT) {
+        deflateEnd(&stream);
+        return FALSE;
+    }
+    gchar *buffer = g_malloc(bound > 0 ? bound : 1);
+    stream.next_in = (Bytef *)data;
+    stream.avail_in = (uInt)length;
+    stream.next_out = (Bytef *)buffer;
+    stream.avail_out = (uInt)bound;
+    gboolean ok = deflate(&stream, Z_FINISH) == Z_STREAM_END;
+    if (ok) {
+        *out = buffer;
+        *out_length = (gsize)stream.total_out;
+    } else {
+        g_free(buffer);
+    }
+    deflateEnd(&stream);
+    return ok;
+}
+
+/* Inflates a gzip payload, giving up when the result would exceed
+ * max_length (the size recorded in the index): a corrupt or truncated file
+ * must not balloon into unbounded memory. */
+static GBytes *gzip_decompress(const gchar *data, gsize length, gsize max_length) {
+    z_stream stream;
+    memset(&stream, 0, sizeof stream);
+    if (inflateInit2(&stream, 15 + 32) != Z_OK) {
+        return NULL;
+    }
+    GByteArray *out = g_byte_array_new();
+    const gchar *input = data;
+    gsize remaining = length;
+    guint8 chunk[65536];
+    gboolean ok = TRUE;
+    for (;;) {
+        if (stream.avail_in == 0 && remaining > 0) {
+            gsize take = MIN(remaining, (gsize)G_MAXUINT);
+            stream.next_in = (Bytef *)input;
+            stream.avail_in = (uInt)take;
+            input += take;
+            remaining -= take;
+        }
+        stream.next_out = chunk;
+        stream.avail_out = sizeof chunk;
+        gint status = inflate(&stream, Z_NO_FLUSH);
+        gsize produced = sizeof chunk - stream.avail_out;
+        if (produced > 0) {
+            if ((gsize)out->len + produced > max_length) {
+                ok = FALSE;
+                break;
+            }
+            g_byte_array_append(out, chunk, (guint)produced);
+        }
+        if (status == Z_STREAM_END) {
+            break;
+        }
+        if (status != Z_OK || (stream.avail_in == 0 && remaining == 0 && produced == 0)) {
+            ok = FALSE;
+            break;
+        }
+    }
+    inflateEnd(&stream);
+    if (!ok) {
+        g_byte_array_free(out, TRUE);
+        return NULL;
+    }
+    return g_byte_array_free_to_bytes(out);
 }
 
 /* Startup sweep: a .tmp-* file older than STALE_TMP_SECONDS is from a crash,
@@ -85,6 +219,7 @@ OfflineStore *offline_store_new(const gchar *base_dir, gint64 limit_bytes) {
     store->index_path = g_build_filename(store->dir, "index.tsv", NULL);
     store->index = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                         (GDestroyNotify)offline_entry_free);
+    store->file_refs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     store->max_bytes = limit_bytes > 0 ? limit_bytes : 500 * 1024 * 1024;
     clean_stale_temps(store->dir);
     return store;
@@ -155,7 +290,9 @@ static void sweep_dir_locked(OfflineStore *store, gint64 tmp_max_age_seconds) {
 
 /* Parses the index on first use instead of at startup. Lines whose file is
  * gone or no longer has the indexed size (crash between rename and append)
- * are dropped, and unreferenced leftovers are swept. Caller holds the lock. */
+ * are dropped - for gz entries the gzip magic is checked instead, since the
+ * index records the payload size, not the stored one. Unreferenced
+ * leftovers are swept. Caller holds the lock. */
 static void ensure_loaded_locked(OfflineStore *store) {
     if (store->loaded) {
         return;
@@ -177,6 +314,8 @@ static void ensure_loaded_locked(OfflineStore *store) {
                 entry->time = g_ascii_strtoll(parts[3], NULL, 10);
                 entry->size = g_ascii_strtoll(parts[4], NULL, 10);
                 entry->keep_class = count >= 6 ? (gint)g_ascii_strtoll(parts[5], NULL, 10) : 0;
+                /* Old index lines have no gz column: they stored plain bytes. */
+                entry->gz = count >= 7 && g_ascii_strtoll(parts[6], NULL, 10) != 0;
                 OfflineEntry *old = g_hash_table_lookup(store->index, parts[0]);
                 if (old != NULL) {
                     store->total_size -= old->size;
@@ -190,21 +329,42 @@ static void ensure_loaded_locked(OfflineStore *store) {
         g_free(contents);
     }
 
-    /* Validate the final entry per URL (later lines win) against the file. */
-    gboolean dropped = FALSE;
+    /* Count file references only once the whole index is parsed: doing it
+     * line by line could transiently drop a shared file to zero and delete
+     * it although a later line still references it. */
     GHashTableIter iter;
     gpointer key, value;
+    g_hash_table_iter_init(&iter, store->index);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        file_ref_locked(store, ((OfflineEntry *)value)->file);
+    }
+
+    /* Validate the final entry per URL (later lines win) against the file. */
+    gboolean dropped = FALSE;
     g_hash_table_iter_init(&iter, store->index);
     while (g_hash_table_iter_next(&iter, &key, &value)) {
         OfflineEntry *entry = value;
         gchar *path = g_build_filename(store->dir, entry->file, NULL);
         GStatBuf st;
         gboolean exists = g_stat(path, &st) == 0 && S_ISREG(st.st_mode);
-        if (!exists || (gint64)st.st_size != entry->size) {
-            if (exists) {
-                g_unlink(path);
+        gboolean valid = exists;
+        if (exists && entry->gz) {
+            /* The stored size is the compressed one, so it cannot be compared
+             * to the payload size: at least require the gzip magic. */
+            gchar magic[2];
+            FILE *file = g_fopen(path, "rb");
+            valid = file != NULL && fread(magic, 1, 2, file) == 2
+                    && (guchar)magic[0] == 0x1f && (guchar)magic[1] == 0x8b;
+            if (file != NULL) {
+                fclose(file);
             }
+        } else if (exists && (gint64)st.st_size != entry->size) {
+            valid = FALSE;
+        }
+        if (!valid) {
             store->total_size -= entry->size;
+            /* Shared with another entry? Only the last reference deletes. */
+            file_unref_locked(store, entry->file);
             g_hash_table_iter_remove(&iter);
             dropped = TRUE;
         }
@@ -273,7 +433,13 @@ GBytes *offline_store_read(OfflineStore *store, const gchar *url) {
         gchar *contents = NULL;
         gsize length = 0;
         if (g_file_get_contents(path, &contents, &length, NULL)) {
-            bytes = g_bytes_new_take(contents, length);
+            if (entry->gz) {
+                /* Compressed at rest only: callers always get plain bytes. */
+                bytes = gzip_decompress(contents, length, (gsize)entry->size);
+                g_free(contents);
+            } else {
+                bytes = g_bytes_new_take(contents, length);
+            }
         }
         g_free(path);
     }
@@ -320,11 +486,13 @@ static gboolean evict_if_needed_locked(OfflineStore *store) {
             if (entry == NULL) {
                 continue;
             }
-            gchar *path = g_build_filename(store->dir, entry->file, NULL);
-            g_unlink(path);
-            g_free(path);
+            /* The file may still be referenced by another URL with the
+             * same stored bytes: only the last reference deletes it. */
+            gchar *file = g_strdup(entry->file);
             store->total_size -= entry->size;
             g_hash_table_remove(store->index, url);
+            file_unref_locked(store, file);
+            g_free(file);
             evicted = TRUE;
         }
         g_ptr_array_free(candidates, TRUE);
@@ -339,8 +507,9 @@ static void append_index_locked(OfflineStore *store, const gchar *url,
     if (file == NULL) {
         return;
     }
-    g_fprintf(file, "%s\t%s\t%s\t%" G_GINT64_FORMAT "\t%" G_GINT64_FORMAT "\t%d\n",
-              url, entry->file, entry->mime, entry->time, entry->size, entry->keep_class);
+    g_fprintf(file, "%s\t%s\t%s\t%" G_GINT64_FORMAT "\t%" G_GINT64_FORMAT "\t%d\t%d\n",
+              url, entry->file, entry->mime, entry->time, entry->size, entry->keep_class,
+              entry->gz ? 1 : 0);
     fclose(file);
 }
 
@@ -355,9 +524,9 @@ static void compact_index_locked(OfflineStore *store) {
     g_hash_table_iter_init(&iter, store->index);
     while (g_hash_table_iter_next(&iter, &key, &value)) {
         OfflineEntry *entry = value;
-        g_fprintf(file, "%s\t%s\t%s\t%" G_GINT64_FORMAT "\t%" G_GINT64_FORMAT "\t%d\n",
+        g_fprintf(file, "%s\t%s\t%s\t%" G_GINT64_FORMAT "\t%" G_GINT64_FORMAT "\t%d\t%d\n",
                   (const gchar *)key, entry->file, entry->mime, entry->time,
-                  entry->size, entry->keep_class);
+                  entry->size, entry->keep_class, entry->gz ? 1 : 0);
     }
     fclose(file);
 }
@@ -378,14 +547,28 @@ gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *m
     store->puts_in_flight++;
     g_mutex_unlock(&store->lock);
 
-    gchar *name = g_compute_checksum_for_string(G_CHECKSUM_SHA1, url, -1);
+    const gchar *raw = length > 0 ? g_bytes_get_data(data, NULL) : "";
+    gchar *normalized_mime = g_strdup(mime != NULL && *mime != '\0'
+                                         ? mime : "application/octet-stream");
+    /* Text pages, CSS, JS, JSON and SVG shrink a lot; keep the compressed
+     * form only when it is actually smaller. */
+    gchar *compressed = NULL;
+    gsize compressed_length = 0;
+    gboolean gz = mime_is_textual(normalized_mime)
+                  && gzip_compress(raw, length, &compressed, &compressed_length)
+                  && compressed_length < length;
+    const gchar *stored = gz ? compressed : raw;
+    gsize stored_length = gz ? compressed_length : length;
+    /* Content-addressed: identical stored bytes are written once and shared
+     * by every URL that returns them. */
+    gchar *name = g_compute_checksum_for_data(G_CHECKSUM_SHA1,
+                                             (const guchar *)stored, stored_length);
     gchar *path = g_build_filename(store->dir, name, NULL);
     gchar *uuid = g_uuid_string_random();
     gchar *temp_path = g_strdup_printf("%s.tmp-%s", path, uuid);
     g_free(uuid);
-    const gchar *bytes = length > 0 ? g_bytes_get_data(data, NULL) : "";
     GError *error = NULL;
-    if (!g_file_set_contents(temp_path, bytes, (gssize)length, &error)) {
+    if (!g_file_set_contents(temp_path, stored, (gssize)stored_length, &error)) {
         g_warning("offline store: could not write %s: %s", temp_path, error->message);
         g_error_free(error);
         g_mutex_lock(&store->lock);
@@ -394,8 +577,11 @@ gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *m
         g_free(temp_path);
         g_free(path);
         g_free(name);
+        g_free(normalized_mime);
+        g_free(compressed);
         return FALSE;
     }
+    g_free(compressed);
 
     g_mutex_lock(&store->lock);
     ensure_loaded_locked(store);
@@ -409,6 +595,7 @@ gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *m
         g_free(temp_path);
         g_free(path);
         g_free(name);
+        g_free(normalized_mime);
         return FALSE;
     }
     g_free(temp_path);
@@ -418,12 +605,19 @@ gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *m
     if (old != NULL) {
         store->total_size -= old->size;
     }
+    /* Reference the new file before releasing the old one: re-putting the
+     * same content must not drop the shared file's count to zero. */
+    file_ref_locked(store, name);
+    if (old != NULL) {
+        file_unref_locked(store, old->file);
+    }
     OfflineEntry *entry = g_new0(OfflineEntry, 1);
-    entry->file = name; /* ownership moves into the entry */
-    entry->mime = g_strdup(mime != NULL && *mime != '\0' ? mime : "application/octet-stream");
+    entry->file = name;           /* ownership moves into the entry */
+    entry->mime = normalized_mime; /* and so does the mime */
     entry->time = g_get_real_time() / 1000;
     entry->size = (gint64)length;
     entry->keep_class = keep_class;
+    entry->gz = gz;
     g_hash_table_replace(store->index, g_strdup(url), entry);
     store->total_size += entry->size;
 
@@ -473,15 +667,17 @@ void offline_store_demote_all(OfflineStore *store, gint keep_class) {
 void offline_store_clear(OfflineStore *store) {
     g_mutex_lock(&store->lock);
     ensure_loaded_locked(store);
+    /* Entries may share a file: unlink each payload once through the
+     * reference table, then drop index and references together. */
     GHashTableIter iter;
     gpointer key, value;
-    g_hash_table_iter_init(&iter, store->index);
+    g_hash_table_iter_init(&iter, store->file_refs);
     while (g_hash_table_iter_next(&iter, &key, &value)) {
-        OfflineEntry *entry = value;
-        gchar *path = g_build_filename(store->dir, entry->file, NULL);
+        gchar *path = g_build_filename(store->dir, (const gchar *)key, NULL);
         g_unlink(path);
         g_free(path);
     }
+    g_hash_table_remove_all(store->file_refs);
     g_hash_table_remove_all(store->index);
     store->total_size = 0;
     store->appends_since_compact = 0;

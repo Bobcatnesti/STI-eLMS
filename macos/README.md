@@ -44,8 +44,11 @@ The crawler (`SiteCrawler.swift`) walks the site with the logged-in cookies,
 starting at the current page (or the last real STI page when an offline
 preview is showing), and stores pages/assets in
 `Application Support/STIeLMSCache/offline-cache` with a TSV index
-(`url \t file \t mime \t time \t size \t keepClass`) and SHA1 file names - the
-same format as the Android and Windows apps. When the cache exceeds the limit,
+(`url \t file \t mime \t time \t size \t keepClass [\t gz]`) and
+content-addressed SHA1 file names: identical payloads are stored once and
+shared, and text pages are compressed at rest (the trailing gz column, absent
+on old index lines) - the same format as the Android, Windows and Linux apps.
+When the cache exceeds the limit,
 entries with the lowest keep class (finished courses first, then other pages,
 files, calendar, to-do, notifications, messages, enrolled courses) are evicted.
 

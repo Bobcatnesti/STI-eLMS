@@ -84,6 +84,13 @@ enum Settings {
         get { int("cache_limit_mb", 500) }
         set { setInt("cache_limit_mb", newValue) }
     }
+
+    /// eLMS account the cache belongs to, remembered after each dashboard
+    /// load. A different id means another account signed in on this install.
+    static var lastUserId: String {
+        get { defaults.string(forKey: "last_user_id") ?? "" }
+        set { defaults.set(newValue, forKey: "last_user_id") }
+    }
 }
 
 /// Observable mirror of `Settings` for the SwiftUI menus. Every change is

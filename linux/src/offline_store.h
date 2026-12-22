@@ -2,9 +2,11 @@
  * STI eLMS Cache - Linux
  *
  * Disk store for crawled pages/assets plus a small TSV index:
- *   url \t file \t mime \t time \t size \t keepClass
- * File names are the SHA1 of the URL. Thread-safe: the crawler writes from
- * worker threads while the UI reads.
+ *   url \t file \t mime \t time \t size \t keepClass [\t gz]
+ * The trailing gz column (missing on old indexes = 0) marks payloads stored
+ * gzipped; read() always returns the plain bytes. File names are the SHA1 of
+ * the stored bytes, so identical content is stored once and shared.
+ * Thread-safe: the crawler writes from worker threads while the UI reads.
  */
 #ifndef STI_OFFLINE_STORE_H
 #define STI_OFFLINE_STORE_H

@@ -234,6 +234,29 @@ static OfflineStore *reload_store(OfflineStore *store, const gchar *base_dir,
     return fresh;
 }
 
+/* Counts payload files in the cache directory (everything but index.tsv). */
+static guint count_payload_files(const gchar *dir_path) {
+    GDir *dir = g_dir_open(dir_path, 0, NULL);
+    if (dir == NULL) {
+        return 0;
+    }
+    guint count = 0;
+    const gchar *name;
+    while ((name = g_dir_read_name(dir)) != NULL) {
+        if (strcmp(name, "index.tsv") == 0) {
+            continue;
+        }
+        gchar *path = g_build_filename(dir_path, name, NULL);
+        GStatBuf st;
+        if (g_stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+            count++;
+        }
+        g_free(path);
+    }
+    g_dir_close(dir);
+    return count;
+}
+
 static void remove_tree(const gchar *path) {
     GDir *dir = g_dir_open(path, 0, NULL);
     if (dir != NULL) {
@@ -409,15 +432,152 @@ static OfflineStore *check_demote_all(OfflineStore *store, const gchar *base_dir
     return store;
 }
 
+/* An index written by an older version (6 columns, URL-named file) must keep
+ * loading: the gz column defaults to 0 and file names are opaque. */
+static void check_legacy_index(const gchar *base_dir) {
+    gchar *dir_path = g_strdup_printf("%s-legacy", base_dir);
+    gchar *cache_dir = g_build_filename(dir_path, "offline-cache", NULL);
+    g_mkdir_with_parents(cache_dir, 0700);
+    const gchar *url = "https://elms.sti.edu/course/0/legacy-page";
+    gchar *name = g_compute_checksum_for_string(G_CHECKSUM_SHA1, url, -1);
+    gchar *path = g_build_filename(cache_dir, name, NULL);
+    const gchar *payload = "<html><body>legacy page</body></html>";
+    gsize length = strlen(payload);
+    g_file_set_contents(path, payload, (gssize)length, NULL);
+    gchar *index_path = g_build_filename(cache_dir, "index.tsv", NULL);
+    gchar *line = g_strdup_printf("%s\t%s\ttext/html\t1234\t%" G_GSIZE_FORMAT "\t3\n",
+                                 url, name, length);
+    g_file_set_contents(index_path, line, -1, NULL);
+
+    OfflineStore *store = offline_store_new(dir_path, 1024 * 1024);
+    CHECK(offline_store_has(store, url), "legacy: entry not loaded");
+    GBytes *data = offline_store_read(store, url);
+    gsize read_length = 0;
+    const gchar *bytes = data != NULL ? g_bytes_get_data(data, &read_length) : NULL;
+    CHECK(data != NULL && read_length == length && memcmp(bytes, payload, length) == 0,
+          "legacy: payload mismatch");
+    if (data != NULL) {
+        g_bytes_unref(data);
+    }
+    offline_store_free(store);
+
+    g_free(line);
+    g_free(index_path);
+    g_free(path);
+    g_free(name);
+    g_free(cache_dir);
+    remove_tree(dir_path);
+    g_free(dir_path);
+}
+
+/* Compression + dedupe: a text page must come back byte-identical after a
+ * reload, two URLs with the same content must share one file, and evicting
+ * one of them must not delete that shared file. */
+static OfflineStore *check_compression_dedupe(OfflineStore *store, const gchar *base_dir) {
+    offline_store_clear(store);
+    model_clear_all();
+    gint64 original = offline_store_limit(store);
+
+    GString *page = g_string_new("<!DOCTYPE html><html><head><title>Course</title></head><body>");
+    for (guint i = 0; i < 200; i++) {
+        g_string_append_printf(
+            page,
+            "<div class=\"section\"><a href=\"https://elms.sti.edu/course/%u\">Lesson %u</a></div>\n",
+            i, i);
+    }
+    g_string_append(page, "</body></html>");
+    gsize page_length = page->len;
+    CHECK(do_put(store, 0, "text/html", page->str, page_length, 7), "gz: put A failed");
+    CHECK(do_put(store, 1, "text/html", page->str, page_length, 7), "gz: put B failed");
+    gchar *url_a = url_for(0);
+    gchar *url_b = url_for(1);
+
+    gchar *dir_path = g_build_filename(base_dir, "offline-cache", NULL);
+    guint files = count_payload_files(dir_path);
+    CHECK(files == 1, "dedupe: %u files for two identical payloads", files);
+
+    /* The stored file is gzipped and smaller than the page; the index says so. */
+    gchar *index_path = g_build_filename(dir_path, "index.tsv", NULL);
+    gchar *contents = NULL;
+    CHECK(g_file_get_contents(index_path, &contents, NULL, NULL), "gz: index.tsv missing");
+    if (contents != NULL) {
+        gchar **lines = g_strsplit(contents, "\n", -1);
+        gboolean saw_gz = FALSE;
+        gint64 stored_size = -1;
+        for (gchar **line = lines; *line != NULL; line++) {
+            gchar **fields = g_strsplit(*line, "\t", -1);
+            if (g_strv_length(fields) >= 7 && g_strcmp0(fields[0], url_a) == 0
+                && g_strcmp0(fields[6], "1") == 0) {
+                saw_gz = TRUE;
+                gchar *file_path = g_build_filename(dir_path, fields[1], NULL);
+                GStatBuf st;
+                if (g_stat(file_path, &st) == 0) {
+                    stored_size = (gint64)st.st_size;
+                }
+                g_free(file_path);
+            }
+            g_strfreev(fields);
+        }
+        g_strfreev(lines);
+        CHECK(saw_gz, "gz: text entry not marked gz=1");
+        CHECK(stored_size > 0 && (gsize)stored_size < page_length,
+              "gz: stored %" G_GINT64_FORMAT "B for a %" G_GSIZE_FORMAT "B page",
+              stored_size, page_length);
+        g_print("gz: text page %" G_GSIZE_FORMAT "B -> %" G_GINT64_FORMAT
+                "B on disk, 2 urls share 1 file\n", page_length, stored_size);
+    }
+    g_free(contents);
+    g_free(index_path);
+
+    /* Byte-identical round-trip after a reload (read() checks the hash). */
+    store = reload_store(store, base_dir, offline_store_limit(store));
+    check_read(store, 0, "gz reload");
+    check_read(store, 1, "gz reload");
+
+    /* Evicting one URL must keep the shared file for the other one. */
+    offline_store_set_limit(store, (gint64)page_length);
+    gint live = (offline_store_has(store, url_a) ? 1 : 0)
+                + (offline_store_has(store, url_b) ? 1 : 0);
+    CHECK(live == 1, "dedupe: %d entries survived eviction of one", live);
+    files = count_payload_files(dir_path);
+    CHECK(files == 1, "dedupe: shared file deleted with the first entry");
+    check_read(store, offline_store_has(store, url_a) ? 0 : 1, "dedupe after eviction");
+
+    /* Index replay order: A was re-put before B got A's old content, so the
+     * lines are A->F, A->G, B->F. Loading must not delete F when A's old line
+     * is superseded, because B's later line still references it. */
+    offline_store_clear(store);
+    model_clear_all();
+    gchar *other = g_strdup("<!DOCTYPE html><html><body>other page</body></html>");
+    CHECK(do_put(store, 0, "text/html", page->str, page_length, 7), "replay: put A=F failed");
+    CHECK(do_put(store, 0, "text/html", other, strlen(other), 7), "replay: put A=G failed");
+    CHECK(do_put(store, 1, "text/html", page->str, page_length, 7), "replay: put B=F failed");
+    store = reload_store(store, base_dir, offline_store_limit(store));
+    CHECK(offline_store_has(store, url_b), "replay: B lost its shared file");
+    check_read(store, 1, "replay");
+    g_free(other);
+
+    g_free(url_a);
+    g_free(url_b);
+    g_free(dir_path);
+    offline_store_set_limit(store, original);
+    offline_store_clear(store);
+    model_clear_all();
+    g_string_free(page, TRUE);
+    return store;
+}
+
 static void run_round(guint seed, guint round, guint ops) {
     gchar *base_dir = g_strdup_printf("%s/sti-store-stress-%u-%u",
                                      g_get_tmp_dir(), seed, round);
     remove_tree(base_dir);
+    check_legacy_index(base_dir);
     gint64 limit = 128 * 1024 + (gint64)rnd(512 * 1024);
     OfflineStore *store = offline_store_new(base_dir, limit);
     model_clear_all();
     store = check_index_compaction(store, base_dir);
     store = check_demote_all(store, base_dir);
+    store = check_compression_dedupe(store, base_dir);
 
     for (guint op = 0; op < ops; op++) {
         guint roll = rnd(100);

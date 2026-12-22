@@ -19,6 +19,9 @@ final class WebController: NSObject, ObservableObject {
     @Published var isOffline = false
     @Published var canGoBack = false
     @Published var canGoForward = false
+    /// Set when another eLMS account signs in on this install; the view shows
+    /// it once and clears it.
+    @Published var accountNotice: String?
 
     private(set) var userAgent = ""
 
@@ -164,6 +167,38 @@ final class WebController: NSObject, ObservableObject {
     static let loginCheckScript =
         "document.querySelector('a[href=\"/log_in/form\"]') ? 'loggedout' : 'loggedin'"
 
+    /// eLMS user id found in dashboard markup (same pattern as Android/Windows).
+    static let userIdScript =
+        "(function(){var m=document.documentElement.innerHTML.match(/\\/user\\/(?:show|information|enrolled|completed)\\/(\\d+)/);return m?m[1]:''})()"
+
+    /// Another account on this install? The old account's entries are
+    /// demoted, not wiped: they stay readable until eviction replaces them
+    /// with the new account's pages.
+    private func checkAccount(_ webView: WKWebView) {
+        webView.evaluateJavaScript(Self.userIdScript) { [weak self] value, error in
+            if let error = error {
+                DebugLog.w("user id check failed: \(error.localizedDescription)")
+                return
+            }
+            guard let self = self, let id = value as? String, !id.isEmpty else { return }
+            let last = Settings.lastUserId
+            guard !last.isEmpty, last != id else {
+                Settings.lastUserId = id
+                return
+            }
+            self.accountNotice = "New account - old cached pages will be replaced"
+            // Rewriting the index is disk I/O: keep it off the main thread
+            // (A2-11). The id is stored after the demotion so an interrupted
+            // run repeats on the next dashboard load instead of being lost.
+            DispatchQueue.global(qos: .utility).async {
+                OfflineStore.shared.demoteAll(keepClass: -1)
+                DispatchQueue.main.async {
+                    Settings.lastUserId = id
+                }
+            }
+        }
+    }
+
     /// Reports whether the current page looks logged out. Evaluation errors
     /// count as logged in: the crawler stops itself if the session is expired.
     func isLoggedOut(completion: @escaping (Bool) -> Void) {
@@ -293,6 +328,10 @@ extension WebController: WKNavigationDelegate {
             self.refreshNavigationState(webView)
             if let url = webView.url, Self.isSTIURL(url) {
                 self.lastRemoteURL = url
+                // Only the dashboard carries the signed-in user's id.
+                if url.absoluteString.contains("user_dashboard") {
+                    self.checkAccount(webView)
+                }
             }
         }
     }
