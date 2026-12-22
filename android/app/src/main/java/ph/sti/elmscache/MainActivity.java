@@ -83,6 +83,14 @@ public class MainActivity extends Activity {
     private String pendingDownloadDisposition;
     private String pendingDownloadMime;
 
+    /** eLMS hosts whose page background drives the system bar colors. */
+    private static final String[] ELMS_HOST_SUFFIXES = {"sti.edu", "neolms.com"};
+    /** Near-black and white system bars: the page background picks one. */
+    private static final int CHROME_DARK = 0xFF121212;
+    private static final int CHROME_LIGHT = 0xFFFFFFFF;
+    /** Last applied page theme, so pages repeating it skip the system calls. */
+    private String chromeTheme;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -300,6 +308,10 @@ public class MainActivity extends Activity {
             public void onPageFinished(WebView view, String url) {
                 progress.setVisibility(View.GONE);
                 flushCookiesIfDue();
+                if (isElmsPage(url)) {
+                    // Blend the system bars into the page background.
+                    syncChromeWithPage(view);
+                }
                 if (url != null && url.contains("user_dashboard")) {
                     // Another account on this install? The old user's entries are
                     // demoted, not wiped (override instead of delete, by choice):
@@ -474,6 +486,76 @@ public class MainActivity extends Activity {
 
         webView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) ->
                 startDownload(url, contentDisposition, mimetype));
+    }
+
+    /** True for pages served by eLMS itself, not by the sign-in providers. */
+    private static boolean isElmsPage(String url) {
+        if (url == null) {
+            return false;
+        }
+        String host = Uri.parse(url).getHost();
+        if (host == null) {
+            return false;
+        }
+        // Locale.US: the default locale must not change host matching.
+        host = host.toLowerCase(Locale.US);
+        for (String suffix : ELMS_HOST_SUFFIXES) {
+            if (host.equals(suffix) || host.endsWith("." + suffix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Reads the page background and matches the system bars to it. eLMS mixes
+     * light and dark layouts, so a fixed bar color is always wrong somewhere:
+     * the background luminance decides white-on-dark or dark-on-white.
+     */
+    private void syncChromeWithPage(WebView view) {
+        view.evaluateJavascript(
+                "(function(){var el=document.body||document.documentElement;"
+                        + "var c=getComputedStyle(el).backgroundColor;var m=c.match(/\\d+/g);"
+                        + "if(!m)return 'light';"
+                        + "var lum=(0.299*m[0]+0.587*m[1]+0.114*m[2])/255;"
+                        + "return lum<0.5?'dark':'light';})()",
+                value -> {
+                    // The result arrives as a JSON string: "dark" or "light".
+                    String theme = value == null ? "" : value.replace("\"", "");
+                    if ("dark".equals(theme) || "light".equals(theme)) {
+                        applyChromeTheme(theme);
+                    }
+                });
+    }
+
+    /** Recolors the system bars and their icons; a repeated theme is skipped. */
+    private void applyChromeTheme(String theme) {
+        if (theme.equals(chromeTheme)) {
+            return;
+        }
+        chromeTheme = theme;
+        boolean dark = "dark".equals(theme);
+        // Dark icons only exist from API 23 (status bar) and 26 (navigation
+        // bar): below that a white bar would hide its icons, so keep it dark.
+        boolean lightStatus = !dark && Build.VERSION.SDK_INT >= 23;
+        boolean lightNav = !dark && Build.VERSION.SDK_INT >= 26;
+        getWindow().setStatusBarColor(lightStatus ? CHROME_LIGHT : CHROME_DARK);
+        getWindow().setNavigationBarColor(lightNav ? CHROME_LIGHT : CHROME_DARK);
+
+        int flags = getWindow().getDecorView().getSystemUiVisibility();
+        if (Build.VERSION.SDK_INT >= 23) {
+            flags = lightStatus
+                    ? flags | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                    : flags & ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+        }
+        if (Build.VERSION.SDK_INT >= 26) {
+            flags = lightNav
+                    ? flags | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                    : flags & ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+        }
+        getWindow().getDecorView().setSystemUiVisibility(flags);
+        // The floating menu button keeps its dark pill background and white
+        // glyph, so it stays readable on both the light and the dark chrome.
     }
 
     private void applyPrefs() {
