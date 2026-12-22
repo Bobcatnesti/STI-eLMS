@@ -10,6 +10,7 @@
 ```powershell
 dotnet build windows\STIeLMSCache.Win -c Release
 dotnet publish windows\STIeLMSCache.Win -c Release -r win-x64 --self-contained false
+# other shipped architectures: -r win-x86 / -r win-arm64
 ```
 
 Output: `windows/STIeLMSCache.Win/bin/Release/net8.0-windows/`.
@@ -19,15 +20,17 @@ Output: `windows/STIeLMSCache.Win/bin/Release/net8.0-windows/`.
 `packaging/windows/` holds the WiX authoring and a build script:
 
 ```powershell
-.\packaging\windows\build-msi.ps1 -Version 0.1.42   # -Version defaults to 0.1.0
+.\packaging\windows\build-msi.ps1 -Version 0.1.42 -Arch x64
+# -Version defaults to 0.1.0; -Arch is x64 (default), x86 or arm64
 ```
 
 It publishes the single-file exe to `out/win-single/`, builds
-`out/STIeLMS-<Version>.msi` (per-machine install into
-`C:\Program Files\STI eLMS`, Start menu shortcut, Apps & features entry with
-the app icon), copies the MSI to the fixed `out/setup-payload/STIeLMS.msi`
-path and produces `out/STIeLMS-setup.exe`, which embeds that MSI and forwards
-its arguments to `msiexec` (e.g. `/quiet`).
+`out/STIeLMS-<Version>[-<Arch>].msi` (per-machine install into the matching
+Program Files folder, Start menu shortcut, Apps & features entry with the app
+icon), copies the MSI to the fixed `out/setup-payload/STIeLMS.msi` path and
+produces `out/STIeLMS-setup[-<Arch>].exe`, which embeds that MSI and forwards
+its arguments to `msiexec` (e.g. `/quiet`). The x64 outputs keep the
+unsuffixed historical names.
 
 `-Version` becomes the MSI ProductVersion, so each release must use a higher
 number (CI passes `0.1.<run_number>`): the MSI blocks downgrades with
@@ -35,8 +38,9 @@ number (CI passes `0.1.<run_number>`): the MSI blocks downgrades with
 
 ### Prerequisites
 
-The MSI checks for the **.NET 8 Desktop Runtime (x64)** with a registry
-search (HKLM for machine-wide installs, HKCU for per-user ones) and refuses
+The MSI checks for the **.NET 8 Desktop Runtime** matching its architecture
+(x64, x86 or ARM64) with a registry search (HKLM for machine-wide installs,
+HKCU for per-user ones) and refuses
 to install with a clear message when it is missing - the app is
 framework-dependent (`--self-contained false`), not self-contained. The
 **Microsoft Edge WebView2 Runtime** is also required, but it ships with

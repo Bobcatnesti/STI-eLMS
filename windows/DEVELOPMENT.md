@@ -29,8 +29,9 @@ reference types and implicit usings. The assembly is named `STIeLMS` while the r
 `STIeLMSCache`. The project file also pins:
 
 - `ApplicationHighDpiMode` `PerMonitorV2`, `InvariantGlobalization` and `SatelliteResourceLanguages=en`.
-- `RestorePackagesWithLockFile` with a committed `packages.lock.json`, and `RuntimeIdentifiers=win-x64`
-  so restore records one stable graph.
+- `RestorePackagesWithLockFile` with a committed `packages.lock.json`, and
+  `RuntimeIdentifiers=win-x64;win-arm64;win-x86` so restore records one stable graph per shipped
+  architecture.
 - `PublishSingleFile=true`, `IncludeNativeLibrariesForSelfExtract=true` and explicitly
   `SelfContained=false` - the shipped artifact is one framework-dependent exe.
 - `<Version>1.0.0</Version>` for the assembly; the MSI product version is passed separately by the
@@ -381,11 +382,12 @@ Build and MSI commands are in [PLATFORM_GUIDE.md](PLATFORM_GUIDE.md). Developer 
   WebView2 is only mentioned in the failure message.
 - The setup exe extracts the embedded MSI to a random temp file, runs `msiexec /i <msi>` forwarding its
   own arguments (for example `/quiet`) and gives up after 30 minutes.
-- CI (`.github/workflows/build-release.yml`, `windows` job on `windows-latest`) installs .NET 8 and
-  WiX 5.0.2, publishes x64 to `out/windows` and `win-arm64` to `out/windows-arm64`, runs
-  `build-msi.ps1` with `0.1.<run_number>`, uploads the `windows`, `windows-arm64` and `windows-msi`
-  artifacts, and the release job repackages them as zips plus the MSI/setup exe. The MSI is x64 only;
-  ARM64 ships as a zip. `StoreCheck` is not invoked by CI.
+- CI (`.github/workflows/build-release.yml`, `windows` job) is a matrix: x64 and x86 on
+  `windows-latest`, ARM64 on `windows-11-arm`. Each leg installs .NET 8 and WiX 5.0.2, runs
+  `StoreCheck` (x64/ARM64), publishes `win-<arch>` to `out/windows[-<arch>]`, runs
+  `build-msi.ps1 -Version 0.1.<run_number> -Arch <arch>`, installs and uninstalls its MSI
+  (x64/ARM64), and uploads the publish plus MSI/setup exe. The release job repackages them as
+  per-arch zips and installers.
 
 ## 10. Common maintenance tasks
 
@@ -409,8 +411,8 @@ Build and MSI commands are in [PLATFORM_GUIDE.md](PLATFORM_GUIDE.md). Developer 
 7. **Debug the WebView.** Set `STIELMS_DEBUG_PORT` before launch to add `--remote-debugging-port`;
    DevTools are enabled only in Debug builds. Enable debug logging from the menu to fill the
    300-line log.
-8. **Cut a release.** `build-msi.ps1 -Version x.y.z` for the installer; note that the app assembly
-   version comes from the csproj, not from `-Version`.
+8. **Cut a release.** `build-msi.ps1 -Version x.y.z [-Arch x64|x86|arm64]` for the installer; note
+   that the app assembly version comes from the csproj, not from `-Version`.
 
 ## 11. Gotchas and known limitations
 
@@ -449,4 +451,4 @@ Build and MSI commands are in [PLATFORM_GUIDE.md](PLATFORM_GUIDE.md). Developer 
 - On an account switch, old entries are demoted to keep class `-1` rather than deleted. They remain on
   disk and readable until eviction - a deliberate trade-off noted in the code.
 - `StoreCheck` is a separate project outside the app build; run it manually after touching
-  `OfflineStore` (CI does not).
+  `OfflineStore` (CI runs it for x64 and ARM64).

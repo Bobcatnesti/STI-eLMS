@@ -46,13 +46,19 @@ build job succeeds:
 
 | Job | Runner | Produces |
 | --- | --- | --- |
-| `android` | ubuntu-latest | debug + release APKs |
-| `windows` | windows-latest | x64 and ARM64 publishes, MSI + setup EXE |
-| `linux` | ubuntu-latest | raw binary + `.deb` |
-| `ios` | macos-latest | simulator zip + unsigned device IPA |
+| `android` | ubuntu-latest | debug + release universal APKs |
+| `windows` (matrix: x64, x86, arm64) | windows-latest / windows-11-arm | per-arch publish, MSI + setup EXE |
+| `linux` (matrix: x64, arm64) | ubuntu-latest / ubuntu-24.04-arm | raw binary + `.deb` |
+| `ios` | macos-latest | universal simulator zip + unsigned ARM64 device IPA |
 | `macos` | macos-latest | universal (arm64+x86_64) DMG |
-| `flatpak` | ubuntu-latest | `.flatpak` bundle |
-| `release` | ubuntu-latest | downloads all artifacts, renames them `STIeLMS-<tag>-<platform>.<ext>` and publishes the release |
+| `flatpak` (matrix: x86_64, aarch64) | ubuntu-latest / ubuntu-24.04-arm | `.flatpak` bundles |
+| `release` | ubuntu-latest | downloads all artifacts, renames them `STIeLMS-<tag>-<platform>-<arch>.<ext>` and publishes the release |
+
+The ARM64 legs cost Actions minutes on a private repository; they are what
+makes the ARM64 Windows/Linux/Flatpak installers real builds instead of
+cross-compiled guesses. The Windows legs also run `StoreCheck` and install +
+uninstall their MSI (except x86, whose runtime is not on the x64 runner); the
+Linux legs run `make check`, including the Xvfb GUI smoke test.
 
 - The tag is `v0.1.<run_number>` (plus `.<run_attempt>` on retries), from the
   `RELEASE_TAG` environment variable.
@@ -63,8 +69,9 @@ build job succeeds:
 - The release body is a download table generated in the workflow; the
   platform notes at its bottom (Android 5.0+, MSI behavior, unsigned Apple
   artifacts) are part of the workflow file and must be updated there.
-- CI does not run the test suites - it builds only. Run tests locally before
-  pushing (see below).
+- The Android and Apple test suites still do not run in CI (there are no Apple
+  tests, and the Android store check's `run.ps1` is Windows-only). Run those
+  locally before pushing (see below).
 
 ### Versioning
 
@@ -78,8 +85,8 @@ Versions are derived from the CI run number, not from a file in the repo:
 - Android: `versionCode`/`versionName` from the Gradle config.
 - Flatpak: metadata in `packaging/linux/ph.sti.elmscache.yml`.
 
-When building an MSI by hand, pass `-Version` to
-`packaging/windows/build-msi.ps1`.
+When building an MSI by hand, pass `-Version` and `-Arch` (`x64`, `x86` or
+`arm64`) to `packaging/windows/build-msi.ps1`.
 
 ## Tests
 

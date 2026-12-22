@@ -237,7 +237,7 @@ Tests:
 
 Packaging: `packaging/linux/build-deb.sh <version> <binary>` stages `/usr/bin/sti-elms`, the desktop file, icon and dictionary, and writes a `sti-elms_<version>_<arch>.deb` whose Depends are GLib >= 2.74, GTK >= 3.24, WebKitGTK 4.1 >= 2.40, libsoup >= 3.4 and libzstd. `packaging/linux/ph.sti.elmscache.yml` is the Flatpak manifest (runtime `org.gnome.Platform` 46): it builds `make -C linux` and installs the binary, desktop file, icon and dictionary under `/app`; finish args include network, IPC, Wayland/X11, PulseAudio, DRI, `xdg-download` and notifications.
 
-CI: `.github/workflows/build-release.yml` has a `linux` job on `ubuntu-latest` that installs the GTK/WebKitGTK/libsoup/zstd dev packages, runs `make -C linux`, then builds the `.deb` with `packaging/linux/build-deb.sh`; a separate `flatpak` job builds the Flatpak bundle from `packaging/linux/ph.sti.elmscache.yml`. CI builds only - it does not run `make check`, which stays the authoritative local gate.
+CI: `.github/workflows/build-release.yml` has a `linux` matrix on `ubuntu-latest` (x64) and `ubuntu-24.04-arm` (ARM64) that installs the GTK/WebKitGTK/libsoup/zstd dev packages plus the GUI-test tools, runs `make -C linux check`, then builds the `.deb` with `packaging/linux/build-deb.sh`; a `flatpak` matrix on the same runners builds x86_64 and aarch64 bundles from `packaging/linux/ph.sti.elmscache.yml`. `make check` is therefore the CI gate as well as the local one.
 
 ## 10. Common maintenance tasks
 

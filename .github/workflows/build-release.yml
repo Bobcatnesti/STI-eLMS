@@ -47,9 +47,22 @@ jobs:
           if-no-files-found: error
 
   windows:
-    name: Windows app + MSI
-    runs-on: windows-latest
+    name: Windows ${{ matrix.arch }} app + MSI
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            arch: x64
+            artifact: windows
+          - runner: windows-latest
+            arch: x86
+            artifact: windows-x86
+          - runner: windows-11-arm
+            arch: arm64
+            artifact: windows-arm64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -64,51 +77,79 @@ jobs:
         run: |
           dotnet tool install --global wix --version 5.0.2 2>$null
           if ($LASTEXITCODE -ne 0) { dotnet tool update --global wix --version 5.0.2 }
-      - name: Publish
-        run: dotnet publish windows/STIeLMSCache.Win -c Release -o out/windows
-      - name: Publish (ARM64)
-        run: dotnet publish windows/STIeLMSCache.Win -c Release -r win-arm64 -o out/windows-arm64
-      - name: Build MSI installer
+      - name: Store check
+        if: matrix.arch != 'x86'
+        run: dotnet run --project windows/STIeLMSCache.Win/tests/StoreCheck -c Release
+      - name: Publish (${{ matrix.arch }})
+        run: dotnet publish windows/STIeLMSCache.Win -c Release -r win-${{ matrix.arch }} -o out/${{ matrix.artifact }}
+      - name: Build MSI + setup (${{ matrix.arch }})
         shell: pwsh
         run: |
-          ./packaging/windows/build-msi.ps1 -Version "0.1.${{ github.run_number }}"
-          New-Item -ItemType Directory -Force out/windows-msi | Out-Null
-          Copy-Item "out/STIeLMS-0.1.${{ github.run_number }}.msi" out/windows-msi/STIeLMS.msi -Force
-          Copy-Item out/STIeLMS-setup.exe out/windows-msi/STIeLMS-setup.exe -Force
+          $v = "0.1.${{ github.run_number }}"
+          ./packaging/windows/build-msi.ps1 -Version $v -Arch ${{ matrix.arch }}
+          $dir = "out/windows-msi-${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          if ("${{ matrix.arch }}" -eq "x64") {
+            Copy-Item "out/STIeLMS-$v.msi" "$dir/STIeLMS-x64.msi" -Force
+            Copy-Item "out/STIeLMS-setup.exe" "$dir/STIeLMS-x64-setup.exe" -Force
+          } else {
+            Copy-Item "out/STIeLMS-$v-${{ matrix.arch }}.msi" "$dir/STIeLMS-${{ matrix.arch }}.msi" -Force
+            Copy-Item "out/STIeLMS-setup-${{ matrix.arch }}.exe" "$dir/STIeLMS-${{ matrix.arch }}-setup.exe" -Force
+          }
+      - name: Install/uninstall smoke test (${{ matrix.arch }})
+        # The x86 .NET Desktop Runtime is not installed on the x64 runner.
+        if: matrix.arch != 'x86'
+        shell: pwsh
+        run: |
+          $msi = Get-ChildItem "out/windows-msi-${{ matrix.arch }}" -Filter *.msi | Select-Object -First 1
+          $log = "out/msi-${{ matrix.arch }}.log"
+          $p = Start-Process msiexec.exe -ArgumentList "/i", "`"$($msi.FullName)`"", "/qn", "/norestart", "/l*v", "`"$log`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content $log -Tail 100; exit 1 }
+          $exe = Join-Path $env:ProgramFiles "STI eLMS\STIeLMS.exe"
+          if (-not (Test-Path $exe)) { throw "STIeLMS.exe was not installed at $exe" }
+          $p = Start-Process msiexec.exe -ArgumentList "/x", "`"$($msi.FullName)`"", "/qn", "/norestart" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { exit 1 }
       - uses: actions/upload-artifact@v4
         with:
-          name: windows
-          path: out/windows
+          name: ${{ matrix.artifact }}
+          path: out/${{ matrix.artifact }}
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-arm64
-          path: out/windows-arm64
+          name: windows-msi-${{ matrix.arch }}
+          path: out/windows-msi-${{ matrix.arch }}
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-msi
-          path: out/windows-msi
-          if-no-files-found: warn
 
   linux:
-    name: Linux binary + DEB
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    name: Linux ${{ matrix.arch }} binary + DEB
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x64
+            artifact: linux
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            artifact: linux-arm64
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Install GTK + WebKitGTK
+      - name: Install GTK + WebKitGTK + test tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev
+          sudo apt-get install -y build-essential libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libzstd-dev xvfb x11-utils dbus
       - run: make -C linux
+      - name: Run Linux test suite
+        run: make -C linux check
       - name: Build .deb installer
         run: bash packaging/linux/build-deb.sh "1.0.${{ github.run_number }}" linux/sti-elms
       - uses: actions/upload-artifact@v4
         with:
-          name: linux
+          name: ${{ matrix.artifact }}
           path: |
             linux/sti-elms
             sti-elms_*.deb
@@ -124,12 +165,13 @@ jobs:
           persist-credentials: false
       - run: brew install xcodegen || (sleep 10 && brew install xcodegen)
       - run: cd ios && xcodegen generate
-      - name: Build for simulator (no signing)
+      - name: Build for simulator (universal, no signing)
         run: |
           cd ios
           xcodebuild -project STIeLMSCache.xcodeproj -scheme STIeLMSCache \
             -configuration Release -sdk iphonesimulator \
             -destination 'generic/platform=iOS Simulator' \
+            ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO
       - name: Zip simulator app bundle
         run: |
@@ -190,9 +232,19 @@ jobs:
           if-no-files-found: error
 
   flatpak:
-    name: Flatpak
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    name: Flatpak ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+            artifact: flatpak
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            artifact: flatpak-arm64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -214,7 +266,7 @@ jobs:
         run: flatpak build-bundle out/flatpak-repo STIeLMS.flatpak ph.sti.elmscache
       - uses: actions/upload-artifact@v4
         with:
-          name: flatpak
+          name: ${{ matrix.artifact }}
           path: STIeLMS.flatpak
           if-no-files-found: error
 
@@ -241,28 +293,36 @@ jobs:
           mkdir -p dist
           V="${RELEASE_TAG}"
           if [ -f artifacts/android/debug/app-debug.apk ]; then
-            cp artifacts/android/debug/app-debug.apk "dist/STIeLMS-${V}-android-debug.apk"
+            cp artifacts/android/debug/app-debug.apk "dist/STIeLMS-${V}-android-universal-debug.apk"
           fi
           if [ -f artifacts/android/release/app-release.apk ]; then
-            cp artifacts/android/release/app-release.apk "dist/STIeLMS-${V}-android-release.apk"
+            cp artifacts/android/release/app-release.apk "dist/STIeLMS-${V}-android-universal.apk"
           fi
-          if [ -d artifacts/windows ]; then
-            (cd artifacts/windows && zip -qr "../../dist/STIeLMS-${V}-windows-x64.zip" .)
-          fi
-          if [ -d artifacts/windows-arm64 ]; then
-            (cd artifacts/windows-arm64 && zip -qr "../../dist/STIeLMS-${V}-windows-arm64.zip" .)
-          fi
-          if [ -f artifacts/windows-msi/STIeLMS.msi ]; then
-            cp artifacts/windows-msi/STIeLMS.msi "dist/STIeLMS-${V}-windows-x64.msi"
-          fi
-          if [ -f artifacts/windows-msi/STIeLMS-setup.exe ]; then
-            cp artifacts/windows-msi/STIeLMS-setup.exe "dist/STIeLMS-${V}-windows-x64-setup.exe"
-          fi
+          for pair in "windows:x64" "windows-arm64:arm64" "windows-x86:x86"; do
+            dir="${pair%%:*}"; arch="${pair##*:}"
+            if [ -d "artifacts/$dir" ]; then
+              (cd "artifacts/$dir" && zip -qr "../../dist/STIeLMS-${V}-windows-${arch}.zip" .)
+            fi
+          done
+          for arch in x64 arm64 x86; do
+            if [ -f "artifacts/windows-msi-${arch}/STIeLMS-${arch}.msi" ]; then
+              cp "artifacts/windows-msi-${arch}/STIeLMS-${arch}.msi" "dist/STIeLMS-${V}-windows-${arch}.msi"
+            fi
+            if [ -f "artifacts/windows-msi-${arch}/STIeLMS-${arch}-setup.exe" ]; then
+              cp "artifacts/windows-msi-${arch}/STIeLMS-${arch}-setup.exe" "dist/STIeLMS-${V}-windows-${arch}-setup.exe"
+            fi
+          done
           if [ -f artifacts/linux/sti-elms ]; then
             cp artifacts/linux/sti-elms "dist/STIeLMS-${V}-linux-x86_64"
           fi
           if ls artifacts/linux/*.deb >/dev/null 2>&1; then
             cp artifacts/linux/*.deb "dist/STIeLMS-${V}-linux-amd64.deb"
+          fi
+          if [ -f artifacts/linux-arm64/sti-elms ]; then
+            cp artifacts/linux-arm64/sti-elms "dist/STIeLMS-${V}-linux-arm64"
+          fi
+          if ls artifacts/linux-arm64/*.deb >/dev/null 2>&1; then
+            cp artifacts/linux-arm64/*.deb "dist/STIeLMS-${V}-linux-arm64.deb"
           fi
           if [ -f artifacts/ios/STIeLMS-ios-simulator.zip ]; then
             cp artifacts/ios/STIeLMS-ios-simulator.zip "dist/STIeLMS-${V}-ios-simulator.zip"
@@ -276,6 +336,13 @@ jobs:
           if [ -f artifacts/flatpak/STIeLMS.flatpak ]; then
             cp artifacts/flatpak/STIeLMS.flatpak "dist/STIeLMS-${V}-x86_64.flatpak"
           fi
+          if [ -f artifacts/flatpak-arm64/STIeLMS.flatpak ]; then
+            cp artifacts/flatpak-arm64/STIeLMS.flatpak "dist/STIeLMS-${V}-aarch64.flatpak"
+          fi
+          if [ -z "$(ls -A dist)" ]; then
+            echo "::error::No artifacts were collected - refusing to publish an empty release."
+            exit 1
+          fi
           ls -la dist
       - uses: softprops/action-gh-release@v2
         with:
@@ -284,20 +351,21 @@ jobs:
           body: |
             Automatic build of `${{ github.sha }}` on `${{ github.ref_name }}`.
 
-            | Architecture | Windows | Ubuntu | Android | iOS | macOS |
-            | --- | --- | --- | --- | --- | --- |
-            | x86-64 (64-bit) | [EXE](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64-setup.exe) [MSI](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64.msi) [ZIP](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64.zip) | [DEB](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-amd64.deb) [Binary](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-x86_64) | [APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) [Debug](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-debug.apk) | - | [DMG (universal)](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-macos.dmg) |
-            | ARM64 (ARM64) | [ZIP](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-arm64.zip) | - | [APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) | [IPA](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-unsigned.ipa) [Simulator](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-simulator.zip) | [DMG (universal)](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-macos.dmg) |
-            | ARMv7 (32-bit) | - | - | [APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) | - | - |
-            | RISC-V (64-bit) | - | - | [APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) | - | - |
-            | x86 (32-bit) | - | - | [APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-release.apk) | - | - |
+            | Architecture | Windows | Ubuntu | Flatpak | Android | iOS | macOS |
+            | --- | --- | --- | --- | --- | --- | --- |
+            | x86-64 (64-bit) | [EXE](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64-setup.exe) [MSI](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64.msi) [ZIP](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64.zip) | [DEB](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-amd64.deb) [Binary](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-x86_64) | [Bundle](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-x86_64.flatpak) | [Universal APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-universal.apk) [Debug](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-universal-debug.apk) | [Simulator](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-simulator.zip) | [DMG (universal)](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-macos.dmg) |
+            | ARM64 | [EXE](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-arm64-setup.exe) [MSI](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-arm64.msi) [ZIP](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-arm64.zip) | [DEB](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-arm64.deb) [Binary](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-arm64) | [Bundle](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-aarch64.flatpak) | [Universal APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-universal.apk) | [IPA](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-unsigned.ipa) [Simulator](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-simulator.zip) | [DMG (universal)](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-macos.dmg) |
+            | ARMv7 (32-bit) | - | - | - | [Universal APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-universal.apk) | - | - |
+            | RISC-V (64-bit) | - | - | - | - | - | - |
+            | x86 (32-bit) | [EXE](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x86-setup.exe) [MSI](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x86.msi) [ZIP](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x86.zip) | - | - | [Universal APK](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-universal.apk) | - | - |
 
             **Notes**
-            - **Android**: Android 5.0+; the APK has no native code, so one universal APK covers ARMv7/ARM64/x86. Allow "install unknown apps".
-            - **Windows**: Windows 10/11. The MSI installs to Program Files with a Start-menu shortcut; WebView2 runtime is preinstalled on 10/11.
-            - **Linux**: install the `.deb` (Debian/Ubuntu) or `chmod +x` the raw binary; needs GTK3 + WebKitGTK 4.1.
-            - **iOS**: the `.ipa` is unsigned - sideload with AltStore/Sideloadly; the simulator zip needs Xcode.
-            - **macOS**: DMG, unsigned - right-click → Open the first time.
+            - **Android**: Android 5.0+. One universal APK bundles the zstd-jni native libraries for `armeabi-v7a`, `arm64-v8a`, `x86` and `x86_64`; RISC-V has no zstd-jni build, so it is not supported. Allow "install unknown apps".
+            - **Windows**: Windows 10/11. Separate x64, x86 and ARM64 MSI/setup installers; the MSI installs to Program Files with a Start-menu shortcut. WebView2 runtime is preinstalled on 10/11.
+            - **Linux**: x86-64 and ARM64 `.deb`/raw binaries; install the `.deb` (Debian/Ubuntu) or `chmod +x` the binary; needs GTK3 + WebKitGTK 4.1.
+            - **Flatpak**: x86-64 and ARM64 bundles - `flatpak install STIeLMS-<tag>-<arch>.flatpak`.
+            - **iOS**: the `.ipa` is unsigned and ARM64-only - sideload with AltStore/Sideloadly; the simulator zip is universal (arm64 + x86_64) and needs Xcode.
+            - **macOS**: universal DMG (arm64 + x86_64), unsigned - right-click → Open the first time.
           files: dist/*
           fail_on_unmatched_files: false
           prerelease: false
