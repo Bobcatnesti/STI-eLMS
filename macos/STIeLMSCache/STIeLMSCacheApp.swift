@@ -14,6 +14,11 @@ struct STIeLMSCacheApp: App {
         // a crawl started before it arrives would otherwise be rejected as
         // offline (A2-03).
         _ = NetworkMonitor.shared
+        // The first menu body reads the offline index for its size labels:
+        // parse it on a worker instead of blocking the main thread.
+        DispatchQueue.global(qos: .utility).async {
+            OfflineStore.shared.preload()
+        }
         DebugLog.enabled = Settings.debugEnabled
     }
 

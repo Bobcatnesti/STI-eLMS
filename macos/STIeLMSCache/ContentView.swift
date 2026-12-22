@@ -218,6 +218,7 @@ struct ContentView: View {
         DispatchQueue.global(qos: .utility).async {
             OfflineStore.shared.clear() // also removes preview temp files
             DispatchQueue.main.async {
+                model.invalidateUsageCache()
                 web.clearBrowserCache()
                 status = "Cache cleared"
             }
@@ -329,6 +330,7 @@ struct CacheMenu: View {
                 Settings.cacheKeyFor(url, mime) == key
             }
             DispatchQueue.main.async {
+                model.invalidateUsageCache()
                 onStatus("Freed \(Settings.formatSize(freed))")
             }
         }

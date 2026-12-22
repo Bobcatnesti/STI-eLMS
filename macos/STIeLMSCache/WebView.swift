@@ -304,16 +304,18 @@ final class WebController: NSObject, ObservableObject {
         }
         var name = (suggestedFilename as NSString).lastPathComponent
         if name.isEmpty { name = "download" }
-        var candidate = directory.appendingPathComponent(name)
-        let base = candidate.deletingPathExtension().lastPathComponent
-        let ext = candidate.pathExtension
-        var index = 1
-        while manager.fileExists(atPath: candidate.path) {
-            let numbered = ext.isEmpty ? "\(base) (\(index))" : "\(base) (\(index)).\(ext)"
-            candidate = directory.appendingPathComponent(numbered)
-            index += 1
+        return DownloadDestinations.pick { reserved in
+            var candidate = directory.appendingPathComponent(name)
+            let base = candidate.deletingPathExtension().lastPathComponent
+            let ext = candidate.pathExtension
+            var index = 1
+            while manager.fileExists(atPath: candidate.path) || reserved.contains(candidate.path) {
+                let numbered = ext.isEmpty ? "\(base) (\(index))" : "\(base) (\(index)).\(ext)"
+                candidate = directory.appendingPathComponent(numbered)
+                index += 1
+            }
+            return candidate
         }
-        return candidate
     }
 }
 
@@ -481,6 +483,22 @@ extension WebController: WKNavigationDelegate {
         "microsoftonline.com", "microsoftonline-p.com", "microsoft.com",
         "live.com", "office.com", "msauth.net", "msftauth.net", "windows.net"
     ]
+}
+
+/// Picks download destinations. WebKit creates the file only after the
+/// destination callback returns, so two overlapping downloads could
+/// otherwise choose the same name: chosen paths are reserved here.
+private enum DownloadDestinations {
+    private static let lock = NSLock()
+    private static var reserved: Set<String> = []
+
+    static func pick(_ choose: (Set<String>) -> URL) -> URL {
+        lock.lock()
+        defer { lock.unlock() }
+        let url = choose(reserved)
+        reserved.insert(url.path)
+        return url
+    }
 }
 
 extension WebController: WKDownloadDelegate {

@@ -179,12 +179,28 @@ final class AppModel: ObservableObject {
         Settings.setBool(key, value)
     }
 
+    /// Last "What to cache" usage scan. The scan walks the whole offline
+    /// index, and SwiftUI rebuilds the menu content on every body update
+    /// (once per crawled page while a crawl runs), so the result is reused
+    /// for a short interval instead of rescanning each time.
+    private var usageCache: (time: Date, values: [String: Int64])?
+    private static let usageCacheLifetime: TimeInterval = 2
+
+    func invalidateUsageCache() {
+        usageCache = nil
+    }
+
     /// Stored bytes per "What to cache" key, for the menu labels.
     func storedBytesByKey() -> [String: Int64] {
+        if let cache = usageCache,
+           Date().timeIntervalSince(cache.time) < Self.usageCacheLifetime {
+            return cache.values
+        }
         var usage: [String: Int64] = [:]
         OfflineStore.shared.visitEntries { url, mime, size in
             usage[Settings.cacheKeyFor(url, mime), default: 0] += size
         }
+        usageCache = (Date(), usage)
         return usage
     }
 
@@ -200,6 +216,7 @@ final class AppModel: ObservableObject {
     /// Applies a new limit to the store immediately (evicts if needed).
     func setCacheLimit(_ mb: Int) {
         Settings.cacheLimitMb = mb
+        invalidateUsageCache()
         // Evicting scans the whole index and deletes files: keep it off the
         // main thread (A2-11).
         DispatchQueue.global(qos: .utility).async {

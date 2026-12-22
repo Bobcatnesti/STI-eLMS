@@ -54,6 +54,13 @@ final class OfflineStore {
         Int64(max(1, Settings.cacheLimitMb)) * 1024 * 1024
     }
 
+    /// Loads the index now on the calling thread. Called on a worker at
+    /// launch so the first store access does not parse the index on the main
+    /// thread (the menu labels read the store on every body update).
+    func preload() {
+        withLock {}
+    }
+
     // MARK: - Locked helpers
 
     /// Takes the lock once and makes sure the index has been parsed.
@@ -91,6 +98,18 @@ final class OfflineStore {
         // later line still references.
         for entry in index.values {
             fileRefs[entry.file, default: 0] += 1
+        }
+        // Payload files are content-addressed and only reachable through the
+        // index, so anything unreferenced is an orphan (a crash between
+        // writing a file and appending its index line) that would otherwise
+        // take disk space forever. This runs under the store lock: no put is
+        // writing a file right now.
+        if let files = try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: nil) {
+            for file in files
+            where file.lastPathComponent != "index.tsv" && fileRefs[file.lastPathComponent] == nil {
+                try? FileManager.default.removeItem(at: file)
+            }
         }
     }
 
@@ -141,26 +160,27 @@ final class OfflineStore {
     }
 
     func read(_ url: String) -> Data? {
-        withLock {
-            guard let entry = index[url] else { return nil }
-            guard let data = try? Data(contentsOf: dir.appendingPathComponent(entry.file)) else {
+        // Only the index lookup is guarded: reading and decompressing a
+        // payload can be slow for a large page and must not block the UI or
+        // the crawler's other workers. An entry evicted meanwhile reads nil.
+        guard let entry = withLock({ index[url] }) else { return nil }
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent(entry.file)) else {
+            return nil
+        }
+        switch entry.encoding {
+        case 0:
+            return data
+        case 1:
+            // Compressed at rest only: callers always get plain bytes.
+            guard let plain = try? (data as NSData).decompressed(using: .zlib) else {
                 return nil
             }
-            switch entry.encoding {
-            case 0:
-                return data
-            case 1:
-                // Compressed at rest only: callers always get plain bytes.
-                guard let plain = try? (data as NSData).decompressed(using: .zlib) else {
-                    return nil
-                }
-                return plain as Data
-            default:
-                // TODO: code 2 is zstd + the eLMS dictionary. Apple's system
-                // frameworks (Compression) expose no dictionary API, so this
-                // app keeps gzip (code 1) and cannot read code 2.
-                return nil
-            }
+            return plain as Data
+        default:
+            // TODO: code 2 is zstd + the eLMS dictionary. Apple's system
+            // frameworks (Compression) expose no dictionary API, so this
+            // app keeps gzip (code 1) and cannot read code 2.
+            return nil
         }
     }
 
@@ -204,26 +224,29 @@ final class OfflineStore {
     /// be written.
     @discardableResult
     func put(url: String, mime: String, data: Data, keepClass: Int) -> Bool {
-        withLock {
-            if Int64(data.count) > limitBytes {
-                return false
-            }
-            // Text pages, CSS, JS, JSON and SVG shrink a lot; keep the
-            // compressed form only when it is actually smaller.
-            // TODO: use zstd + the eLMS dictionary like the Linux app once a
-            // system framework provides it (Compression has no dictionary
-            // API). Code 1 keeps every entry this app wrote readable.
-            var stored = data
-            var encoding = 0
-            if Self.isTextual(mime), !data.isEmpty,
-               let compressed = try? (data as NSData).compressed(using: .zlib),
-               compressed.count < data.count {
-                stored = compressed as Data
-                encoding = 1
-            }
-            // Content-addressed: identical stored bytes are written once
-            // and shared by every URL that returns them.
-            let name = Self.sha1(stored)
+        if Int64(data.count) > limitBytes {
+            return false
+        }
+        // Text pages, CSS, JS, JSON and SVG shrink a lot; keep the
+        // compressed form only when it is actually smaller.
+        // TODO: use zstd + the eLMS dictionary like the Linux app once a
+        // system framework provides it (Compression has no dictionary
+        // API). Code 1 keeps every entry this app wrote readable.
+        // Compression and hashing are the CPU-heavy part of a put: do them
+        // before taking the lock so the UI and other workers can still use
+        // the store meanwhile.
+        var stored = data
+        var encoding = 0
+        if Self.isTextual(mime), !data.isEmpty,
+           let compressed = try? (data as NSData).compressed(using: .zlib),
+           compressed.count < data.count {
+            stored = compressed as Data
+            encoding = 1
+        }
+        // Content-addressed: identical stored bytes are written once
+        // and shared by every URL that returns them.
+        let name = Self.sha1(stored)
+        return withLock {
             do {
                 try stored.write(to: dir.appendingPathComponent(name), options: .atomic)
             } catch {
