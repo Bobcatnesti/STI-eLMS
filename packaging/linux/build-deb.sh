@@ -14,13 +14,16 @@ trap 'rm -rf "$ROOT"' EXIT
 mkdir -p "$ROOT/DEBIAN" \
          "$ROOT/usr/bin" \
          "$ROOT/usr/share/applications" \
-         "$ROOT/usr/share/icons/hicolor/256x256/apps"
+         "$ROOT/usr/share/icons/hicolor/256x256/apps" \
+         "$ROOT/usr/share/sti-elms"
 
 install -m755 "$BIN" "$ROOT/usr/bin/sti-elms"
 install -m644 "$HERE/linux/data/ph.sti.elmscache.desktop" \
     "$ROOT/usr/share/applications/"
 install -m644 "$HERE/linux/data/sti-elms.png" \
     "$ROOT/usr/share/icons/hicolor/256x256/apps/sti-elms.png"
+install -m644 "$HERE/assets/elms-dict.zstd" \
+    "$ROOT/usr/share/sti-elms/elms-dict.zstd"
 
 INSTALLED_SIZE=$(du -sk "$ROOT" | cut -f1)
 
@@ -31,7 +34,7 @@ Section: web
 Priority: optional
 Architecture: $ARCH
 Installed-Size: $INSTALLED_SIZE
-Depends: libglib2.0-0 (>= 2.74), libgtk-3-0 (>= 3.24), libwebkit2gtk-4.1-0 (>= 2.40), libsoup-3.0-0 (>= 3.4)
+Depends: libglib2.0-0 (>= 2.74), libgtk-3-0 (>= 3.24), libwebkit2gtk-4.1-0 (>= 2.40), libsoup-3.0-0 (>= 3.4), libzstd1
 Maintainer: STI eLMS <noreply@localhost>
 Description: STI eLMS desktop wrapper with offline caching
  WebView wrapper for elms.sti.edu with a persistent session,

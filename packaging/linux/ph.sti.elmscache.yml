@@ -31,6 +31,7 @@ modules:
       - install -Dm755 linux/sti-elms /app/bin/sti-elms
       - install -Dm644 linux/data/ph.sti.elmscache.desktop /app/share/applications/ph.sti.elmscache.desktop
       - install -Dm644 linux/data/sti-elms.png /app/share/icons/hicolor/256x256/apps/sti-elms.png
+      - install -Dm644 assets/elms-dict.zstd /app/share/sti-elms/elms-dict.zstd
     sources:
       - type: dir
         path: ../..
