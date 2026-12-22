@@ -41,7 +41,8 @@ there.
 ## CI and releases
 
 `.github/workflows/build-release.yml` runs on every push to `main` (and
-manually via `workflow_dispatch`) and publishes a GitHub release:
+manually via `workflow_dispatch`) and publishes a GitHub release when every
+build job succeeds:
 
 | Job | Runner | Produces |
 | --- | --- | --- |
@@ -55,8 +56,9 @@ manually via `workflow_dispatch`) and publishes a GitHub release:
 
 - The tag is `v0.1.<run_number>` (plus `.<run_attempt>` on retries), from the
   `RELEASE_TAG` environment variable.
-- The `release` job runs even if some artifact job failed (`if: always()`);
-  missing artifacts are simply skipped, so check the run before trusting a
+- The `release` job publishes only when every build job succeeded. A manual
+  `workflow_dispatch` run can set `allow_partial_release` to publish anyway;
+  missing artifacts are then skipped, so check the run before trusting such a
   release.
 - The release body is a download table generated in the workflow; the
   platform notes at its bottom (Android 5.0+, MSI behavior, unsigned Apple
@@ -176,7 +178,7 @@ When eLMS changes markup or login flow:
 | Apple build fails | It has never been compiled on Windows - fix the compiler errors in Xcode |
 | Android APK won't install | Enable "install unknown apps" for the file manager/browser used |
 | Cache shows smaller sizes than the original files | The index stores the size of the stored (compressed) bytes |
-| Release job succeeded but an artifact is missing | The release job tolerates failed build jobs; check the individual job |
+| Release is missing an artifact | A manual run used `allow_partial_release`; check the individual build job |
 
 ## Known limitations
 

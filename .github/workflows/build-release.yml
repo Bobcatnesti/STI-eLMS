@@ -4,9 +4,15 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      allow_partial_release:
+        description: Publish a release even if some build jobs fail
+        type: boolean
+        default: false
 
+# Build jobs only read the repository. The release job gets contents: write.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -19,8 +25,11 @@ jobs:
   android:
     name: Android APK
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -40,8 +49,11 @@ jobs:
   windows:
     name: Windows app + MSI
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
@@ -82,8 +94,11 @@ jobs:
   linux:
     name: Linux binary + DEB
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install GTK + WebKitGTK
         run: |
           sudo apt-get update
@@ -102,8 +117,11 @@ jobs:
   ios:
     name: iOS app (unsigned)
     runs-on: macos-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - run: brew install xcodegen || (sleep 10 && brew install xcodegen)
       - run: cd ios && xcodegen generate
       - name: Build for simulator (no signing)
@@ -145,8 +163,11 @@ jobs:
   macos:
     name: macOS app + DMG
     runs-on: macos-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - run: brew install xcodegen || (sleep 10 && brew install xcodegen)
       - run: cd macos && xcodegen generate
       - name: Build
@@ -171,8 +192,11 @@ jobs:
   flatpak:
     name: Flatpak
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install flatpak tooling
         run: |
           sudo apt-get update
@@ -183,6 +207,7 @@ jobs:
         run: flatpak install --user -y flathub org.gnome.Platform//46 org.gnome.Sdk//46
       - name: Build
         run: |
+          mkdir -p out
           flatpak-builder --user --force-clean --repo=out/flatpak-repo \
             build-flatpak packaging/linux/ph.sti.elmscache.yml
       - name: Bundle
@@ -196,11 +221,19 @@ jobs:
   release:
     name: Release
     needs: [android, windows, linux, ios, macos, flatpak]
-    if: always() && !cancelled()
+    # Publish only when every build job succeeded. A manual run can opt into a
+    # partial release; missing artifacts are then skipped.
+    if: |
+      always() && !cancelled() &&
+      (inputs.allow_partial_release ||
+       (!contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')))
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
-        continue-on-error: true
+        continue-on-error: ${{ inputs.allow_partial_release }}
         with:
           path: artifacts
       - name: Collect and rename assets
