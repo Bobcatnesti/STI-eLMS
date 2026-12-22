@@ -1134,8 +1134,11 @@ static void worker_done(SiteCrawler *crawler) {
     g_mutex_unlock(&crawler->lock);
     if (last) {
         finish_crawl(crawler);
-        site_crawler_unref(crawler); /* the run's reference */
     }
+    /* Every worker took its own reference in site_crawler_start: drop it
+     * here. The last one may then free the crawler, so nothing below may
+     * touch it. */
+    site_crawler_unref(crawler);
 }
 
 static gpointer crawler_worker(gpointer data) {

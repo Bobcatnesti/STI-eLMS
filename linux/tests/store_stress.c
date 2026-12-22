@@ -518,6 +518,54 @@ static void check_ttl_eviction(const gchar *base_dir) {
     g_free(dir_path);
 }
 
+/* Reload after a put-driven eviction: the evicted URL's last index line points
+ * at a payload file still shared with a live URL, so a loader that only trusts
+ * "last line wins + file exists" would resurrect it. The eviction tombstone
+ * must keep it gone while the live shared entry stays readable. */
+static void check_reload_after_eviction(const gchar *base_dir) {
+    gchar *dir_path = g_strdup_printf("%s-reload-evict", base_dir);
+    OfflineStore *store = offline_store_new(dir_path, 4096);
+    gchar payload[2048];
+    memset(payload, 0x42, sizeof payload);
+    gchar other[2048];
+    memset(other, 0x24, sizeof other);
+    const gchar *url_a = "https://elms.sti.edu/evict/A";
+    const gchar *url_b = "https://elms.sti.edu/evict/B";
+    const gchar *url_c = "https://elms.sti.edu/evict/C";
+
+    GBytes *bytes_a = g_bytes_new(payload, sizeof payload);
+    CHECK(offline_store_put(store, url_a, "image/png", bytes_a, 5), "reload-evict: put A");
+    g_usleep(2000); /* distinct timestamps: A is unambiguously the oldest */
+    GBytes *bytes_b = g_bytes_new(payload, sizeof payload); /* same file as A */
+    CHECK(offline_store_put(store, url_b, "image/png", bytes_b, 5), "reload-evict: put B");
+    g_usleep(2000);
+    GBytes *bytes_c = g_bytes_new(other, sizeof other);
+    CHECK(offline_store_put(store, url_c, "image/png", bytes_c, 7), "reload-evict: put C");
+    g_bytes_unref(bytes_a);
+    g_bytes_unref(bytes_b);
+    g_bytes_unref(bytes_c);
+
+    CHECK(!offline_store_has(store, url_a), "reload-evict: A was not evicted");
+    CHECK(offline_store_has(store, url_b), "reload-evict: B lost before reload");
+    offline_store_free(store);
+
+    store = offline_store_new(dir_path, 4096);
+    CHECK(!offline_store_has(store, url_a), "reload-evict: evicted A resurrected");
+    CHECK(offline_store_has(store, url_b), "reload-evict: live shared B lost");
+    GBytes *read = offline_store_read(store, url_b);
+    gsize read_length = 0;
+    const gchar *read_data = read != NULL ? g_bytes_get_data(read, &read_length) : NULL;
+    CHECK(read != NULL && read_length == sizeof payload
+          && memcmp(read_data, payload, sizeof payload) == 0,
+          "reload-evict: B content changed");
+    if (read != NULL) {
+        g_bytes_unref(read);
+    }
+    offline_store_free(store);
+    remove_tree(dir_path);
+    g_free(dir_path);
+}
+
 /* Re-putting the same URL appends index lines; periodic compaction must keep
  * index.tsv bounded and the entry readable after an actual reload. */
 static OfflineStore *check_index_compaction(OfflineStore *store, const gchar *base_dir) {
@@ -838,6 +886,7 @@ static void run_round(guint seed, guint round, guint ops) {
     store = check_demote_all(store, base_dir);
     store = check_compression_dedupe(store, base_dir);
     check_ttl_eviction(base_dir);
+    check_reload_after_eviction(base_dir);
     store = check_remove_matching(store, base_dir);
 
     for (guint op = 0; op < ops; op++) {

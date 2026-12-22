@@ -938,8 +938,33 @@ static void on_menu_cache_limit(GtkMenuItem *item, gpointer data) {
     show_cache_limit_dialog();
 }
 
+typedef struct {
+    OfflineStore *store;
+} ClearJob;
+
+static gboolean report_clear_done(gpointer data) {
+    set_status("Cache cleared");
+    return G_SOURCE_REMOVE;
+}
+
+/* Runs off the main thread: unlinking every payload must not freeze the UI
+ * (same reason as delete_matching_worker). */
+static gpointer clear_store_worker(gpointer data) {
+    ClearJob *job = data;
+    offline_store_clear(job->store);
+    g_idle_add(report_clear_done, NULL);
+    offline_store_free(job->store);
+    g_free(job);
+    return NULL;
+}
+
 static void on_menu_clear_cache(GtkMenuItem *item, gpointer data) {
-    offline_store_clear(app.store);
+    if (app.store != NULL) {
+        ClearJob *job = g_new0(ClearJob, 1);
+        job->store = offline_store_ref(app.store);
+        g_thread_unref(g_thread_new("cache-clear", clear_store_worker, job));
+        set_status("Clearing cache...");
+    }
     if (app.context != NULL) {
         webkit_web_context_clear_cache(app.context);
     }
@@ -948,8 +973,9 @@ static void on_menu_clear_cache(GtkMenuItem *item, gpointer data) {
             WEBKIT_WEBSITE_DATA_DISK_CACHE | WEBKIT_WEBSITE_DATA_MEMORY_CACHE,
             0, NULL, NULL, NULL);
     }
-    webkit_web_view_reload(app.web_view);
-    set_status("Cache cleared");
+    if (app.web_view != NULL) {
+        webkit_web_view_reload(app.web_view);
+    }
 }
 
 static gchar *build_debug_text(void) {

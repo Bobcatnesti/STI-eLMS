@@ -380,6 +380,25 @@ void offline_store_free(OfflineStore *store) {
 /* Caller holds the lock. Rewrites index.tsv from the in-memory index. */
 static void compact_index_locked(OfflineStore *store);
 
+/* Appends one index line per evicted URL marking it gone (empty file field,
+ * which every loader rejects: no regular payload has that name). Without it a
+ * stale line whose payload is still alive - shared with another URL, or
+ * re-created from identical content - would resurrect the evicted entry on the
+ * next load, because the last line per URL wins. Batched: one write per
+ * eviction pass. Caller holds the lock. */
+static void append_tombstones_locked(OfflineStore *store, const GString *tombstones,
+                                    gint count) {
+    if (count <= 0) {
+        return;
+    }
+    FILE *file = g_fopen(store->index_path, "a");
+    if (file != NULL) {
+        fwrite(tombstones->str, 1, tombstones->len, file);
+        fclose(file);
+    }
+    store->appends_since_compact += count;
+}
+
 /* Caller holds the lock. Removes files the index does not reference: stale
  * .tmp-* files from interrupted writes and payloads orphaned by a crash.
  * tmp_max_age_seconds > 0 keeps fresh temp files (a put may still be writing
@@ -457,7 +476,17 @@ static void ensure_loaded_locked(OfflineStore *store) {
                  * 1 is legacy gzip, 2 is zstd with the dictionary. */
                 entry->encoding = count >= 7
                     ? (gint)g_ascii_strtoll(parts[6], NULL, 10) : ENCODING_RAW;
-                if (entry->encoding < ENCODING_RAW || entry->encoding > ENCODING_ZSTD
+                if (entry->file[0] == '\0') {
+                    /* Tombstone written when the entry was evicted: no payload
+                     * has an empty name. Drop the URL with its older line so a
+                     * still-shared payload cannot resurrect the entry. */
+                    OfflineEntry *old = g_hash_table_lookup(store->index, parts[0]);
+                    if (old != NULL) {
+                        store->total_size -= old->size;
+                        g_hash_table_remove(store->index, parts[0]);
+                    }
+                    offline_entry_free(entry);
+                } else if (entry->encoding < ENCODING_RAW || entry->encoding > ENCODING_ZSTD
                     || entry->size < 0 || entry->time < 0) {
                     /* Unknown encoding from a newer version, or a corrupt
                      * line: unreadable here, and it must not shadow an older
@@ -612,16 +641,16 @@ typedef struct {
     OfflineEntry *entry;
 } EvictCandidate;
 
-static gint compare_candidates(gconstpointer a, gconstpointer b, gpointer user_data) {
-    const EvictCandidate *candidate_a = a;
-    const EvictCandidate *candidate_b = b;
+/* Eviction order: an entry past its TTL goes first, whatever its keep class
+ * (it is stale anyway); then lowest keepClass, oldest first within a class.
+ * g_array_sort is not stable, so ties break on the URL and the order is total
+ * and deterministic. One timestamp is passed in: reading the clock per
+ * comparison is O(n log n) clock calls, and the comparator could flip an
+ * entry's TTL verdict mid-sort. */
+static gint candidate_compare(const EvictCandidate *candidate_a,
+                              const EvictCandidate *candidate_b, gint64 now) {
     const OfflineEntry *entry_a = candidate_a->entry;
     const OfflineEntry *entry_b = candidate_b->entry;
-    /* Past its TTL goes first, whatever its keep class: it is stale anyway.
-     * One timestamp for the whole sort: reading the clock per comparison is
-     * O(n log n) clock calls, and the comparator could flip an entry's TTL
-     * verdict mid-sort. */
-    gint64 now = *(const gint64 *)user_data;
     gboolean expired_a = now - entry_a->time > OFFLINE_STORE_TTL_MS;
     gboolean expired_b = now - entry_b->time > OFFLINE_STORE_TTL_MS;
     if (expired_a != expired_b) {
@@ -633,9 +662,26 @@ static gint compare_candidates(gconstpointer a, gconstpointer b, gpointer user_d
     if (entry_a->time != entry_b->time) {
         return entry_a->time < entry_b->time ? -1 : 1;
     }
-    /* g_array_sort is not stable: break ties on the URL so equal
-     * keep-class + timestamp evicts deterministically. */
     return g_strcmp0(candidate_a->url, candidate_b->url);
+}
+
+static gint compare_candidates(gconstpointer a, gconstpointer b, gpointer user_data) {
+    return candidate_compare(a, b, *(const gint64 *)user_data);
+}
+
+/* Caller holds the lock. Drops one entry and records a tombstone for it. */
+static void evict_candidate_locked(OfflineStore *store, const EvictCandidate *candidate,
+                                  GString *tombstones, gint *tombstone_count) {
+    OfflineEntry *entry = candidate->entry;
+    /* The file may still be referenced by another URL with the same stored
+     * bytes: only the last reference deletes it. */
+    gchar *file = g_strdup(entry->file);
+    store->total_size -= entry->size;
+    g_string_append_printf(tombstones, "%s\t\t\t0\t0\t0\t0\n", candidate->url);
+    (*tombstone_count)++;
+    g_hash_table_remove(store->index, candidate->url);
+    file_unref_locked(store, file);
+    g_free(file);
 }
 
 /* Expired entries are evicted first (see compare_candidates), then lowest
@@ -646,6 +692,33 @@ static gboolean evict_if_needed_locked(OfflineStore *store) {
         return FALSE;
     }
     gboolean evicted = FALSE;
+    GString *tombstones = g_string_new(NULL);
+    gint tombstone_count = 0;
+    /* Fast path for the usual case (one put pushed the store just over the
+     * limit): find the single best victim with a linear scan instead of
+     * building and sorting a candidate array of the whole index. The order is
+     * the same total order as the sort below, so the eviction sequence is
+     * identical. */
+    while (store->total_size > store->max_bytes && g_hash_table_size(store->index) > 0
+           && tombstone_count < 4) {
+        EvictCandidate best = {NULL, NULL};
+        gint64 now = g_get_real_time() / 1000;
+        GHashTableIter iter;
+        gpointer key, value;
+        g_hash_table_iter_init(&iter, store->index);
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            EvictCandidate candidate = {key, value};
+            if (best.url == NULL || candidate_compare(&candidate, &best, now) < 0) {
+                best = candidate;
+            }
+        }
+        if (best.url == NULL) {
+            break;
+        }
+        evict_candidate_locked(store, &best, tombstones, &tombstone_count);
+        evicted = TRUE;
+    }
+    /* Many evictions at once (limit shrink, oversized put): sort once. */
     while (store->total_size > store->max_bytes && g_hash_table_size(store->index) > 0) {
         GArray *candidates = g_array_sized_new(FALSE, FALSE, sizeof(EvictCandidate),
                                               g_hash_table_size(store->index));
@@ -662,18 +735,16 @@ static gboolean evict_if_needed_locked(OfflineStore *store) {
             /* The entry pointer is still valid: the loop only removes the
              * candidate it is looking at, under the lock. */
             const EvictCandidate *candidate = &g_array_index(candidates, EvictCandidate, i);
-            OfflineEntry *entry = candidate->entry;
-            /* The file may still be referenced by another URL with the
-             * same stored bytes: only the last reference deletes it. */
-            gchar *file = g_strdup(entry->file);
-            store->total_size -= entry->size;
-            g_hash_table_remove(store->index, candidate->url);
-            file_unref_locked(store, file);
-            g_free(file);
+            evict_candidate_locked(store, candidate, tombstones, &tombstone_count);
             evicted = TRUE;
         }
         g_array_free(candidates, TRUE);
     }
+    /* The index is append-only between compactions: record the removals so a
+     * reload cannot bring them back, and let the append threshold decide when
+     * the file is rewritten instead of rewriting it on every eviction. */
+    append_tombstones_locked(store, tombstones, tombstone_count);
+    g_string_free(tombstones, TRUE);
     return evicted;
 }
 
@@ -827,8 +898,8 @@ gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *m
      * drop (and free) the entry that was just inserted. */
     append_index_locked(store, url, entry);
     store->appends_since_compact++;
-    gboolean evicted = evict_if_needed_locked(store);
-    if (evicted || store->appends_since_compact >= INDEX_COMPACT_APPENDS) {
+    evict_if_needed_locked(store);
+    if (store->appends_since_compact >= INDEX_COMPACT_APPENDS) {
         compact_index_locked(store);
         store->appends_since_compact = 0;
     }
