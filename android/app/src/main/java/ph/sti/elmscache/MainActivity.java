@@ -24,6 +24,7 @@ import android.view.SubMenu;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.URLUtil;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -90,6 +91,8 @@ public class MainActivity extends Activity {
     private static final int CHROME_LIGHT = 0xFFFFFFFF;
     /** Last applied page theme, so pages repeating it skip the system calls. */
     private String chromeTheme;
+    /** Set before the WebView is destroyed: the JS bridge may still have queued calls. */
+    private boolean webViewDestroyed;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -275,6 +278,10 @@ public class MainActivity extends Activity {
         cm.setAcceptCookie(true);
         cm.setAcceptThirdPartyCookies(webView, true);
 
+        // The page-side theme watcher pings this object; it exposes nothing
+        // else, and the ping is ignored outside eLMS pages.
+        webView.addJavascriptInterface(new ThemeBridge(), "STIeLMSTheme");
+
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
@@ -305,11 +312,24 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public void onPageCommitVisible(WebView view, String url) {
+                // Earliest point with a live document (API 23+): install the
+                // theme watcher before the page finishes loading. On older
+                // releases onPageFinished below installs it instead.
+                if (isElmsPage(url)) {
+                    injectThemeWatcher(view);
+                }
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 progress.setVisibility(View.GONE);
                 flushCookiesIfDue();
                 if (isElmsPage(url)) {
-                    // Blend the system bars into the page background.
+                    // Blend the system bars into the page background. The
+                    // watcher keeps them in sync when eLMS flips its theme
+                    // with JavaScript; this sync stays as the fallback.
+                    injectThemeWatcher(view);
                     syncChromeWithPage(view);
                 }
                 if (url != null && url.contains("user_dashboard")) {
@@ -508,17 +528,82 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Reads the page background and matches the system bars to it. eLMS mixes
-     * light and dark layouts, so a fixed bar color is always wrong somewhere:
-     * the background luminance decides white-on-dark or dark-on-white.
+     * Runs in every eLMS document. eLMS flips its theme with JavaScript (the
+     * toggle is a javascript:void(0) link), so no navigation fires; a DOM
+     * mutation is the earliest signal. The observer attaches to document (at
+     * document-creation time documentElement can still be null), debounces
+     * ~150 ms, computes the background luminance and only pings the bridge
+     * when the result changed. The bridge then runs the normal chrome probe,
+     * so the theme logic stays in one place.
+     */
+    private static final String THEME_WATCHER_SCRIPT =
+            "(function(){if(window.__stielmsThemeWatch)return;window.__stielmsThemeWatch=true;"
+                    + "var last=null,pending=false;"
+                    + "function check(){pending=false;"
+                    + "var el=document.body||document.documentElement;"
+                    + "if(!el)return;"
+                    + "var m=getComputedStyle(el).backgroundColor.match(/\\d+/g);"
+                    + "var theme='light';"
+                    + "if(m){var lum=(0.299*m[0]+0.587*m[1]+0.114*m[2])/255;theme=lum<0.5?'dark':'light';}"
+                    + "if(theme!==last){last=theme;"
+                    + "try{window.STIeLMSTheme.notifyThemeChanged();}catch(e){}}}"
+                    + "function schedule(){if(pending)return;pending=true;setTimeout(check,150);}"
+                    + "try{new MutationObserver(schedule).observe(document,"
+                    + "{subtree:true,childList:true,attributes:true,characterData:true});}catch(e){}"
+                    + "if(document.readyState==='loading'){"
+                    + "document.addEventListener('DOMContentLoaded',schedule);}else{schedule();}})()";
+
+    /** Installs the per-document theme watcher (the script allows one per document). */
+    private void injectThemeWatcher(WebView view) {
+        view.evaluateJavascript(THEME_WATCHER_SCRIPT, null);
+    }
+
+    /**
+     * The only object exposed to page JavaScript: a no-argument ping carrying
+     * no data in either direction. Calls are ignored unless the WebView is on
+     * an eLMS page, so the sign-in providers get nothing out of it.
+     */
+    private final class ThemeBridge {
+        @JavascriptInterface
+        public void notifyThemeChanged() {
+            runOnUiThread(() -> {
+                if (webViewDestroyed) {
+                    return;
+                }
+                if (isElmsPage(webView.getUrl())) {
+                    syncChromeWithPage(webView);
+                }
+            });
+        }
+    }
+
+    /**
+     * Reads the page background, matches the system bars to it and keeps the
+     * document scrollbars in the matching theme. Runs after every completed
+     * navigation, on a watcher ping and as the offline fallback. The scrollbar
+     * part is idempotent (it only touches the style element when it is missing
+     * or stale), so a new document heals itself on the next run.
      */
     private void syncChromeWithPage(WebView view) {
         view.evaluateJavascript(
-                "(function(){var el=document.body||document.documentElement;"
+                "(function(){"
+                        + "var el=document.body||document.documentElement;"
                         + "var c=getComputedStyle(el).backgroundColor;var m=c.match(/\\d+/g);"
-                        + "if(!m)return 'light';"
-                        + "var lum=(0.299*m[0]+0.587*m[1]+0.114*m[2])/255;"
-                        + "return lum<0.5?'dark':'light';})()",
+                        + "var theme='light';"
+                        + "if(m){var lum=(0.299*m[0]+0.587*m[1]+0.114*m[2])/255;theme=lum<0.5?'dark':'light';}"
+                        + "var id='stielms-scrollbar',s=document.getElementById(id);"
+                        + "if(theme==='dark'){"
+                        + "if(!s){s=document.createElement('style');s.id=id;"
+                        + "(document.head||document.documentElement).appendChild(s);}"
+                        + "var css='::-webkit-scrollbar{width:12px!important;height:12px!important}'"
+                        + "+'::-webkit-scrollbar-track{background:#0f0f11!important}'"
+                        + "+'::-webkit-scrollbar-thumb{background:#3c3c42!important;border-radius:6px;"
+                        + "border:2px solid #0f0f11!important}'"
+                        + "+'::-webkit-scrollbar-thumb:hover{background:#55555c!important}'"
+                        + "+'::-webkit-scrollbar-corner{background:#0f0f11!important}';"
+                        + "if(s.textContent!==css)s.textContent=css;"
+                        + "}else if(s){s.parentNode.removeChild(s);}"
+                        + "return theme;})()",
                 value -> {
                     // The result arrives as a JSON string: "dark" or "light".
                     String theme = value == null ? "" : value.replace("\"", "");
@@ -1318,6 +1403,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        webViewDestroyed = true;
         webView.destroy();
         super.onDestroy();
     }
