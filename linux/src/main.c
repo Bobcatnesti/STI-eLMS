@@ -79,7 +79,7 @@ typedef struct {
     gchar *offline_fallback_uri;
     gchar *offline_render_dir;
     gchar *last_sti_uri;
-    gchar *cookie_header;
+    GList *cookies; /* SoupCookie* snapshot; guarded by cookie_lock */
     GMutex cookie_lock;
     gint pending_crawl_starts;
     gboolean pending_crawl_wifi;
@@ -198,49 +198,91 @@ static void on_menu_show(GtkWidget *widget, gpointer data) {
 
 static void start_crawl_now(gboolean require_wifi);
 
+/* Cookie domain match for a request host: ".sti.edu" covers every subdomain,
+ * "elms.sti.edu" only itself. */
+static gboolean cookie_matches_host(SoupCookie *cookie, const gchar *host) {
+    if (host == NULL) {
+        return FALSE;
+    }
+    const gchar *domain = soup_cookie_get_domain(cookie);
+    if (domain == NULL || *domain == '\0') {
+        return TRUE; /* host-only cookie without a recorded domain */
+    }
+    gchar *down_host = g_ascii_strdown(host, -1);
+    gchar *down_domain = g_ascii_strdown(domain, -1);
+    const gchar *suffix = down_domain[0] == '.' ? down_domain + 1 : down_domain;
+    gchar *dot_suffix = g_strconcat(".", suffix, NULL);
+    gboolean matches = g_strcmp0(down_host, suffix) == 0
+                       || g_str_has_suffix(down_host, dot_suffix);
+    g_free(dot_suffix);
+    g_free(down_domain);
+    g_free(down_host);
+    return matches;
+}
+
+/* A session needs a plausible session cookie, not just any preference jar. */
+static gboolean cookies_have_session(GList *cookies) {
+    for (GList *item = cookies; item != NULL; item = item->next) {
+        const gchar *name = soup_cookie_get_name(item->data);
+        if (name == NULL) {
+            continue;
+        }
+        gchar *lower = g_ascii_strdown(name, -1);
+        gboolean plausible = strstr(lower, "sess") != NULL
+                             || strstr(lower, "auth") != NULL
+                             || strstr(lower, "token") != NULL
+                             || strstr(lower, "login") != NULL
+                             || strcmp(lower, "jwt") == 0
+                             || strcmp(lower, "sid") == 0;
+        g_free(lower);
+        if (plausible) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static void on_cookies_fetched(GObject *source, GAsyncResult *result,
                                gpointer user_data) {
     GError *error = NULL;
     GList *cookies = webkit_cookie_manager_get_cookies_finish(
         WEBKIT_COOKIE_MANAGER(source), result, &error);
-    GString *header = g_string_new(NULL);
+    /* Keep the cookies, not a flattened header: the crawler filters them per
+     * request host. */
+    GList *snapshot = NULL;
+    gint count = 0;
+    gint bytes = 0;
     for (GList *item = cookies; item != NULL; item = item->next) {
         SoupCookie *cookie = item->data;
-        if (header->len > 0) {
-            g_string_append(header, "; ");
-        }
-        g_string_append_printf(header, "%s=%s", soup_cookie_get_name(cookie),
-                               soup_cookie_get_value(cookie));
+        const gchar *name = soup_cookie_get_name(cookie);
+        const gchar *value = soup_cookie_get_value(cookie);
+        bytes += (gint)(strlen(name != NULL ? name : "")
+                        + strlen(value != NULL ? value : "") + 2);
+        snapshot = g_list_prepend(snapshot, soup_cookie_copy(cookie));
+        count++;
     }
+    snapshot = g_list_reverse(snapshot);
     g_list_free_full(cookies, (GDestroyNotify)soup_cookie_free);
     if (error != NULL) {
         debug_log_w("cookie snapshot failed: %s", error->message);
         g_error_free(error);
     }
-    gchar *new_header = NULL;
-    if (header->len > 0) {
-        new_header = g_string_free(header, FALSE);
-    } else {
-        g_string_free(header, TRUE);
-    }
     g_mutex_lock(&app.cookie_lock);
-    g_free(app.cookie_header);
-    app.cookie_header = new_header;
+    GList *old = app.cookies;
+    app.cookies = snapshot;
+    gboolean have_session = cookies_have_session(app.cookies);
     g_mutex_unlock(&app.cookie_lock);
-    debug_log_d("cookie snapshot: %d bytes",
-                new_header != NULL ? (gint)strlen(new_header) : 0);
+    g_list_free_full(old, (GDestroyNotify)soup_cookie_free);
+    debug_log_d("cookie snapshot: %d cookies, %d bytes", count, bytes);
 
     if (app.pending_crawl_starts > 0) {
         app.pending_crawl_starts--;
         if (app.pending_crawl_starts == 0 && app.window != NULL && app.web_view != NULL
             && app.context != NULL) {
-            g_mutex_lock(&app.cookie_lock);
-            gboolean have_cookies = app.cookie_header != NULL && app.cookie_header[0] != '\0';
-            g_mutex_unlock(&app.cookie_lock);
-            if (have_cookies) {
+            if (have_session) {
                 start_crawl_now(app.pending_crawl_wifi);
             } else {
-                set_status("No session cookies - log in to eLMS first");
+                set_status("No session cookie - log in to eLMS first");
             }
         }
     }
@@ -256,7 +298,9 @@ typedef struct {
     gboolean require_wifi;
 } LoginGate;
 
-/* TRUE for an eLMS/NeoLMS page that is not a login page. */
+/* TRUE for an eLMS page (*.sti.edu) that is not a login page. NeoLMS is kept
+ * in-app for navigation, but the crawler only caches *.sti.edu, so the gate
+ * must not treat a NeoLMS page as logged in. */
 static gboolean uri_is_logged_in_elms(const gchar *uri_text) {
     if (uri_text == NULL) {
         return FALSE;
@@ -271,9 +315,7 @@ static gboolean uri_is_logged_in_elms(const gchar *uri_text) {
     if (host != NULL) {
         gchar *down = g_ascii_strdown(host, -1);
         gboolean elms = g_strcmp0(down, "sti.edu") == 0
-                        || g_str_has_suffix(down, ".sti.edu")
-                        || g_strcmp0(down, "neolms.com") == 0
-                        || g_str_has_suffix(down, ".neolms.com");
+                        || g_str_has_suffix(down, ".sti.edu");
         gboolean login = strstr(down, "login") != NULL
                          || strstr(down, "microsoftonline") != NULL;
         if (path != NULL && (strstr(path, "/log_in") != NULL
@@ -336,11 +378,77 @@ static void request_cookies_then_start_crawl(gboolean require_wifi) {
         -1, NULL, NULL, NULL, on_login_checked, gate);
 }
 
+/* --------------------------------------------------------- account switch */
+
+/* Another account on this install? The old user's store entries are demoted,
+ * never deleted (same choice as the Android/Windows apps): the new user's
+ * crawl evicts them first, but they stay readable until then. */
+static void on_account_id_checked(GObject *source, GAsyncResult *result,
+                                  gpointer user_data) {
+    GError *error = NULL;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(
+        WEBKIT_WEB_VIEW(source), result, &error);
+    if (error != NULL) {
+        debug_log_w("account check failed: %s", error->message);
+        g_error_free(error);
+    } else if (value != NULL) {
+        gchar *id = jsc_value_to_string(value);
+        if (id != NULL && *id != '\0') {
+            gchar *last = settings_get_string("last_user_id", "");
+            if (last != NULL && *last != '\0' && g_strcmp0(last, id) != 0
+                && app.store != NULL) {
+                offline_store_demote_all(app.store, -1);
+                set_status("New account - old cached pages will be replaced");
+                debug_log_w("new account - old cached pages demoted");
+            }
+            settings_set_string("last_user_id", id);
+            g_free(last);
+        }
+        g_free(id);
+    }
+    if (value != NULL) {
+        g_object_unref(value);
+    }
+}
+
+static void check_account_switch(void) {
+    if (app.web_view == NULL) {
+        return;
+    }
+    webkit_web_view_evaluate_javascript(app.web_view,
+        "(function(){var m=document.documentElement.innerHTML.match("
+        "/\\/user\\/(?:show|information|enrolled|completed)\\/(\\d+)/);"
+        "return m?m[1]:''})()",
+        -1, NULL, NULL, NULL, on_account_id_checked, NULL);
+}
+
+/* The crawler runs on worker threads, so the snapshot is filtered against the
+ * request host under the lock instead of handing every cookie to every host. */
 static gchar *crawler_cookie_provider(const gchar *url, gpointer user_data) {
+    GUri *uri = url != NULL ? g_uri_parse(url, G_URI_FLAGS_PARSE_RELAXED, NULL) : NULL;
+    const gchar *host = uri != NULL ? g_uri_get_host(uri) : NULL;
+    GString *header = g_string_new(NULL);
     g_mutex_lock(&app.cookie_lock);
-    gchar *copy = g_strdup(app.cookie_header);
+    for (GList *item = app.cookies; item != NULL; item = item->next) {
+        SoupCookie *cookie = item->data;
+        if (!cookie_matches_host(cookie, host)) {
+            continue;
+        }
+        if (header->len > 0) {
+            g_string_append(header, "; ");
+        }
+        g_string_append_printf(header, "%s=%s", soup_cookie_get_name(cookie),
+                               soup_cookie_get_value(cookie));
+    }
     g_mutex_unlock(&app.cookie_lock);
-    return copy;
+    if (uri != NULL) {
+        g_uri_unref(uri);
+    }
+    if (header->len == 0) {
+        g_string_free(header, TRUE);
+        return NULL;
+    }
+    return g_string_free(header, FALSE);
 }
 
 /* --------------------------------------------------------------- crawling */
@@ -962,6 +1070,10 @@ static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event,
         }
         set_status("Logged out - caching stopped");
     }
+    if (uri != NULL && strstr(uri, "user_dashboard") != NULL) {
+        /* Dashboard reached: check whether it is another account. */
+        check_account_switch();
+    }
     if (!app.auto_crawl_started && uri != NULL && strstr(uri, "user_dashboard") != NULL
         && settings_get_bool("auto_crawl", TRUE)) {
         app.auto_crawl_started = TRUE;
@@ -1080,7 +1192,8 @@ static void on_window_destroy(GtkWidget *widget, gpointer data) {
     g_clear_pointer(&app.offline_fallback_uri, g_free);
     g_clear_pointer(&app.last_sti_uri, g_free);
     g_mutex_lock(&app.cookie_lock);
-    g_clear_pointer(&app.cookie_header, g_free);
+    g_list_free_full(app.cookies, (GDestroyNotify)soup_cookie_free);
+    app.cookies = NULL;
     g_mutex_unlock(&app.cookie_lock);
     g_clear_object(&app.context);
     g_clear_object(&app.data_manager);

@@ -28,6 +28,10 @@ gchar *offline_store_mime_of(OfflineStore *store, const gchar *url);
 GBytes *offline_store_read(OfflineStore *store, const gchar *url);
 gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *mime,
                            GBytes *data, gint keep_class);
+/* Lowers every entry's keep class (e.g. -1 after an account switch) so the
+ * old user's pages are evicted before anything the new user caches. Only
+ * metadata changes: nothing is deleted here. */
+void offline_store_demote_all(OfflineStore *store, gint keep_class);
 void offline_store_clear(OfflineStore *store);
 
 #endif

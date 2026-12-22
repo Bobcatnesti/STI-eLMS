@@ -96,3 +96,19 @@ void settings_set_int(const gchar *key, gint value) {
     settings_save_locked();
     g_mutex_unlock(&settings_lock);
 }
+
+gchar *settings_get_string(const gchar *key, const gchar *fallback) {
+    g_mutex_lock(&settings_lock);
+    const gchar *value = g_hash_table_lookup(settings_values, key);
+    gchar *result = g_strdup(value != NULL ? value : fallback);
+    g_mutex_unlock(&settings_lock);
+    return result;
+}
+
+void settings_set_string(const gchar *key, const gchar *value) {
+    g_mutex_lock(&settings_lock);
+    g_hash_table_replace(settings_values, g_strdup(key),
+                         g_strdup(value != NULL ? value : ""));
+    settings_save_locked();
+    g_mutex_unlock(&settings_lock);
+}

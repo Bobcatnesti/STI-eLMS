@@ -3,10 +3,12 @@
  *
  * Threaded stress test for OfflineStore: several threads put / read / has /
  * set_limit / clear concurrently while a barrier periodically cross-checks
- * the store against a per-thread model. Each URL belongs to exactly one
+ * the store against a per-thread model. Most URLs belong to exactly one
  * thread, so a successful read must always return that thread's latest
  * payload - a torn write or a lock held over the wrong section shows up as
- * a size/content mismatch.
+ * a size/content mismatch. A few shared URLs are written by every thread;
+ * their payloads carry a magic/length/checksum header so a torn or mixed
+ * write is detected without a per-thread model.
  *
  * Not part of the main build:
  *
@@ -28,7 +30,11 @@
 
 #define MAX_THREADS 8
 #define SLOTS 12
+/* URLs every thread writes to, exercising concurrent puts to one URL. */
+#define SHARED_SLOTS 3
 #define BARRIER_EVERY 64
+#define SHARED_MAGIC G_GUINT64_CONSTANT(0x5348415245443031) /* "SHARED01" */
+#define SHARED_HEADER 24
 
 typedef struct {
     gboolean live;
@@ -118,60 +124,114 @@ static gchar *url_for(guint thread, guint slot) {
     return g_strdup_printf("https://elms.sti.edu/thread/%u/page/%u", thread, slot);
 }
 
+static gchar *shared_url_for(guint slot) {
+    return g_strdup_printf("https://elms.sti.edu/shared/page/%u", slot);
+}
+
+/* Self-describing payload for shared URLs: magic, body length, checksum. */
+static gchar *make_shared_payload(Worker *worker, gsize *out_length) {
+    gsize body = rnd(worker, 32 * 1024);
+    *out_length = SHARED_HEADER + body;
+    gchar *payload = g_malloc(*out_length);
+    for (gsize i = 0; i < body; i++) {
+        payload[SHARED_HEADER + i] = (gchar)(rnd64(worker) & 0xff);
+    }
+    guint64 magic = SHARED_MAGIC;
+    guint64 length = body;
+    guint64 checksum = hash_bytes(payload + SHARED_HEADER, body);
+    memcpy(payload, &magic, sizeof magic);
+    memcpy(payload + 8, &length, sizeof length);
+    memcpy(payload + 16, &checksum, sizeof checksum);
+    return payload;
+}
+
+static gboolean check_shared_payload(const gchar *data, gsize length) {
+    if (data == NULL || length < SHARED_HEADER) {
+        return FALSE;
+    }
+    guint64 magic, body_length, checksum;
+    memcpy(&magic, data, sizeof magic);
+    memcpy(&body_length, data + 8, sizeof body_length);
+    memcpy(&checksum, data + 16, sizeof checksum);
+    if (magic != SHARED_MAGIC || body_length != length - SHARED_HEADER) {
+        return FALSE;
+    }
+    return hash_bytes(data + SHARED_HEADER, body_length) == checksum;
+}
+
 static void worker_op(Worker *worker) {
-    guint slot = rnd(worker, SLOTS);
+    guint slot = rnd(worker, SLOTS + SHARED_SLOTS);
+    gboolean shared = slot >= SLOTS;
     guint roll = rnd(worker, 100);
-    gchar *url = url_for(worker->index, slot);
-    Model *model = &worker->model[slot];
+    gchar *url = shared ? shared_url_for(slot - SLOTS)
+                        : url_for(worker->index, slot);
+    Model *model = shared ? NULL : &worker->model[slot];
 
     if (roll < 70) {
-        gsize length = rnd(worker, 64 * 1024);
-        if (rnd(worker, 100) < 3) {
-            length = 0;
-        }
-        gchar *payload = g_malloc(length > 0 ? length : 1);
-        for (gsize i = 0; i < length; i++) {
-            payload[i] = (gchar)(rnd64(worker) & 0xff);
-        }
         static const gchar *mimes[] = {"text/html", "image/png", "text/css",
                                        "application/javascript"};
         const gchar *mime = mimes[rnd(worker, G_N_ELEMENTS(mimes))];
-        GBytes *data = g_bytes_new(payload, length);
-        gboolean stored = offline_store_put(worker->store, url, mime, data,
-                                            (gint)rnd(worker, 8));
-        g_bytes_unref(data);
-        if (stored) {
-            g_free(model->mime);
-            model->mime = g_strdup(mime);
-            model->size = (gint64)length;
-            model->hash = hash_bytes(payload, length);
-            model->live = TRUE;
+        if (shared) {
+            gsize length;
+            gchar *payload = make_shared_payload(worker, &length);
+            GBytes *data = g_bytes_new(payload, length);
+            offline_store_put(worker->store, url, mime, data,
+                              (gint)rnd(worker, 8));
+            g_bytes_unref(data);
+            g_free(payload);
+        } else {
+            gsize length = rnd(worker, 64 * 1024);
+            if (rnd(worker, 100) < 3) {
+                length = 0;
+            }
+            gchar *payload = g_malloc(length > 0 ? length : 1);
+            for (gsize i = 0; i < length; i++) {
+                payload[i] = (gchar)(rnd64(worker) & 0xff);
+            }
+            GBytes *data = g_bytes_new(payload, length);
+            gboolean stored = offline_store_put(worker->store, url, mime, data,
+                                                (gint)rnd(worker, 8));
+            g_bytes_unref(data);
+            if (stored) {
+                g_free(model->mime);
+                model->mime = g_strdup(mime);
+                model->size = (gint64)length;
+                model->hash = hash_bytes(payload, length);
+                model->live = TRUE;
+            }
+            g_free(payload);
         }
-        g_free(payload);
     } else if (roll < 90) {
         GBytes *data = offline_store_read(worker->store, url);
         if (data != NULL) {
             gsize length = 0;
             const gchar *bytes = g_bytes_get_data(data, &length);
-            CHECK(worker, model->live, "read returned data for a non-live slot");
-            CHECK(worker, (gint64)length == model->size,
-                  "read size %" G_GSIZE_FORMAT " != model %" G_GINT64_FORMAT,
-                  length, model->size);
-            CHECK(worker, hash_bytes(bytes, length) == model->hash,
-                  "read content mismatch");
+            if (shared) {
+                CHECK(worker, check_shared_payload(bytes, length),
+                      "shared payload corrupt for %s", url);
+            } else {
+                CHECK(worker, model->live, "read returned data for a non-live slot");
+                CHECK(worker, (gint64)length == model->size,
+                      "read size %" G_GSIZE_FORMAT " != model %" G_GINT64_FORMAT,
+                      length, model->size);
+                CHECK(worker, hash_bytes(bytes, length) == model->hash,
+                      "read content mismatch");
+            }
             g_bytes_unref(data);
-        } else {
+        } else if (!shared) {
             model->live = FALSE; /* evicted or cleared by another thread */
         }
-        gchar *mime = offline_store_mime_of(worker->store, url);
-        if (mime != NULL) {
-            CHECK(worker, model->live && g_strcmp0(mime, model->mime) == 0,
-                  "mime '%s' != model '%s'", mime,
-                  model->mime != NULL ? model->mime : "(null)");
-            g_free(mime);
+        if (!shared) {
+            gchar *mime = offline_store_mime_of(worker->store, url);
+            if (mime != NULL) {
+                CHECK(worker, model->live && g_strcmp0(mime, model->mime) == 0,
+                      "mime '%s' != model '%s'", mime,
+                      model->mime != NULL ? model->mime : "(null)");
+                g_free(mime);
+            }
         }
     } else if (roll < 95) {
-        if (!offline_store_has(worker->store, url)) {
+        if (!offline_store_has(worker->store, url) && !shared) {
             model->live = FALSE;
         }
     } else if (roll < 97) {
@@ -224,6 +284,24 @@ static void global_check(Worker *workers, guint thread_count, OfflineStore *stor
             g_free(url);
         }
     }
+    /* Shared URLs have no per-thread model; validate their payload instead. */
+    for (guint slot = 0; slot < SHARED_SLOTS; slot++) {
+        gchar *url = shared_url_for(slot);
+        if (offline_store_has(store, url)) {
+            present++;
+            GBytes *data = offline_store_read(store, url);
+            CHECK(reporter, data != NULL, "shared has() but read() NULL: %s", url);
+            if (data != NULL) {
+                gsize length = 0;
+                const gchar *raw = g_bytes_get_data(data, &length);
+                CHECK(reporter, check_shared_payload(raw, length),
+                      "checkpoint shared payload corrupt for %s", url);
+                bytes += (gint64)length;
+                g_bytes_unref(data);
+            }
+        }
+        g_free(url);
+    }
     gint count = offline_store_count(store);
     gint64 total = offline_store_bytes(store);
     CHECK(reporter, count == present, "checkpoint count %d != present %d", count, present);
@@ -274,8 +352,15 @@ int main(int argc, char **argv) {
         ops = BARRIER_EVERY;
     }
 
-    gchar *base_dir = g_strdup_printf("%s/sti-store-threads-%u", g_get_tmp_dir(), seed);
-    remove_tree(base_dir);
+    /* Unique per run: same-seed runs (parallel CI jobs) must not share files. */
+    GError *error = NULL;
+    gchar *base_dir = g_dir_make_tmp("sti-store-threads-XXXXXX", &error);
+    if (base_dir == NULL) {
+        fprintf(stderr, "cannot create temp dir: %s\n",
+                error != NULL ? error->message : "?");
+        g_clear_error(&error);
+        return 2;
+    }
     /* Deliberately small: every few puts triggers eviction. */
     OfflineStore *store = offline_store_new(base_dir, 256 * 1024);
 

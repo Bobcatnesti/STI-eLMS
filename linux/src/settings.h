@@ -16,5 +16,9 @@ gboolean settings_get_bool(const gchar *key, gboolean fallback);
 void settings_set_bool(const gchar *key, gboolean value);
 gint settings_get_int(const gchar *key, gint fallback);
 void settings_set_int(const gchar *key, gint value);
+/* Returns a newly allocated copy (or the fallback), never a pointer into the
+ * shared table: the value can be replaced from another thread. */
+gchar *settings_get_string(const gchar *key, const gchar *fallback);
+void settings_set_string(const gchar *key, const gchar *value);
 
 #endif

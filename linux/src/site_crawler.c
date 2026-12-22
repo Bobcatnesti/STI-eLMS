@@ -13,7 +13,10 @@
 #define CRAWL_MAX_PAGES 20000
 #define CRAWL_MAX_SEEN 100000
 #define CRAWL_LARGE_FILE_BYTES (10 * G_GINT64_CONSTANT(1024) * 1024)
-#define CRAWL_MAX_BODY_BYTES (256 * G_GINT64_CONSTANT(1024) * 1024)
+/* Read caps: markup is parsed and kept in memory as text, so it gets the
+ * small cap; media may use the larger one only when large files are on. */
+#define CRAWL_MAX_MARKUP_BYTES (32 * G_GINT64_CONSTANT(1024) * 1024)
+#define CRAWL_MAX_MEDIA_BYTES (64 * G_GINT64_CONSTANT(1024) * 1024)
 #define CRAWL_POLL_MS 500
 
 enum {
@@ -789,6 +792,10 @@ static FetchResult fetch_url(SiteCrawler *crawler, SoupSession *session,
     if (g_signal_lookup("restarted", SOUP_TYPE_MESSAGE) != 0) {
         /* libsoup >= 3.4: emitted after a redirect with the new URI. */
         g_signal_connect(message, "restarted", G_CALLBACK(on_message_starting), crawler);
+    } else {
+        /* Unsupported runtime (check-deps and the .deb require 3.4): the
+         * Cookie header cannot be re-scoped after a redirect. */
+        debug_log_w("libsoup < 3.4: cookies are not re-scoped after redirects");
     }
 
     GError *error = NULL;
@@ -822,9 +829,15 @@ static FetchResult fetch_url(SiteCrawler *crawler, SoupSession *session,
                                               : guess_mime(final_url);
             CrawlConfig config;
             crawl_config_from_settings(&config);
-            gint64 cap = config.large_files
-                             ? MIN(offline_store_limit(crawler->store), CRAWL_MAX_BODY_BYTES)
-                             : CRAWL_LARGE_FILE_BYTES;
+            gint64 cap;
+            if (is_markup(mime) || strstr(mime, "json") != NULL
+                || strstr(mime, "css") != NULL || strstr(mime, "javascript") != NULL) {
+                cap = CRAWL_MAX_MARKUP_BYTES;
+            } else {
+                /* Media gets the larger cap only when large files are on. */
+                cap = config.large_files ? CRAWL_MAX_MEDIA_BYTES : CRAWL_LARGE_FILE_BYTES;
+            }
+            cap = MIN(cap, offline_store_limit(crawler->store));
             gint64 declared = soup_message_headers_get_content_length(response_headers);
             if (!should_cache_category(category_of(crawler, final_url), mime, &config)) {
                 debug_log_d("skip type %s %s", mime, final_url);
@@ -1047,38 +1060,39 @@ static void process_task(SiteCrawler *crawler, SoupSession *session,
         crawler->running = FALSE;
         g_cond_broadcast(&crawler->cond);
         g_mutex_unlock(&crawler->lock);
-        g_free(result.stop_reason);
-        return;
-    }
-    if (result.rate_limited) {
+    } else if (result.rate_limited) {
         requeue_task(crawler, task);
         debug_log_w("backing off 30s after rate limit");
         crawler_sleep(crawler, CRAWL_BACKOFF_MS);
-        return;
-    }
-    if (result.data != NULL) {
-        /* Store under the final URL (after redirects) and resolve relative
-         * links against it; the original URL would produce broken links. */
-        const gchar *store_url = result.final_url != NULL ? result.final_url : task->url;
-        if (offline_store_put(crawler->store, store_url, result.mime, result.data,
-                              keep_class_of(task->priority))) {
-            g_mutex_lock(&crawler->lock);
-            crawler->cached++;
-            g_mutex_unlock(&crawler->lock);
-            gchar *text = bytes_to_utf8(result.data);
-            if (is_markup(result.mime)) {
-                learn_completed_courses(crawler, store_url, text);
-                extract_links(crawler, crawler->link_pattern, text, store_url);
-            } else if (strstr(result.mime, "css") != NULL) {
-                extract_links(crawler, crawler->css_url_pattern, text, store_url);
+    } else {
+        if (result.data != NULL) {
+            /* Store under the final URL (after redirects) and resolve relative
+             * links against it; the original URL would produce broken links. */
+            const gchar *store_url = result.final_url != NULL ? result.final_url : task->url;
+            if (offline_store_put(crawler->store, store_url, result.mime, result.data,
+                                  keep_class_of(task->priority))) {
+                g_mutex_lock(&crawler->lock);
+                crawler->cached++;
+                g_mutex_unlock(&crawler->lock);
+                gchar *text = bytes_to_utf8(result.data);
+                if (is_markup(result.mime)) {
+                    learn_completed_courses(crawler, store_url, text);
+                    extract_links(crawler, crawler->link_pattern, text, store_url);
+                } else if (strstr(result.mime, "css") != NULL) {
+                    extract_links(crawler, crawler->css_url_pattern, text, store_url);
+                }
+                g_free(text);
             }
-            g_free(text);
         }
-        g_bytes_unref(result.data);
-        g_free(result.mime);
+        crawler_sleep(crawler, CRAWL_DELAY_MS);
     }
+    /* Single cleanup path: every branch owns the same FetchResult fields. */
+    g_free(result.stop_reason);
+    if (result.data != NULL) {
+        g_bytes_unref(result.data);
+    }
+    g_free(result.mime);
     g_free(result.final_url);
-    crawler_sleep(crawler, CRAWL_DELAY_MS);
 }
 
 static void finish_crawl(SiteCrawler *crawler) {

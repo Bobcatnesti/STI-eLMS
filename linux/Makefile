@@ -3,6 +3,9 @@ PKGS       := gtk+-3.0 webkit2gtk-4.1 libsoup-3.0
 # Minimum versions required by the API used in the sources.
 WEBKIT_MIN := 2.40
 GLIB_MIN   := 2.74
+# SoupMessage::restarted (3.4) re-scopes the Cookie header after redirects;
+# older libsoup silently leaks the session cookie to redirect targets.
+SOUP_MIN   := 3.4
 CFLAGS     += $(shell pkg-config --cflags $(PKGS)) -O3 -flto -DNDEBUG -Wall -Wextra -Wno-unused-parameter -fdata-sections -ffunction-sections
 LDFLAGS    += -flto -Wl,--gc-sections -Wl,-O1 -Wl,--as-needed -Wl,-s
 LDLIBS     += $(shell pkg-config --libs $(PKGS))
@@ -11,6 +14,17 @@ PREFIX     ?= /usr/local
 SRC := src/main.c src/settings.c src/debug_log.c src/offline_store.c src/site_crawler.c
 HDR := src/settings.h src/debug_log.h src/offline_store.h src/site_crawler.h
 
+# make check: store stress over a few seeds, the threaded store test and the
+# GUI smoke test. Override the seeds/ops from the command line if needed.
+CHECK_DIR        := tests/.check
+CHECK_FIRST_SEED ?= 1
+CHECK_LAST_SEED  ?= 3
+CHECK_OPS        ?= 2000
+CHECK_ROUNDS     ?= 2
+CHECK_THREADS    ?= 4
+GLIB_CFLAGS      := $(shell pkg-config --cflags glib-2.0)
+GLIB_LIBS        := $(shell pkg-config --libs glib-2.0)
+
 all: sti-elms
 
 check-deps:
@@ -18,16 +32,31 @@ check-deps:
 		{ echo "webkit2gtk-4.1 >= $(WEBKIT_MIN) is required (webkit_web_view_evaluate_javascript)"; exit 1; }
 	@pkg-config --atleast-version=$(GLIB_MIN) glib-2.0 || \
 		{ echo "glib-2.0 >= $(GLIB_MIN) is required (G_APPLICATION_DEFAULT_FLAGS)"; exit 1; }
+	@pkg-config --atleast-version=$(SOUP_MIN) libsoup-3.0 || \
+		{ echo "libsoup-3.0 >= $(SOUP_MIN) is required (SoupMessage::restarted re-scopes cookies after redirects; older versions leak them)"; exit 1; }
 
 sti-elms: check-deps $(SRC) $(HDR)
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDFLAGS) $(LDLIBS)
 
+check: sti-elms
+	mkdir -p $(CHECK_DIR)
+	$(CC) -O1 -g -I src tests/store_stress.c src/offline_store.c \
+		$(GLIB_CFLAGS) $(GLIB_LIBS) -o $(CHECK_DIR)/store_stress
+	$(CC) -O1 -g -I src tests/store_threads.c src/offline_store.c \
+		$(GLIB_CFLAGS) $(GLIB_LIBS) -o $(CHECK_DIR)/store_threads
+	bash tests/run_stress.sh $(CHECK_DIR)/store_stress \
+		$(CHECK_FIRST_SEED) $(CHECK_LAST_SEED) $(CHECK_OPS) $(CHECK_ROUNDS) \
+		$(CHECK_DIR)/stress.log
+	$(CHECK_DIR)/store_threads $(CHECK_THREADS) $(CHECK_OPS) 1
+	bash tests/gui_smoke.sh
+
 clean:
 	rm -f sti-elms
+	rm -rf $(CHECK_DIR)
 
 install: sti-elms
 	install -Dm755 sti-elms $(DESTDIR)$(PREFIX)/bin/sti-elms
 	install -Dm644 data/ph.sti.elmscache.desktop $(DESTDIR)$(PREFIX)/share/applications/ph.sti.elmscache.desktop
 	install -Dm644 data/sti-elms.png $(DESTDIR)$(PREFIX)/share/icons/hicolor/256x256/apps/sti-elms.png
 
-.PHONY: all check-deps clean install
+.PHONY: all check check-deps clean install

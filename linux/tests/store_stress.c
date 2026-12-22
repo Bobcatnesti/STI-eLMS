@@ -334,8 +334,8 @@ static void check_eviction_policy(OfflineStore *store) {
 }
 
 /* Re-putting the same URL appends index lines; periodic compaction must keep
- * index.tsv bounded and the entry readable after a reload. */
-static void check_index_compaction(OfflineStore *store, const gchar *base_dir) {
+ * index.tsv bounded and the entry readable after an actual reload. */
+static OfflineStore *check_index_compaction(OfflineStore *store, const gchar *base_dir) {
     offline_store_clear(store);
     model_clear_all();
     gchar payload[512];
@@ -362,7 +362,51 @@ static void check_index_compaction(OfflineStore *store, const gchar *base_dir) {
     g_free(contents);
     g_free(index_path);
     CHECK(lines < 350, "compaction: index.tsv still has %u lines", lines);
-    check_read(store, 0, "compaction");
+    /* The comment above only holds if the compacted index loads back. */
+    store = reload_store(store, base_dir, offline_store_limit(store));
+    check_read(store, 0, "compaction after reload");
+    return store;
+}
+
+/* Account switch: demote_all(-1) must lower every entry's keep class and
+ * persist it, so a reload keeps the demoted order. */
+static OfflineStore *check_demote_all(OfflineStore *store, const gchar *base_dir) {
+    offline_store_clear(store);
+    model_clear_all();
+    gchar payload[256];
+    memset(payload, 0x31, sizeof payload);
+    CHECK(do_put(store, 0, "text/html", payload, sizeof payload, 7),
+          "demote: high-keep put failed");
+    CHECK(do_put(store, 1, "text/html", payload, sizeof payload, 3),
+          "demote: low-keep put failed");
+    offline_store_demote_all(store, -1);
+    store = reload_store(store, base_dir, offline_store_limit(store));
+    gchar *index_path = g_build_filename(base_dir, "offline-cache", "index.tsv", NULL);
+    gchar *contents = NULL;
+    CHECK(g_file_get_contents(index_path, &contents, NULL, NULL),
+          "demote: index.tsv missing");
+    guint lines = 0;
+    guint demoted = 0;
+    if (contents != NULL) {
+        gchar **split = g_strsplit(contents, "\n", -1);
+        for (gchar **line = split; *line != NULL; line++) {
+            if ((*line)[0] == '\0') {
+                continue;
+            }
+            lines++;
+            gchar **fields = g_strsplit(*line, "\t", -1);
+            if (g_strv_length(fields) >= 6 && g_strcmp0(fields[5], "-1") == 0) {
+                demoted++;
+            }
+            g_strfreev(fields);
+        }
+        g_strfreev(split);
+    }
+    g_free(contents);
+    g_free(index_path);
+    CHECK(lines == 2, "demote: index has %u lines, expected 2", lines);
+    CHECK(demoted == lines, "demote: only %u of %u entries demoted", demoted, lines);
+    return store;
 }
 
 static void run_round(guint seed, guint round, guint ops) {
@@ -372,7 +416,8 @@ static void run_round(guint seed, guint round, guint ops) {
     gint64 limit = 128 * 1024 + (gint64)rnd(512 * 1024);
     OfflineStore *store = offline_store_new(base_dir, limit);
     model_clear_all();
-    check_index_compaction(store, base_dir);
+    store = check_index_compaction(store, base_dir);
+    store = check_demote_all(store, base_dir);
 
     for (guint op = 0; op < ops; op++) {
         guint roll = rnd(100);

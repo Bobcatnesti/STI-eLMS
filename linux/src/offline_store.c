@@ -3,10 +3,15 @@
 #include <errno.h>
 #include <glib/gstdio.h>
 #include <stdio.h>
+#include <string.h>
 
 /* Updated URLs append a second index line; compact once there are enough
  * stale lines so the TSV cannot grow without bound. */
 #define INDEX_COMPACT_APPENDS 256
+
+/* Temp files older than this are leftovers from a crashed put, not a write
+ * in progress, and are removed when the index is first loaded. */
+#define STALE_TMP_SECONDS (60 * 60)
 
 typedef struct {
     gchar *file;
@@ -26,6 +31,7 @@ struct OfflineStore {
     gint64 max_bytes;
     gboolean loaded;
     gint appends_since_compact;
+    gint puts_in_flight; /* payload writes running outside the lock */
 };
 
 static void offline_entry_free(OfflineEntry *entry) {
@@ -45,6 +51,31 @@ static void offline_store_destroy(OfflineStore *store) {
     g_free(store);
 }
 
+/* Startup sweep: a .tmp-* file older than STALE_TMP_SECONDS is from a crash,
+ * never a live write. Runs before the store is shared, without the lock. */
+static void clean_stale_temps(const gchar *dir) {
+    GDir *handle = g_dir_open(dir, 0, NULL);
+    if (handle == NULL) {
+        return;
+    }
+    gint64 now = g_get_real_time();
+    const gchar *name;
+    while ((name = g_dir_read_name(handle)) != NULL) {
+        if (strstr(name, ".tmp-") == NULL) {
+            continue;
+        }
+        gchar *path = g_build_filename(dir, name, NULL);
+        GStatBuf st;
+        if (g_stat(path, &st) == 0
+            && now - (gint64)st.st_mtime * G_TIME_SPAN_SECOND
+                   >= STALE_TMP_SECONDS * G_TIME_SPAN_SECOND) {
+            g_unlink(path);
+        }
+        g_free(path);
+    }
+    g_dir_close(handle);
+}
+
 OfflineStore *offline_store_new(const gchar *base_dir, gint64 limit_bytes) {
     OfflineStore *store = g_new0(OfflineStore, 1);
     g_mutex_init(&store->lock);
@@ -55,6 +86,7 @@ OfflineStore *offline_store_new(const gchar *base_dir, gint64 limit_bytes) {
     store->index = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                         (GDestroyNotify)offline_entry_free);
     store->max_bytes = limit_bytes > 0 ? limit_bytes : 500 * 1024 * 1024;
+    clean_stale_temps(store->dir);
     return store;
 }
 
@@ -71,41 +103,118 @@ void offline_store_free(OfflineStore *store) {
     }
 }
 
-/* Parses the index on first use instead of at startup. Caller holds the lock. */
+/* Caller holds the lock. Rewrites index.tsv from the in-memory index. */
+static void compact_index_locked(OfflineStore *store);
+
+/* Caller holds the lock. Removes files the index does not reference: stale
+ * .tmp-* files from interrupted writes and payloads orphaned by a crash.
+ * tmp_max_age_seconds > 0 keeps fresh temp files (a put may still be writing
+ * them); 0 removes every unreferenced file and is only used when no put is
+ * in flight. */
+static void sweep_dir_locked(OfflineStore *store, gint64 tmp_max_age_seconds) {
+    if (store->puts_in_flight > 0) {
+        return;
+    }
+    GDir *dir = g_dir_open(store->dir, 0, NULL);
+    if (dir == NULL) {
+        return;
+    }
+    GHashTable *referenced = g_hash_table_new(g_str_hash, g_str_equal);
+    GHashTableIter iter;
+    gpointer key, value;
+    g_hash_table_iter_init(&iter, store->index);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        g_hash_table_add(referenced, ((OfflineEntry *)value)->file);
+    }
+    gchar *index_name = g_path_get_basename(store->index_path);
+    gint64 now = g_get_real_time();
+    const gchar *name;
+    while ((name = g_dir_read_name(dir)) != NULL) {
+        if (strcmp(name, index_name) == 0 || g_hash_table_contains(referenced, name)) {
+            continue;
+        }
+        if (tmp_max_age_seconds > 0 && strstr(name, ".tmp-") != NULL) {
+            gchar *path = g_build_filename(store->dir, name, NULL);
+            GStatBuf st;
+            gboolean fresh = g_stat(path, &st) == 0
+                && now - (gint64)st.st_mtime * G_TIME_SPAN_SECOND
+                       < tmp_max_age_seconds * G_TIME_SPAN_SECOND;
+            g_free(path);
+            if (fresh) {
+                continue;
+            }
+        }
+        gchar *path = g_build_filename(store->dir, name, NULL);
+        g_unlink(path);
+        g_free(path);
+    }
+    g_dir_close(dir);
+    g_hash_table_destroy(referenced);
+    g_free(index_name);
+}
+
+/* Parses the index on first use instead of at startup. Lines whose file is
+ * gone or no longer has the indexed size (crash between rename and append)
+ * are dropped, and unreferenced leftovers are swept. Caller holds the lock. */
 static void ensure_loaded_locked(OfflineStore *store) {
     if (store->loaded) {
         return;
     }
     store->loaded = TRUE;
     gchar *contents = NULL;
-    if (!g_file_get_contents(store->index_path, &contents, NULL, NULL)) {
-        return;
-    }
-    gchar **lines = g_strsplit(contents, "\n", -1);
-    for (gchar **line = lines; *line != NULL; line++) {
-        if ((*line)[0] == '\0') {
-            continue;
-        }
-        gchar **parts = g_strsplit(*line, "\t", -1);
-        guint count = g_strv_length(parts);
-        if (count >= 5) {
-            OfflineEntry *entry = g_new0(OfflineEntry, 1);
-            entry->file = g_strdup(parts[1]);
-            entry->mime = g_strdup(parts[2]);
-            entry->time = g_ascii_strtoll(parts[3], NULL, 10);
-            entry->size = g_ascii_strtoll(parts[4], NULL, 10);
-            entry->keep_class = count >= 6 ? (gint)g_ascii_strtoll(parts[5], NULL, 10) : 0;
-            OfflineEntry *old = g_hash_table_lookup(store->index, parts[0]);
-            if (old != NULL) {
-                store->total_size -= old->size;
+    if (g_file_get_contents(store->index_path, &contents, NULL, NULL)) {
+        gchar **lines = g_strsplit(contents, "\n", -1);
+        for (gchar **line = lines; *line != NULL; line++) {
+            if ((*line)[0] == '\0') {
+                continue;
             }
-            g_hash_table_replace(store->index, g_strdup(parts[0]), entry);
-            store->total_size += entry->size;
+            gchar **parts = g_strsplit(*line, "\t", -1);
+            guint count = g_strv_length(parts);
+            if (count >= 5) {
+                OfflineEntry *entry = g_new0(OfflineEntry, 1);
+                entry->file = g_strdup(parts[1]);
+                entry->mime = g_strdup(parts[2]);
+                entry->time = g_ascii_strtoll(parts[3], NULL, 10);
+                entry->size = g_ascii_strtoll(parts[4], NULL, 10);
+                entry->keep_class = count >= 6 ? (gint)g_ascii_strtoll(parts[5], NULL, 10) : 0;
+                OfflineEntry *old = g_hash_table_lookup(store->index, parts[0]);
+                if (old != NULL) {
+                    store->total_size -= old->size;
+                }
+                g_hash_table_replace(store->index, g_strdup(parts[0]), entry);
+                store->total_size += entry->size;
+            }
+            g_strfreev(parts);
         }
-        g_strfreev(parts);
+        g_strfreev(lines);
+        g_free(contents);
     }
-    g_strfreev(lines);
-    g_free(contents);
+
+    /* Validate the final entry per URL (later lines win) against the file. */
+    gboolean dropped = FALSE;
+    GHashTableIter iter;
+    gpointer key, value;
+    g_hash_table_iter_init(&iter, store->index);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        OfflineEntry *entry = value;
+        gchar *path = g_build_filename(store->dir, entry->file, NULL);
+        GStatBuf st;
+        gboolean exists = g_stat(path, &st) == 0 && S_ISREG(st.st_mode);
+        if (!exists || (gint64)st.st_size != entry->size) {
+            if (exists) {
+                g_unlink(path);
+            }
+            store->total_size -= entry->size;
+            g_hash_table_iter_remove(&iter);
+            dropped = TRUE;
+        }
+        g_free(path);
+    }
+    if (dropped) {
+        compact_index_locked(store);
+        store->appends_since_compact = 0;
+    }
+    sweep_dir_locked(store, STALE_TMP_SECONDS);
 }
 
 gint64 offline_store_limit(OfflineStore *store) {
@@ -258,13 +367,15 @@ gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *m
     gsize length = g_bytes_get_size(data);
 
     /* The payload write (possibly several MB) happens outside the lock so
-     * main-thread readers are not blocked behind a crawler write. */
+     * main-thread readers are not blocked behind a crawler write. The
+     * in-flight counter tells clear() that a temp file may still appear. */
     g_mutex_lock(&store->lock);
     ensure_loaded_locked(store);
     if ((gint64)length > store->max_bytes) {
         g_mutex_unlock(&store->lock);
         return FALSE;
     }
+    store->puts_in_flight++;
     g_mutex_unlock(&store->lock);
 
     gchar *name = g_compute_checksum_for_string(G_CHECKSUM_SHA1, url, -1);
@@ -277,6 +388,9 @@ gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *m
     if (!g_file_set_contents(temp_path, bytes, (gssize)length, &error)) {
         g_warning("offline store: could not write %s: %s", temp_path, error->message);
         g_error_free(error);
+        g_mutex_lock(&store->lock);
+        store->puts_in_flight--;
+        g_mutex_unlock(&store->lock);
         g_free(temp_path);
         g_free(path);
         g_free(name);
@@ -290,6 +404,7 @@ gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *m
     if (g_rename(temp_path, path) != 0) {
         g_warning("offline store: could not rename %s: %s", temp_path, g_strerror(errno));
         g_unlink(temp_path);
+        store->puts_in_flight--;
         g_mutex_unlock(&store->lock);
         g_free(temp_path);
         g_free(path);
@@ -323,6 +438,7 @@ gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *m
     }
     /* The entry can be evicted by its own eviction pass: report that. */
     gboolean kept = g_hash_table_contains(store->index, url);
+    store->puts_in_flight--;
     g_mutex_unlock(&store->lock);
     return kept;
 }
@@ -335,6 +451,22 @@ void offline_store_set_limit(OfflineStore *store, gint64 limit_bytes) {
         compact_index_locked(store);
         store->appends_since_compact = 0;
     }
+    g_mutex_unlock(&store->lock);
+}
+
+void offline_store_demote_all(OfflineStore *store, gint keep_class) {
+    g_mutex_lock(&store->lock);
+    ensure_loaded_locked(store);
+    GHashTableIter iter;
+    gpointer key, value;
+    g_hash_table_iter_init(&iter, store->index);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        ((OfflineEntry *)value)->keep_class = keep_class;
+    }
+    /* Persist the new classes: the in-memory index is authoritative, the
+     * appended lines on disk still carry the old ones. */
+    compact_index_locked(store);
+    store->appends_since_compact = 0;
     g_mutex_unlock(&store->lock);
 }
 
@@ -353,8 +485,10 @@ void offline_store_clear(OfflineStore *store) {
     g_hash_table_remove_all(store->index);
     store->total_size = 0;
     store->appends_since_compact = 0;
-    /* Only indexed payloads are removed: a concurrent put's temp file is
-     * renamed into place (and indexed) after we release the lock. */
     g_unlink(store->index_path);
+    /* Also drop unindexed payloads and temp files. A put in flight is left
+     * alone: its temp file is renamed into place (and indexed) after we
+     * release the lock, so sweeping now would delete a live write. */
+    sweep_dir_locked(store, 0);
     g_mutex_unlock(&store->lock);
 }

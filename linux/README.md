@@ -15,8 +15,9 @@ Minimum versions (checked by `make check-deps` and declared in the .deb):
 
 - GLib >= 2.74 (`G_APPLICATION_DEFAULT_FLAGS`)
 - WebKitGTK 4.1 >= 2.40 (`webkit_web_view_evaluate_javascript`)
-- libsoup 3 >= 3.0 (cookie scoping also uses `SoupMessage::restarted` when
-  libsoup >= 3.4 provides it)
+- libsoup 3 >= 3.4 (`SoupMessage::restarted` re-scopes the Cookie header
+  after redirects; older versions would silently leak the session cookie to
+  a redirect target)
 - GTK 3 >= 3.24
 
 For the test scripts: `sudo apt install xvfb x11-utils dbus procps` (plus a
@@ -65,8 +66,8 @@ sudo make install   # binary, .desktop entry and icon (PREFIX=/usr/local)
   contains `/log_in` stops the crawl. Responses that end up on a host outside
   `*.sti.edu` are never stored. One or two worker threads depending on CPU
   count.
-- Session cookies are only attached to requests for `*.sti.edu` hosts, also
-  after a cross-host redirect.
+- Session cookies are only attached to https requests for `*.sti.edu` hosts,
+  also after a cross-host redirect; plain http links are never crawled.
 - Downloads go to the user's Downloads folder with a unique name (existing
   files are never overwritten); the status line reports finished/failed
   downloads.
@@ -98,10 +99,21 @@ evicted by importance: finished courses first, then other pages, files,
 calendar, to-do, notifications, messages, enrolled courses; oldest first
 within a class.
 
+When the dashboard reports a different user id than the stored
+`last_user_id`, all entries are demoted (keep class -1) instead of deleted:
+the previous account's pages are evicted first as the new account caches,
+and a status message says so.
+
 ## Tests
 
+`make check` builds and runs everything below in one command: the stress
+test over seeds 1-3, the threaded test and the GUI smoke test. Seeds, ops,
+rounds and thread count can be overridden (`CHECK_FIRST_SEED`,
+`CHECK_LAST_SEED`, `CHECK_OPS`, `CHECK_ROUNDS`, `CHECK_THREADS`). The GUI
+part needs the test tools listed above.
+
 `tests/store_stress.c` is a model-checked stress test of the offline store
-(put/update/evict/reload/clear). It is not part of `make`:
+(put/update/evict/reload/clear). It is not part of the default `make` build:
 
 ```bash
 cd linux
@@ -118,11 +130,12 @@ runs the stress test over a seed range and exits non-zero if any seed failed
 on a Windows checkout).
 
 `tests/store_threads.c` is the threaded variant: several threads put, read,
-has, set_limit and clear concurrently while a barrier periodically checks
-count/bytes and every entry's content against a per-thread model. Note that
-ThreadSanitizer cannot see GLib's futex-based `GMutex` and reports false
-races even for correctly locked code, so use ASan/UBSan (TSan is only useful
-with a TSan-instrumented GLib):
+has, set_limit and clear concurrently on private URLs plus a few shared
+ones while a barrier periodically checks count/bytes and every entry's
+content against a per-thread model. Note that ThreadSanitizer cannot see
+GLib's futex-based `GMutex` and reports false races even for correctly
+locked code, so use ASan/UBSan (TSan is only useful with a TSan-instrumented
+GLib):
 
 ```bash
 cc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I src \
@@ -133,7 +146,7 @@ cc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I src \
 
 `tests/gui_smoke.sh` starts the app for 10 s on a private Xvfb display inside
 a private D-Bus session, asserts the main window appeared and the app survived
-the full 10 s, prints stderr, checks for leftover processes (killing only the
-current user's), and always cleans up its temporary files and HOME
-(needs `xvfb-run`, `dbus-run-session`, `xwininfo` and `pgrep`/`pkill`; build
-the app first). It exits non-zero on failure.
+the full 10 s, prints stderr, checks for leftover processes in the app's own
+session (killing only those), and always cleans up its temporary files and
+HOME (needs `xvfb-run`, `dbus-run-session`, `xwininfo`, `setsid` and
+`pgrep`/`pkill`; build the app first). It exits non-zero on failure.

@@ -2,7 +2,8 @@
 # GUI smoke test for the Linux app: run it for ~10 seconds on a private
 # Xvfb display inside a private D-Bus session (like a real desktop), capture
 # the window tree and stderr, then make sure nothing is left running.
-# Does not touch the real HOME. Needs xvfb, x11-utils, dbus and procps.
+# Does not touch the real HOME. Needs xvfb, x11-utils, dbus, procps and
+# util-linux (setsid).
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
@@ -11,14 +12,15 @@ out=gui.out
 err=gui.err
 session_err=gui.session.err
 windows=gui.windows
-patterns='sti-elms|WebKitWebProcess|WebKitNetworkProcess|WebKitGPUProcess'
+pidfile=gui.pid
+sidfile=gui.sid
 
 cleanup() {
-    rm -rf "$work" "$out" "$err" "$session_err" "$windows"
+    rm -rf "$work" "$out" "$err" "$session_err" "$windows" "$pidfile" "$sidfile"
 }
 trap cleanup EXIT
 
-rm -rf "$work" "$out" "$err" "$session_err" "$windows"
+rm -rf "$work" "$out" "$err" "$session_err" "$windows" "$pidfile" "$sidfile"
 mkdir -p "$work"
 export HOME=$PWD/$work
 export XDG_DATA_HOME=$HOME/.local/share
@@ -28,7 +30,7 @@ export XDG_RUNTIME_DIR=$HOME/run
 mkdir -p "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
 
-for tool in xvfb-run dbus-run-session xwininfo pgrep pkill; do
+for tool in xvfb-run dbus-run-session xwininfo pgrep pkill ps setsid; do
     if ! command -v "$tool" > /dev/null 2>&1; then
         echo "FAIL: missing required tool: $tool" >&2
         exit 1
@@ -41,9 +43,13 @@ fi
 
 # Without a session bus, GApplication never activates under Xvfb (a plain
 # GtkApplication probe hangs the same way), so give the app one.
+# The app runs in its own session (setsid): its pid and session id are saved
+# so leftovers can be scoped to the app and its descendants only.
 if ! dbus-run-session -- xvfb-run -a --server-args="-screen 0 1280x900x24" bash -c '
-    timeout --signal=TERM --kill-after=3 10 ./sti-elms > gui.out 2> gui.err &
+    setsid timeout --signal=TERM --kill-after=3 10 ./sti-elms > gui.out 2> gui.err &
     runner=$!
+    echo "$runner" > gui.pid
+    ps -o sid= -p "$runner" | tr -d " " > gui.sid
     sleep 6
     xwininfo -root -tree > gui.windows 2>&1
     wait $runner
@@ -68,16 +74,31 @@ echo "===== stderr (app only) ====="
 cat "$err"
 
 echo "===== leftovers ====="
-leftover=$(pgrep -u "$USER" -af "$patterns" | grep -v pgrep || true)
+sid=""
+if [ -f "$sidfile" ]; then
+    sid=$(tr -d '[:space:]' < "$sidfile")
+fi
+case "$sid" in
+    ''|*[!0-9]*) sid="" ;;
+esac
+session_processes() {
+    if [ -z "$sid" ]; then
+        return 0
+    fi
+    ps -eo pid=,sid=,args= | awk -v s="$sid" '$2 == s'
+}
+leftover=$(session_processes)
 if [ -n "$leftover" ]; then
     echo "$leftover"
-    # Only this user's processes: never kill another user's browser stack.
-    pkill -u "$USER" -f "sti-elms" || true
-    pkill -u "$USER" -f "WebKitWebProcess" || true
-    pkill -u "$USER" -f "WebKitNetworkProcess" || true
-    pkill -u "$USER" -f "WebKitGPUProcess" || true
+    # Only the app's own session (it and its WebKit children): never kill
+    # another WebKit stack of this user.
+    pkill -TERM -s "$sid" || true
     sleep 1
-    leftover=$(pgrep -u "$USER" -af "$patterns" | grep -v pgrep || true)
+    if ps -eo sid= | awk -v s="$sid" '$1 == s { found = 1 } END { exit !found }'; then
+        pkill -KILL -s "$sid" || true
+        sleep 1
+    fi
+    leftover=$(session_processes)
 fi
 if [ -n "$leftover" ]; then
     echo "FAIL: processes still running after cleanup:" >&2
