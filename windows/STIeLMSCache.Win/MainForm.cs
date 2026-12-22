@@ -993,7 +993,19 @@ public sealed class MainForm : Form
         if (dialog.ShowDialog(this) == DialogResult.OK)
         {
             AppSettings.CacheLimitMb = bar.Value * 100;
-            OfflineStore.Instance.ApplyLimit();
+            // Eviction deletes payload files and rewrites the index: disk work
+            // that must not freeze the window while it runs.
+            _ = System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    OfflineStore.Instance.ApplyLimit();
+                }
+                catch (Exception ex)
+                {
+                    DebugLog.E("apply cache limit failed: " + ex.Message);
+                }
+            });
         }
     }
 
@@ -1091,7 +1103,10 @@ public sealed class MainForm : Form
     {
         try
         {
-            OfflineStore.Instance.Clear();
+            // Deleting thousands of payload files on the UI thread froze the
+            // window for the whole wipe; Clear is self-contained under the
+            // store's locks, so it can run on a worker.
+            await System.Threading.Tasks.Task.Run(() => OfflineStore.Instance.Clear());
             if (_webView.CoreWebView2 != null)
             {
                 await _webView.CoreWebView2.Profile.ClearBrowsingDataAsync(

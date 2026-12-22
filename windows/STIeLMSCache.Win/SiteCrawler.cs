@@ -489,10 +489,18 @@ internal sealed class SiteCrawler
                 DebugLog.D($"skip large ({contentLength}B) {url}");
                 return result;
             }
-            byte[] data = await response.Content.ReadAsByteArrayAsync(token);
-            if (!_config.LargeFiles && data.Length > LargeFileBytes)
+            // Responses without a length (chunked) were buffered whole. Cap the
+            // read at what could ever be kept: the 10 MB large-file threshold
+            // when large files are off, otherwise the store limit (Put drops
+            // anything above it). Oversized bodies are abandoned early instead
+            // of being read into memory in full.
+            long cap = _config.LargeFiles
+                ? _store.LimitBytes
+                : Math.Min(LargeFileBytes, _store.LimitBytes);
+            byte[]? data = await ReadCappedAsync(response.Content, cap, token);
+            if (data == null)
             {
-                DebugLog.D($"skip large ({data.Length}B) {url}");
+                DebugLog.D($"skip large (over {cap}B) {url}");
                 return result;
             }
             result.Data = data;
@@ -500,6 +508,25 @@ internal sealed class SiteCrawler
             DebugLog.D($"200 {mime} {data.Length}B {url}");
             return result;
         }
+    }
+
+    /// <summary>Reads the body, or null when it exceeds <paramref name="cap"/> bytes.</summary>
+    private static async Task<byte[]?> ReadCappedAsync(HttpContent content, long cap,
+        CancellationToken token)
+    {
+        await using Stream stream = await content.ReadAsStreamAsync(token);
+        using var buffer = new MemoryStream();
+        byte[] chunk = new byte[81920];
+        int read;
+        while ((read = await stream.ReadAsync(chunk, token)) > 0)
+        {
+            if (buffer.Length + read > cap)
+            {
+                return null;
+            }
+            buffer.Write(chunk, 0, read);
+        }
+        return buffer.ToArray();
     }
 
     private bool ShouldCache(string url, string mime)
