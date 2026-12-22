@@ -32,6 +32,8 @@ optimization-first + two-loop (static / dynamic) methodology.
 - `FINDINGS.md` - consolidated, cross-validated issue tracker.
 - `OPTIMIZATION_REPORT.md` - optimization opportunities and changes.
 - `AUDIT_HISTORY.md` - previous cycles and resolved issues.
+- `STRUCTURE_AUDIT.md` - repository layout cleanup: static reference
+  audit plus the builds/tests that verified it.
 
 ## Verification constraints (honesty rules)
 
