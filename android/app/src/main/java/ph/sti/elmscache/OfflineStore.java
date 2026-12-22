@@ -137,9 +137,19 @@ class OfflineStore {
     /** Applies a new limit immediately: evicts the oldest entries if needed. */
     synchronized void setLimitMb(int mb) {
         maxTotalBytes = mb * 1024L * 1024L;
-        if (evictIfNeeded()) {
+        if (evictIfNeeded(maxTotalBytes)) {
             compactIndex();
         }
+    }
+
+    /**
+     * Low-water mark used by puts: after an eviction the store is left some
+     * slack below the limit, so the next eviction (a full sort plus a whole
+     * index rewrite) happens after hundreds of pages instead of on every put
+     * once the store is full.
+     */
+    private long evictionTarget() {
+        return maxTotalBytes - Math.min(maxTotalBytes / 20, 32L * 1024 * 1024);
     }
 
     private synchronized void load() {
@@ -358,7 +368,7 @@ class OfflineStore {
             }
         }
         totalSize += stored.length;
-        boolean evicted = evictIfNeeded();
+        boolean evicted = evictIfNeeded(evictionTarget());
         appendIndex(url);
         if (evicted) {
             compactIndex();
@@ -477,7 +487,7 @@ class OfflineStore {
                 }
             }
             totalSize += storedSize;
-            boolean evicted = evictIfNeeded();
+            boolean evicted = evictIfNeeded(evictionTarget());
             appendIndex(url);
             if (evicted) {
                 compactIndex();
@@ -488,16 +498,17 @@ class OfflineStore {
         }
     }
 
-    private boolean evictIfNeeded() {
-        if (totalSize <= maxTotalBytes) {
+    private boolean evictIfNeeded(long targetBytes) {
+        if (totalSize <= targetBytes) {
             return false;
         }
         // One sorted pass instead of a full scan per deleted file.
         List<Map.Entry<String, Entry>> candidates = new ArrayList<>(index.entrySet());
+        // Hoisted out of the comparator: it runs O(n log n) times otherwise.
+        final long now = System.currentTimeMillis();
         // Collections.sort (API 1) instead of List#sort (API 24).
         Collections.sort(candidates, (a, b) -> {
             // Expired (older than the TTL) goes first, then keep class, then age.
-            final long now = System.currentTimeMillis();
             boolean aExpired = now - a.getValue().time > TTL_MS;
             boolean bExpired = now - b.getValue().time > TTL_MS;
             if (aExpired != bExpired) {
@@ -513,7 +524,7 @@ class OfflineStore {
             references.put(entry.file, count == null ? 1 : count + 1);
         }
         for (Map.Entry<String, Entry> candidate : candidates) {
-            if (totalSize <= maxTotalBytes) {
+            if (totalSize <= targetBytes) {
                 break;
             }
             index.remove(candidate.getKey());
@@ -601,6 +612,13 @@ class OfflineStore {
     /** Removes every matching entry (file deleted when no longer referenced). @return bytes freed. */
     synchronized long removeMatching(EntryFilter filter) {
         ensureLoaded();
+        // Reference counts in one pass: rescanning the index per removed entry
+        // made clearing a big category O(k*n).
+        Map<String, Integer> references = new HashMap<>();
+        for (Entry entry : index.values()) {
+            Integer count = references.get(entry.file);
+            references.put(entry.file, count == null ? 1 : count + 1);
+        }
         long freed = 0;
         Iterator<Map.Entry<String, Entry>> it = index.entrySet().iterator();
         while (it.hasNext()) {
@@ -612,14 +630,11 @@ class OfflineStore {
             it.remove();
             totalSize -= entry.size;
             freed += entry.size;
-            boolean shared = false;
-            for (Entry other : index.values()) {
-                if (other.file.equals(entry.file)) {
-                    shared = true;
-                    break;
-                }
-            }
-            if (!shared) {
+            Integer count = references.get(entry.file);
+            if (count != null && count > 1) {
+                references.put(entry.file, count - 1);
+            } else {
+                references.remove(entry.file);
                 //noinspection ResultOfMethodCallIgnored
                 new File(dir, entry.file).delete();
             }

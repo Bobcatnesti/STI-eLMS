@@ -129,19 +129,29 @@ public class CrawlService extends Service {
                 || intent.getBooleanExtra(EXTRA_REQUIRE_WIFI, prefs.getBoolean("wifi_only", true));
 
         String userAgent = WebSettings.getDefaultUserAgent(this).replace("; wv", "");
-        crawler = new SiteCrawler(this, OfflineStore.getInstance(this), startUrl, userAgent,
+        // R-03: callbacks run on the main thread after the crawl may already have
+        // been replaced. Comparing against the current crawler keeps a late
+        // onFinished from a stopped crawl from tearing down a newly started one.
+        final SiteCrawler[] self = new SiteCrawler[1];
+        SiteCrawler started = new SiteCrawler(this, OfflineStore.getInstance(this), startUrl, userAgent,
                 requireWifi, prefs, new SiteCrawler.Listener() {
                     @Override
                     public void onProgress(int cached, int queued, boolean paused, String note) {
-                        updateNotification(cached, queued, paused, note);
+                        if (crawler == self[0]) {
+                            updateNotification(cached, queued, paused, note);
+                        }
                     }
 
                     @Override
                     public void onFinished(String reason, int cached) {
-                        finishNotification(reason, cached);
+                        if (crawler == self[0]) {
+                            finishNotification(reason, cached);
+                        }
                     }
                 });
-        crawler.start();
+        self[0] = started;
+        crawler = started;
+        started.start();
         // TODO F-38: no wake lock; the crawl can stall while the device deep-sleeps.
         return START_NOT_STICKY;
     }

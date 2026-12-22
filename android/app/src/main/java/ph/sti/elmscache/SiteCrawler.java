@@ -145,6 +145,8 @@ class SiteCrawler {
     private static final long MEMORY_PAUSE_TIMEOUT_MS = 60000;
     private static final int MIN_BATTERY = 15;
     private static final long LARGE_FILE_BYTES = 10L * 1024 * 1024;
+    /** Redirect hops followed by hand before treating the response as final. */
+    private static final int MAX_REDIRECTS = 5;
     /** Markup/CSS is parsed in memory, so it keeps a hard cap even with large files on. */
     private static final long MARKUP_MAX_BYTES = 32L * 1024 * 1024;
 
@@ -545,40 +547,57 @@ class SiteCrawler {
         Fetch result = new Fetch();
         HttpURLConnection connection = null;
         try {
-            connection = (HttpURLConnection) new URL(url).openConnection();
-            connection.setConnectTimeout(15000);
-            connection.setReadTimeout(30000);
-            connection.setInstanceFollowRedirects(true);
-            connection.setRequestProperty("User-Agent", userAgent);
-            // Transfer compressed: much less data for HTML/CSS/JS.
-            connection.setRequestProperty("Accept-Encoding", "gzip");
-            // Only hand session cookies to STI hosts: redirects must never
-            // carry them to another domain.
-            if (isStiHost(hostOf(url))) {
-                String cookie = CookieManager.getInstance().getCookie(url);
-                if (cookie != null) {
-                    connection.setRequestProperty("Cookie", cookie);
-                }
-            }
-
-            int code = connection.getResponseCode();
-
-            // Persist refreshed session cookies (WebView's jar is not fed automatically).
-            // TODO F-15: HttpURLConnection hides some raw response headers; a socket-level client would expose them all.
-            Map<String, List<String>> headers = connection.getHeaderFields();
-            for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
-                if (entry.getKey() != null && entry.getKey().equalsIgnoreCase("set-cookie")) {
-                    for (String value : entry.getValue()) {
-                        CookieManager.getInstance().setCookie(url, value);
+            String currentUrl = url;
+            int code;
+            // Follow redirects by hand: HttpURLConnection forwards the Cookie
+            // header to every redirect target, and its Set-Cookie headers could
+            // only be attributed to the original URL.
+            for (int hop = 0; ; hop++) {
+                connection = (HttpURLConnection) new URL(currentUrl).openConnection();
+                connection.setConnectTimeout(15000);
+                connection.setReadTimeout(30000);
+                connection.setInstanceFollowRedirects(false);
+                connection.setRequestProperty("User-Agent", userAgent);
+                // Transfer compressed: much less data for HTML/CSS/JS.
+                connection.setRequestProperty("Accept-Encoding", "gzip");
+                // Only hand session cookies to STI hosts: redirects must never
+                // carry them to another domain.
+                if (isStiHost(hostOf(currentUrl))) {
+                    String cookie = CookieManager.getInstance().getCookie(currentUrl);
+                    if (cookie != null) {
+                        connection.setRequestProperty("Cookie", cookie);
                     }
                 }
-            }
 
-            String finalUrl = connection.getURL().toString();
-            result.baseUrl = finalUrl;
-            if (finalUrl.contains("login.microsoftonline") || finalUrl.contains("/log_in")) {
+                code = connection.getResponseCode();
+
+                // Persist refreshed session cookies under the URL that actually
+                // answered (WebView's jar is not fed automatically).
+                // TODO F-15: HttpURLConnection hides some raw response headers; a socket-level client would expose them all.
+                Map<String, List<String>> headers = connection.getHeaderFields();
+                for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
+                    if (entry.getKey() != null && entry.getKey().equalsIgnoreCase("set-cookie")) {
+                        for (String value : entry.getValue()) {
+                            CookieManager.getInstance().setCookie(currentUrl, value);
+                        }
+                    }
+                }
+
+                String location = isRedirect(code) && hop < MAX_REDIRECTS
+                        ? connection.getHeaderField("Location") : null;
+                String next = location == null ? null : resolve(currentUrl, location);
+                // Never downgrade to cleartext on a redirect.
+                if (next == null || !next.toLowerCase(Locale.US).startsWith("https://")) {
+                    break;
+                }
+                connection.disconnect();
+                connection = null;
+                currentUrl = next;
+            }
+            result.baseUrl = currentUrl;
+            if (currentUrl.contains("login.microsoftonline") || currentUrl.contains("/log_in")) {
                 result.stopReason = "Session expired - log in again";
-                DebugLog.w("session expired at " + finalUrl);
+                DebugLog.w("session expired at " + currentUrl);
                 return result;
             }
             if (code != HttpURLConnection.HTTP_OK) {
@@ -806,6 +825,10 @@ class SiteCrawler {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    private static boolean isRedirect(int code) {
+        return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
     }
 
     private void enqueue(String url, BlockingQueue<Task> queue, Set<Long> seen) {

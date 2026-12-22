@@ -228,8 +228,10 @@ public class MainActivity extends Activity {
 
         if (savedInstanceState == null) {
             webView.loadUrl(HOME_URL);
-        } else {
-            webView.restoreState(savedInstanceState);
+        } else if (webView.restoreState(savedInstanceState) == null) {
+            // Nothing restorable (e.g. process death without WebView state):
+            // show the home page instead of a blank view.
+            webView.loadUrl(HOME_URL);
         }
     }
 
@@ -501,7 +503,9 @@ public class MainActivity extends Activity {
         if (scheme == null || scheme.equals("http") || scheme.equals("https")) {
             String host = uri.getHost();
             if (host != null) {
-                host = host.toLowerCase();
+                // Locale.US: the default locale must not change host matching
+                // (Turkish "I" lowercases to a dotless i).
+                host = host.toLowerCase(Locale.US);
                 for (String suffix : INTERNAL_HOST_SUFFIXES) {
                     if (host.equals(suffix) || host.endsWith("." + suffix)) {
                         return false;
@@ -715,15 +719,22 @@ public class MainActivity extends Activity {
             autoCrawl.setChecked(prefs.getBoolean("auto_crawl", true));
         }
         Map<String, Long> usage = new HashMap<>();
-        offlineStore.visitEntries((url, mime, size) ->
-                usage.merge(cacheKeyFor(url, mime), size, Long::sum));
+        // Plain get/put (API 1) instead of Map#merge/Long::sum (API 24, minSdk is 21).
+        offlineStore.visitEntries((url, mime, size) -> {
+            String key = cacheKeyFor(url, mime);
+            Long old = usage.get(key);
+            usage.put(key, old == null ? size : old + size);
+        });
         for (int id : CACHE_IDS) {
             MenuItem item = menu.findItem(id);
             if (item != null) {
                 String key = cacheKey(id);
                 item.setChecked(prefs.getBoolean(key, SiteCrawler.defaultFor(key)));
                 Long bytes = usage.get(key);
-                String label = cacheLabels.getOrDefault(id, String.valueOf(id));
+                String label = cacheLabels.get(id);
+                if (label == null) {
+                    label = String.valueOf(id);
+                }
                 item.setTitle(bytes == null || bytes == 0
                         ? label
                         : label + " (" + formatSize(bytes) + ")");
@@ -821,7 +832,10 @@ public class MainActivity extends Activity {
                 item.setChecked(value);
                 // Prune on a worker: it scans the whole queue under the crawler lock.
                 new Thread(CrawlService::pruneQueue, "queue-prune").start();
-                String label = cacheLabels.getOrDefault(id, key);
+                String label = cacheLabels.get(id);
+                if (label == null) {
+                    label = key;
+                }
                 if (!value) {
                     long stored = storedBytes(key);
                     if (stored > 0) {

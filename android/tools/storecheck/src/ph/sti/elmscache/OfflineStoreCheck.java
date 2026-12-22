@@ -46,6 +46,7 @@ public final class OfflineStoreCheck {
             oldIndexFormat();
             streamedPayloads();
             evictionKeepsSharedFile();
+            removeMatchingKeepsSharedFile();
             concurrentWritersAndReader();
         } finally {
             deleteTree(root);
@@ -245,6 +246,30 @@ public final class OfflineStoreCheck {
         } finally {
             SharedPreferences.cacheLimitMb = 500;
         }
+    }
+
+    private static void removeMatchingKeepsSharedFile() throws Exception {
+        System.out.println("-- removeMatching respects shared files");
+        File files = newFilesDir("remove");
+        OfflineStore store = freshStore(files);
+        String urlA = "https://elms.sti.edu/rm/a";
+        String urlB = "https://elms.sti.edu/rm/b";
+        byte[] shared = randomBytes(64 * 1024, 21);
+        store.put(urlA, "application/octet-stream", shared, 7);
+        store.put(urlB, "application/octet-stream", shared, 7);
+        String sharedFile = indexFileOf(storeDir(files), urlA);
+        check(sharedFile.equals(indexFileOf(storeDir(files), urlB)),
+                "shared entries point at one file");
+
+        long freed = store.removeMatching((url, mime) -> url.equals(urlA));
+        check(freed > 0, "removeMatching reports bytes freed");
+        check(new File(storeDir(files), sharedFile).isFile(), "file kept while B references it");
+        check(!store.has(urlA) && store.has(urlB), "only A removed");
+
+        freed = store.removeMatching((url, mime) -> url.equals(urlB));
+        check(freed > 0, "second removal frees bytes");
+        check(!new File(storeDir(files), sharedFile).isFile(), "file deleted with its last reference");
+        check(store.count() == 0, "store empty afterwards");
     }
 
     private static void concurrentWritersAndReader() throws Exception {
