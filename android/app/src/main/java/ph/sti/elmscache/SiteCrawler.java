@@ -31,6 +31,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -611,8 +612,10 @@ class SiteCrawler {
                 if (isMarkup(mime) || mime.contains("css")) {
                     // Markup and CSS are parsed in memory for link extraction,
                     // so they keep a hard cap even when large files are allowed.
-                    int hint = length > 0 ? (int) Math.min(length, 8L * 1024 * 1024) : 8192;
-                    byte[] data = readAll(in, Math.min(maxBytes, MARKUP_MAX_BYTES), hint);
+                    long cap = markupCapBytes();
+                    int hint = length > 0
+                            ? (int) Math.min(length, Math.min(8L * 1024 * 1024, cap)) : 8192;
+                    byte[] data = readAll(in, Math.min(maxBytes, cap), hint);
                     if (data != null) {
                         result.mime = mime;
                         result.data = data;
@@ -690,6 +693,18 @@ class SiteCrawler {
         return raw;
     }
 
+    /**
+     * Markup is buffered in memory (byte buffer, its copy and the decoded
+     * string), so the hard cap is also bounded by the heap: 32 MB on a
+     * small-heap phone would peak at several times that per worker.
+     */
+    private static long markupCapBytes() {
+        return Math.min(MARKUP_MAX_BYTES, Runtime.getRuntime().maxMemory() / 8);
+    }
+
+    /** One log line per process: a crawl can hit many oversized pages. */
+    private static final AtomicBoolean MARKUP_CAP_LOGGED = new AtomicBoolean();
+
     private byte[] readAll(InputStream in, long limit, int initialCapacity) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream(initialCapacity);
         byte[] buffer = new byte[16 * 1024];
@@ -698,6 +713,9 @@ class SiteCrawler {
         while ((read = in.read(buffer)) != -1) {
             total += read;
             if (total > limit) {
+                if (MARKUP_CAP_LOGGED.compareAndSet(false, true)) {
+                    DebugLog.w("markup over cap, skipped (" + limit + " bytes)");
+                }
                 return null;
             }
             out.write(buffer, 0, read);

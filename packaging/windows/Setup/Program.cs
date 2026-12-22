@@ -40,7 +40,20 @@ internal static class Program
                 startInfo.ArgumentList.Add(arg);
             }
             using Process process = Process.Start(startInfo)!;
-            process.WaitForExit();
+            // A wedged msiexec must not leave setup hanging forever.
+            if (!process.WaitForExit((int)TimeSpan.FromMinutes(30).TotalMilliseconds))
+            {
+                MessageBox.Show("Installation timed out.", "STI eLMS");
+                try
+                {
+                    process.Kill();
+                }
+                catch (Exception)
+                {
+                    // Best effort: the timeout report matters more.
+                }
+                return 1;
+            }
             return process.ExitCode;
         }
         catch (Exception e)

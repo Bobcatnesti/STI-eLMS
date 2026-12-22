@@ -88,66 +88,75 @@ internal sealed class OfflineStore
         {
             return;
         }
-        // Parse the index without holding _lock: a cold, multi-MB index must
-        // not stall UI-thread cache lookups behind the file read. The parsed
-        // entries are swapped in under the lock afterwards.
-        var loaded = new Dictionary<string, OfflineEntry>();
-        if (File.Exists(_indexPath))
-        {
-            try
-            {
-                foreach (string line in File.ReadLines(_indexPath))
-                {
-                    string[] parts = line.Split('\t');
-                    // A corrupt or hostile index line must never point the
-                    // store at a file outside its own directory.
-                    if (parts.Length < 5 || !TryResolveFile(parts[1], out _))
-                    {
-                        continue;
-                    }
-                    try
-                    {
-                        var entry = new OfflineEntry
-                        {
-                            File = parts[1],
-                            Mime = parts[2],
-                            Time = long.Parse(parts[3]),
-                            Size = long.Parse(parts[4]),
-                            KeepClass = parts.Length > 5 ? int.Parse(parts[5]) : 0
-                        };
-                        loaded[parts[0]] = entry;
-                    }
-                    catch (FormatException)
-                    {
-                    }
-                    catch (OverflowException)
-                    {
-                    }
-                }
-            }
-            catch (IOException)
-            {
-                // A failed read is retried by the next store call.
-                return;
-            }
-        }
-        lock (_lock)
+        // Parse the index under _ioLock: File.ReadLines holds the file with
+        // FileShare.Read, so a concurrent AppendIndex (which requests write
+        // access) would fail with an IOException and drop the page. UI
+        // readers only take _lock, so they stay unblocked; this slow path runs
+        // once, from the startup warm-up or the first store call.
+        lock (_ioLock)
         {
             if (_loaded)
             {
                 return;
             }
-            foreach (KeyValuePair<string, OfflineEntry> item in loaded)
+            var loaded = new Dictionary<string, OfflineEntry>();
+            if (File.Exists(_indexPath))
             {
-                if (_index.TryGetValue(item.Key, out OfflineEntry? old))
+                try
                 {
-                    _totalSize -= old.Size;
+                    foreach (string line in File.ReadLines(_indexPath))
+                    {
+                        string[] parts = line.Split('\t');
+                        // A corrupt or hostile index line must never point the
+                        // store at a file outside its own directory.
+                        if (parts.Length < 5 || !TryResolveFile(parts[1], out _))
+                        {
+                            continue;
+                        }
+                        try
+                        {
+                            var entry = new OfflineEntry
+                            {
+                                File = parts[1],
+                                Mime = parts[2],
+                                Time = long.Parse(parts[3]),
+                                Size = long.Parse(parts[4]),
+                                KeepClass = parts.Length > 5 ? int.Parse(parts[5]) : 0
+                            };
+                            loaded[parts[0]] = entry;
+                        }
+                        catch (FormatException)
+                        {
+                        }
+                        catch (OverflowException)
+                        {
+                        }
+                    }
                 }
-                _index[item.Key] = item.Value;
-                _totalSize += item.Value.Size;
+                catch (IOException)
+                {
+                    // A failed read is retried by the next store call.
+                    return;
+                }
             }
-            // Only flag a complete load: a failed read is retried next time.
-            _loaded = true;
+            lock (_lock)
+            {
+                if (_loaded)
+                {
+                    return;
+                }
+                foreach (KeyValuePair<string, OfflineEntry> item in loaded)
+                {
+                    if (_index.TryGetValue(item.Key, out OfflineEntry? old))
+                    {
+                        _totalSize -= old.Size;
+                    }
+                    _index[item.Key] = item.Value;
+                    _totalSize += item.Value.Size;
+                }
+                // Only flag a complete load: a failed read is retried next time.
+                _loaded = true;
+            }
         }
     }
 

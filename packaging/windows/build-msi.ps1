@@ -25,6 +25,10 @@ $ErrorActionPreference = "Stop"
 if ($Version -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,5}$') {
     throw "Version '$Version' is not a valid MSI ProductVersion (expected major.minor.build, e.g. 0.1.42)."
 }
+$versionParts = $Version.Split('.')
+if ([int]$versionParts[0] -gt 255 -or [int]$versionParts[1] -gt 255 -or [int]$versionParts[2] -gt 65535) {
+    throw "Version '$Version' is out of MSI range (major <= 255, minor <= 255, build <= 65535)."
+}
 
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 # Prefer the user-local SDK; CI runners have dotnet on PATH instead.
@@ -68,6 +72,26 @@ finally
 }
 if ($LASTEXITCODE -ne 0) {
     throw "wix build failed with exit code $LASTEXITCODE"
+}
+
+# The setup exe embeds the MSI from a fixed path: assert that the MSI really
+# carries the requested ProductVersion before it is packaged, so a stale or
+# mis-passed version can never ship silently.
+function Get-MsiProductVersion([string]$Path) {
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $database = $installer.OpenDatabase($Path, 0)
+    $view = $database.OpenView("SELECT ``Value`` FROM ``Property`` WHERE ``Property``='ProductVersion'")
+    $view.Execute()
+    $record = $view.Fetch()
+    if (-not $record) {
+        throw "ProductVersion not found in $Path"
+    }
+    return $record.StringData(1)
+}
+
+$builtVersion = Get-MsiProductVersion $msi
+if ($builtVersion -ne $Version) {
+    throw "MSI ProductVersion is '$builtVersion', expected '$Version'"
 }
 
 # The setup exe embeds the MSI from a fixed path, so the version only

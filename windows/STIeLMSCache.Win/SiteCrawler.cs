@@ -73,6 +73,7 @@ internal sealed class SiteCrawler
     private const int MaxPages = 20000;
     private const int MaxSeen = 100000;
     private const long LargeFileBytes = 10L * 1024 * 1024;
+    private const int MaxRedirects = 10;
 
     private static readonly Regex LinkPattern = new(
         "(?:href|src|action|data-src)\\s*=\\s*[\"']([^\"'#][^\"']*)[\"']",
@@ -88,7 +89,12 @@ internal sealed class SiteCrawler
     private static readonly HttpClient Http = new(new HttpClientHandler
     {
         AutomaticDecompression = DecompressionMethods.All,
-        AllowAutoRedirect = true,
+        // Redirects are followed by hand in FetchAsync: the automatic
+        // follower re-sends the Cookie header to the redirect target, even
+        // when that is another host. The session must only ever go to
+        // sti.edu over https, so each hop is checked before the cookie is
+        // attached.
+        AllowAutoRedirect = false,
         UseCookies = false
     });
 
@@ -393,63 +399,106 @@ internal sealed class SiteCrawler
     private async Task<FetchResult> FetchAsync(string url, CancellationToken token)
     {
         var result = new FetchResult();
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        request.Headers.TryAddWithoutValidation("User-Agent", _userAgent);
-        string? cookie = _cookieProvider(url);
-        if (!string.IsNullOrEmpty(cookie))
+        string current = url;
+        int redirects = 0;
+        while (true)
         {
-            request.Headers.TryAddWithoutValidation("Cookie", cookie);
-        }
+            using var request = new HttpRequestMessage(HttpMethod.Get, current);
+            request.Headers.TryAddWithoutValidation("User-Agent", _userAgent);
+            // Re-evaluated on every hop: the provider only hands the session
+            // cookie to sti.edu over https, so a redirect to another host (or
+            // to http) never carries it.
+            string? cookie = _cookieProvider(current);
+            if (!string.IsNullOrEmpty(cookie))
+            {
+                request.Headers.TryAddWithoutValidation("Cookie", cookie);
+            }
 
-        using HttpResponseMessage response = await Http.SendAsync(
-            request, HttpCompletionOption.ResponseHeadersRead, token);
-        int code = (int)response.StatusCode;
-        string finalUrl = response.RequestMessage?.RequestUri?.ToString() ?? url;
-        if (finalUrl.Contains("login.microsoftonline") || finalUrl.Contains("/log_in"))
-        {
-            DebugLog.W($"session expired at {finalUrl}");
-            result.StopReason = "Session expired - log in again";
+            using HttpResponseMessage response = await Http.SendAsync(
+                request, HttpCompletionOption.ResponseHeadersRead, token);
+            int code = (int)response.StatusCode;
+
+            if (code is 301 or 302 or 303 or 307 or 308)
+            {
+                Uri? location = response.Headers.Location;
+                if (location == null)
+                {
+                    DebugLog.D($"redirect without location {current}");
+                    return result;
+                }
+                if (++redirects > MaxRedirects)
+                {
+                    DebugLog.W($"too many redirects, giving up at {current}");
+                    return result;
+                }
+                Uri next = location.IsAbsoluteUri
+                    ? location
+                    : new Uri(new Uri(current), location);
+                if (next.Scheme != Uri.UriSchemeHttp && next.Scheme != Uri.UriSchemeHttps)
+                {
+                    DebugLog.D($"redirect to unsupported scheme {next}");
+                    return result;
+                }
+                string nextUrl = next.ToString();
+                // Don't fetch the login page itself: reaching it means the
+                // session is gone.
+                if (nextUrl.Contains("login.microsoftonline") || nextUrl.Contains("/log_in"))
+                {
+                    DebugLog.W($"session expired at {nextUrl}");
+                    result.StopReason = "Session expired - log in again";
+                    return result;
+                }
+                DebugLog.D($"redirect {code} {current} -> {nextUrl}");
+                current = nextUrl;
+                continue;
+            }
+
+            if (current.Contains("login.microsoftonline") || current.Contains("/log_in"))
+            {
+                DebugLog.W($"session expired at {current}");
+                result.StopReason = "Session expired - log in again";
+                return result;
+            }
+            if (code == 429 || code == 503)
+            {
+                DebugLog.W($"rate limited ({code}) {current}");
+                result.RateLimited = true;
+                return result;
+            }
+            if (code != 200)
+            {
+                DebugLog.D($"{code} {current}");
+                return result;
+            }
+            string mime = response.Content.Headers.ContentType?.MediaType?.ToLowerInvariant() ?? "";
+            if (mime.Length == 0)
+            {
+                mime = GuessMime(url);
+            }
+            if (!ShouldCache(url, mime))
+            {
+                DebugLog.D($"skip type {mime} {url}");
+                return result;
+            }
+            // Check the advertised size before downloading: a large video with
+            // "large files" off should not be buffered into memory first.
+            long? contentLength = response.Content.Headers.ContentLength;
+            if (!_config.LargeFiles && contentLength > LargeFileBytes)
+            {
+                DebugLog.D($"skip large ({contentLength}B) {url}");
+                return result;
+            }
+            byte[] data = await response.Content.ReadAsByteArrayAsync(token);
+            if (!_config.LargeFiles && data.Length > LargeFileBytes)
+            {
+                DebugLog.D($"skip large ({data.Length}B) {url}");
+                return result;
+            }
+            result.Data = data;
+            result.Mime = mime;
+            DebugLog.D($"200 {mime} {data.Length}B {url}");
             return result;
         }
-        if (code == 429 || code == 503)
-        {
-            DebugLog.W($"rate limited ({code}) {url}");
-            result.RateLimited = true;
-            return result;
-        }
-        if (code != 200)
-        {
-            DebugLog.D($"{code} {url}");
-            return result;
-        }
-        string mime = response.Content.Headers.ContentType?.MediaType?.ToLowerInvariant() ?? "";
-        if (mime.Length == 0)
-        {
-            mime = GuessMime(url);
-        }
-        if (!ShouldCache(url, mime))
-        {
-            DebugLog.D($"skip type {mime} {url}");
-            return result;
-        }
-        // Check the advertised size before downloading: a large video with
-        // "large files" off should not be buffered into memory first.
-        long? contentLength = response.Content.Headers.ContentLength;
-        if (!_config.LargeFiles && contentLength > LargeFileBytes)
-        {
-            DebugLog.D($"skip large ({contentLength}B) {url}");
-            return result;
-        }
-        byte[] data = await response.Content.ReadAsByteArrayAsync(token);
-        if (!_config.LargeFiles && data.Length > LargeFileBytes)
-        {
-            DebugLog.D($"skip large ({data.Length}B) {url}");
-            return result;
-        }
-        result.Data = data;
-        result.Mime = mime;
-        DebugLog.D($"200 {mime} {data.Length}B {url}");
-        return result;
     }
 
     private bool ShouldCache(string url, string mime)

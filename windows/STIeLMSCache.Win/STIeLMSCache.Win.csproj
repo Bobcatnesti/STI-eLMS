@@ -23,6 +23,10 @@
          for plain and RID publishes and packages.lock.json stays stable. -->
     <PublishSingleFile>true</PublishSingleFile>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <!-- Explicitly framework-dependent: with a RuntimeIdentifier present the
+         SDK would otherwise infer self-contained on a plain `dotnet publish`,
+         which is not what the MSI payload is. -->
+    <SelfContained>false</SelfContained>
   </PropertyGroup>
 
   <ItemGroup>

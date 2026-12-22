@@ -88,7 +88,16 @@ public class MainActivity extends Activity {
         DebugLog.setEnabled(prefs.getBoolean("debug_log", false));
         offlineStore = OfflineStore.getInstance(this);
         // Parse the offline index off the main thread so the first request never janks.
-        new Thread(() -> offlineStore.count(), "store-preload").start();
+        // Capture the store in a local (not the activity) and swallow failures:
+        // this is a warm-up, and an uncaught exception would kill the process.
+        final OfflineStore store = offlineStore;
+        new Thread(() -> {
+            try {
+                store.count();
+            } catch (Exception e) {
+                DebugLog.w("store preload failed: " + e);
+            }
+        }, "store-preload").start();
 
         FrameLayout root = new FrameLayout(this);
 
@@ -799,7 +808,8 @@ public class MainActivity extends Activity {
                 prefs.edit().putBoolean(key, value).apply();
                 item.setChecked(value);
                 // Prune on a worker: it scans the whole queue under the crawler lock.
-                new Thread(CrawlService::pruneQueue, "queue-prune").start();                Toast.makeText(this, item.getTitle() + (value ? ": cached" : ": skipped"),
+                new Thread(CrawlService::pruneQueue, "queue-prune").start();
+                Toast.makeText(this, item.getTitle() + (value ? ": cached" : ": skipped"),
                         Toast.LENGTH_SHORT).show();
                 return true;
             }

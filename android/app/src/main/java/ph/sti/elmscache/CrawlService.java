@@ -27,7 +27,9 @@ public class CrawlService extends Service {
     private static final String EXTRA_URL = "url";
     private static final String EXTRA_REQUIRE_WIFI = "require_wifi";
 
-    private static SiteCrawler crawler;
+    // Volatile: the menu and the queue-prune thread read it while the service's
+    // main thread assigns it.
+    private static volatile SiteCrawler crawler;
 
     private NotificationManager notificationManager;
     private SharedPreferences prefs;

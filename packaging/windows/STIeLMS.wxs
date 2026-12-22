@@ -22,34 +22,56 @@
            Scope="perMachine"
            Compressed="yes">
 
-    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <!--
       Prerequisites. The app is framework-dependent (net8.0-windows), so the
       .NET 8 Desktop Runtime must be installed before the MSI is applied.
-      The x64 shared framework list is written by the .NET installer under
-      HKLM (machine-wide) or HKCU (per-user installs) - both are searched.
+
+      The .NET installer is 32-bit even on x64 Windows, so its HKLM keys live
+      in the 32-bit registry view (WOW6432Node) and the sharedfx key contains
+      version-named values, not a "Version" value: a Bitness="always64" search
+      for Name="Version" could never succeed. Search the runtime directory the
+      host actually uses instead (machine-wide), plus the HKCU InstallLocation
+      for per-user installs. The `Installed` term keeps repair and uninstall
+      working even when the runtime check fails.
+
       WebView2 is also required, but it ships with Windows 10/11 and can be
       installed afterwards, so it is only mentioned in the message.
     -->
     <Property Id="DOTNET8DESKTOP">
-      <RegistrySearch Id="DotNet8DesktopSearch"
+      <DirectorySearch Id="DotNet8DesktopDir"
+                       Path="[ProgramFiles64Folder]dotnet\shared\Microsoft.WindowsDesktop.App" />
+    </Property>
+    <!--
+      Same runtime directory, but found through the registry for non-default
+      install paths. Bitness="always32" is deliberate: the .NET installer is
+      32-bit, so on x64 Windows its HKLM keys live under WOW6432Node.
+    -->
+    <Property Id="DOTNET8DESKTOP_REG">
+      <RegistrySearch Id="DotNet8DesktopRegSearch"
                       Root="HKLM"
-                      Key="SOFTWARE\dotnet\Setup\InstalledVersions\x64\sharedfx\Microsoft.WindowsDesktop.App"
-                      Name="Version"
-                      Type="raw"
-                      Bitness="always64" />
+                      Key="SOFTWARE\dotnet\Setup\InstalledVersions\x64"
+                      Name="InstallLocation"
+                      Type="directory"
+                      Bitness="always32">
+        <DirectorySearch Id="DotNet8DesktopRegDir"
+                         Path="shared\Microsoft.WindowsDesktop.App" />
+      </RegistrySearch>
     </Property>
     <Property Id="DOTNET8DESKTOP_USER">
       <RegistrySearch Id="DotNet8DesktopUserSearch"
                       Root="HKCU"
-                      Key="SOFTWARE\dotnet\Setup\InstalledVersions\x64\sharedfx\Microsoft.WindowsDesktop.App"
-                      Name="Version"
-                      Type="raw"
-                      Bitness="always64" />
+                      Key="SOFTWARE\dotnet\Setup\InstalledVersions\x64"
+                      Name="InstallLocation"
+                      Type="directory">
+        <DirectorySearch Id="DotNet8DesktopUserDir"
+                         Path="shared\Microsoft.WindowsDesktop.App" />
+      </RegistrySearch>
     </Property>
-    <Launch Condition="DOTNET8DESKTOP OR DOTNET8DESKTOP_USER"
+    <Launch Condition="Installed OR DOTNET8DESKTOP OR DOTNET8DESKTOP_REG OR DOTNET8DESKTOP_USER"
            Message="STI eLMS requires the .NET 8 Desktop Runtime (x64) and the Microsoft Edge WebView2 Runtime. Install the .NET 8 Desktop Runtime from https://dotnet.microsoft.com/download/dotnet/8.0 (WebView2: https://developer.microsoft.com/microsoft-edge/webview2/) and run setup again." />
 
     <!-- App icon shown in Apps &amp; features. -->

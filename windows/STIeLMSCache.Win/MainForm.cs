@@ -362,12 +362,14 @@ public sealed class MainForm : Form
                         return;
                     }
                     // A newer crawl may have replaced this crawler while the
-                    // event was queued: it must not reset the new title or
-                    // report the old crawl's result.
-                    if (!ReferenceEquals(_crawler, crawler))
+                    // event was queued, or may be starting right now (the new
+                    // crawler is only assigned after its awaits): it must not
+                    // reset the new title or report the old crawl's result.
+                    if (_crawlStarting || !ReferenceEquals(_crawler, crawler))
                     {
                         return;
                     }
+                    _crawler = null;
                     Text = "STI eLMS";
                     MessageBox.Show(this, $"{reason} - {cached} pages cached", "STI eLMS",
                         MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -406,10 +408,15 @@ public sealed class MainForm : Form
         _cookieHeader = string.Join("; ", cookies.Select(c => c.Name + "=" + c.Value));
     }
 
-    /// <summary>sti.edu or a subdomain - the only hosts session cookies go to.</summary>
+    /// <summary>sti.edu or a subdomain, over https - the only place session cookies go.</summary>
     private static bool IsStiCookieHost(string? url)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri))
+        {
+            return false;
+        }
+        // Never hand the session to a plain-http hop, even on an STI host.
+        if (uri.Scheme != Uri.UriSchemeHttps)
         {
             return false;
         }
