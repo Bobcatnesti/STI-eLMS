@@ -656,7 +656,7 @@ extension WebController: WKNavigationDelegate {
             Task { @MainActor in
                 if let preview = preview {
                     DebugLog.d("offline fallback: \(target)")
-                    webView.loadFileURL(preview, allowingReadAccessTo: preview.deletingLastPathComponent())
+                    self.webView.loadFileURL(preview, allowingReadAccessTo: preview.deletingLastPathComponent())
                 } else {
                     self.isOffline = true
                 }

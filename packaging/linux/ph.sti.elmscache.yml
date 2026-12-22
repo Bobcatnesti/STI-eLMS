@@ -32,7 +32,10 @@ modules:
       - make -C linux
       - install -Dm755 linux/sti-elms /app/bin/sti-elms
       - install -Dm644 linux/data/ph.sti.elmscache.desktop /app/share/applications/ph.sti.elmscache.desktop
-      - install -Dm644 linux/data/sti-elms.png /app/share/icons/hicolor/256x256/apps/sti-elms.png
+      # Flatpak only exports icons named after the app id, so install the icon
+      # under that name and point the desktop entry at it.
+      - install -Dm644 linux/data/sti-elms.png /app/share/icons/hicolor/256x256/apps/ph.sti.elmscache.png
+      - sed -i 's/^Icon=sti-elms$/Icon=ph.sti.elmscache/' /app/share/applications/ph.sti.elmscache.desktop
       - install -Dm644 assets/elms-dict.zstd /app/share/sti-elms/elms-dict.zstd
     sources:
       - type: dir
