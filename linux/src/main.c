@@ -90,6 +90,9 @@ typedef struct {
     /* Bumped for every crawl start: callbacks of a previous crawler that is
      * still winding down are dropped instead of overwriting the new status. */
     gint crawl_generation;
+    /* Bumped when the window is destroyed: an in-flight theme probe of the
+     * old WebView must not recolor a later window. */
+    gint theme_generation;
     gint64 last_cookie_us;
 } AppState;
 
@@ -751,6 +754,12 @@ static void on_menu_stop_caching(GtkMenuItem *item, gpointer data) {
     }
 }
 
+static void on_menu_refresh(GtkMenuItem *item, gpointer data) {
+    if (app.web_view != NULL) {
+        webkit_web_view_reload(app.web_view);
+    }
+}
+
 /* ------------------------------------------------------------ check items */
 
 static void on_menu_cache_first(GtkCheckMenuItem *item, gpointer data) {
@@ -1069,6 +1078,8 @@ static GtkWidget *add_check_item(GtkWidget *menu, const gchar *label,
 static void build_menu(void) {
     app.menu = gtk_menu_new();
 
+    add_menu_item(app.menu, "Refresh", G_CALLBACK(on_menu_refresh));
+    gtk_menu_shell_append(GTK_MENU_SHELL(app.menu), gtk_separator_menu_item_new());
     add_menu_item(app.menu, "Cache site", G_CALLBACK(on_menu_cache_site));
     app.stop_item = add_menu_item(app.menu, "Stop caching",
                                   G_CALLBACK(on_menu_stop_caching));
@@ -1319,16 +1330,56 @@ static gboolean on_load_failed(WebKitWebView *view, WebKitLoadEvent load_event,
 
 /* ------------------------------------------------------ page theme follow */
 
-/* eLMS pages come in light and dark variants. After every main-frame load the
- * page background is sampled in the WebView and the GTK chrome follows it:
- * the toolkit dark theme plus explicit toolbar/status colors. The last applied
- * value is cached so an unchanged theme does not touch GTK again. */
+/* eLMS pages come in light and dark variants. The page background is sampled
+ * in the WebView (after every main-frame load and whenever the page reports a
+ * change) and the GTK chrome follows it: the toolkit dark theme plus explicit
+ * toolbar/status colors. The same probe keeps the document scrollbars in the
+ * matching theme (style element 'stielms-scrollbar', identical CSS to the
+ * Windows app) so a theme switch does not leave light scrollbars behind.
+ * The last applied value is cached so an unchanged theme does not touch GTK
+ * again. */
 static const gchar PAGE_THEME_SCRIPT[] =
     "(function(){var el=document.body||document.documentElement;"
+    "if(!el)return 'light';"
     "var c=getComputedStyle(el).backgroundColor;var m=c.match(/\\d+/g);"
-    "if(!m)return 'light';"
-    "var lum=(0.299*m[0]+0.587*m[1]+0.114*m[2])/255;"
-    "return lum<0.5?'dark':'light';})()";
+    "var theme='light';"
+    "if(m){var lum=(0.299*m[0]+0.587*m[1]+0.114*m[2])/255;theme=lum<0.5?'dark':'light';}"
+    "var id='stielms-scrollbar',s=document.getElementById(id);"
+    "if(theme==='dark'){"
+    "if(!s){s=document.createElement('style');s.id=id;"
+    "(document.head||document.documentElement).appendChild(s);}"
+    "var css='::-webkit-scrollbar{width:12px!important;height:12px!important}'"
+    "+'::-webkit-scrollbar-track{background:#0f0f11!important}'"
+    "+'::-webkit-scrollbar-thumb{background:#3c3c42!important;border-radius:6px;"
+    "border:2px solid #0f0f11!important}'"
+    "+'::-webkit-scrollbar-thumb:hover{background:#55555c!important}'"
+    "+'::-webkit-scrollbar-corner{background:#0f0f11!important}';"
+    "if(s.textContent!==css)s.textContent=css;"
+    "}else if(s){s.parentNode.removeChild(s);}"
+    "return theme;})()";
+
+/* Runs in every top-level document at document-start (see on_activate). eLMS
+ * flips its theme with JavaScript (`javascript:void(0)`), so no navigation
+ * fires and the load-finished probe alone would miss it. The observer attaches
+ * to `document` itself because documentElement can still be NULL at
+ * document-start; it debounces 150 ms, computes the same background luminance
+ * and only posts to the native side when the result changed. The host then
+ * runs PAGE_THEME_SCRIPT, so chrome and scrollbar logic stay in one place. */
+static const gchar THEME_WATCH_SCRIPT[] =
+    "(function(){if(window.__stielmsThemeWatch)return;window.__stielmsThemeWatch=true;"
+    "var last=null,pending=false;"
+    "function check(){pending=false;"
+    "var el=document.body||document.documentElement;if(!el)return;"
+    "var m=getComputedStyle(el).backgroundColor.match(/\\d+/g);"
+    "var theme='light';"
+    "if(m){var lum=(0.299*m[0]+0.587*m[1]+0.114*m[2])/255;theme=lum<0.5?'dark':'light';}"
+    "if(theme===last)return;last=theme;"
+    "try{window.webkit.messageHandlers.stielmsTheme.postMessage(theme);}catch(e){}}"
+    "function schedule(){if(pending)return;pending=true;setTimeout(check,150);}"
+    "try{new MutationObserver(schedule).observe(document,"
+    "{subtree:true,childList:true,attributes:true,characterData:true});}catch(e){}"
+    "if(document.readyState==='loading'){"
+    "document.addEventListener('DOMContentLoaded',schedule);}else{schedule();}})()";
 
 static void apply_chrome_theme(const gchar *theme) {
     if (app.window == NULL || app.chrome_css == NULL || app.toolbar == NULL) {
@@ -1371,6 +1422,16 @@ static void on_page_theme_evaluated(GObject *source, GAsyncResult *result,
     GError *error = NULL;
     JSCValue *value = webkit_web_view_evaluate_javascript_finish(
         WEBKIT_WEB_VIEW(source), result, &error);
+    if (GPOINTER_TO_INT(user_data) != app.theme_generation) {
+        /* The window was destroyed while the probe was in flight: drop it. */
+        if (value != NULL) {
+            g_object_unref(value);
+        }
+        if (error != NULL) {
+            g_error_free(error);
+        }
+        return;
+    }
     if (error != NULL) {
         debug_log_w("theme check failed: %s", error->message);
         g_error_free(error);
@@ -1387,6 +1448,43 @@ static void on_page_theme_evaluated(GObject *source, GAsyncResult *result,
     if (value != NULL) {
         g_object_unref(value);
     }
+}
+
+/* One probe for both triggers: the load-finished fallback and the page's
+ * theme-change message. The generation is captured so a result that arrives
+ * after the window is gone is dropped in on_page_theme_evaluated. */
+static void probe_page_theme(WebKitWebView *view) {
+    if (view == NULL) {
+        return;
+    }
+    webkit_web_view_evaluate_javascript(view, PAGE_THEME_SCRIPT, -1,
+                                       NULL, NULL, NULL,
+                                       on_page_theme_evaluated,
+                                       GINT_TO_POINTER(app.theme_generation));
+}
+
+/* The injected watcher saw a luminance change: re-probe right away instead of
+ * waiting for the next load. The window may already be gone when a queued
+ * message arrives, so do nothing then (same guard as apply_chrome_theme). */
+static void on_theme_message(WebKitUserContentManager *manager,
+                             WebKitJavascriptResult *js_result, gpointer user_data) {
+    if (app.web_view == NULL || app.window == NULL) {
+        return;
+    }
+    JSCValue *value = webkit_javascript_result_get_js_value(js_result);
+    if (value == NULL || !jsc_value_is_string(value)) {
+        return;
+    }
+    gchar *theme = jsc_value_to_string(value);
+    gboolean known = g_strcmp0(theme, "dark") == 0 || g_strcmp0(theme, "light") == 0;
+    if (known) {
+        debug_log_d("page theme changed: %s", theme);
+    }
+    g_free(theme);
+    if (!known) {
+        return;
+    }
+    probe_page_theme(app.web_view);
 }
 
 static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event,
@@ -1428,10 +1526,10 @@ static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event,
         app.last_cookie_us = now;
         refresh_cookies(HOME_URL);
     }
-    /* Follow the page's own light/dark background on the app chrome. */
-    webkit_web_view_evaluate_javascript(view, PAGE_THEME_SCRIPT, -1,
-                                       NULL, NULL, NULL,
-                                       on_page_theme_evaluated, NULL);
+    /* Follow the page's own light/dark background on the app chrome. The
+     * injected watcher normally reports changes earlier; this stays as the
+     * fallback for documents where no mutation fires. */
+    probe_page_theme(view);
 }
 
 static void on_retry_clicked(GtkButton *button, gpointer user_data) {
@@ -1522,6 +1620,7 @@ static void on_window_destroy(GtkWidget *widget, gpointer data) {
         g_clear_object(&app.chrome_css);
     }
     g_clear_pointer(&app.page_theme, g_free);
+    app.theme_generation++;
     app.menu = NULL;
     app.menu_button = NULL;
     app.stop_item = NULL;
@@ -1608,6 +1707,25 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
     g_signal_connect(app.web_view, "create", G_CALLBACK(on_create), NULL);
     g_signal_connect(app.web_view, "load-failed", G_CALLBACK(on_load_failed), NULL);
     g_signal_connect(app.web_view, "load-changed", G_CALLBACK(on_load_changed), NULL);
+
+    /* Instant theme updates: the page-side watcher (THEME_WATCH_SCRIPT) posts
+     * through window.webkit.messageHandlers.stielmsTheme when the background
+     * luminance changes, even when the switch is pure JavaScript. Connect
+     * before registering: WebKit documents that a handler registered first
+     * could emit messages nobody is listening for yet. */
+    WebKitUserContentManager *content_manager =
+        webkit_web_view_get_user_content_manager(app.web_view);
+    g_signal_connect(content_manager, "script-message-received::stielmsTheme",
+                     G_CALLBACK(on_theme_message), NULL);
+    if (!webkit_user_content_manager_register_script_message_handler(
+            content_manager, "stielmsTheme")) {
+        debug_log_w("theme message handler registration failed");
+    }
+    WebKitUserScript *theme_watch = webkit_user_script_new(THEME_WATCH_SCRIPT,
+        WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+    webkit_user_content_manager_add_script(content_manager, theme_watch);
+    webkit_user_script_unref(theme_watch);
 
     app.window = gtk_application_window_new(gtk_app);
     gtk_window_set_title(GTK_WINDOW(app.window), "STI eLMS");
