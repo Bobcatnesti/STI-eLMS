@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -75,6 +77,7 @@ public sealed class MainForm : Form
     private const uint MfSeparator = 0x800;
     private const uint MfChecked = 0x8;
     private const uint MfUnchecked = 0x0;
+    private const uint MfByCommand = 0x0;
     private const uint MfByPosition = 0x400;
     private const int WmNcDestroy = 0x82;
     private const int WmSysCommand = 0x112;
@@ -99,6 +102,10 @@ public sealed class MainForm : Form
     [System.Runtime.InteropServices.DllImport("user32.dll",
         CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
     private static extern bool AppendMenu(IntPtr menu, uint flags, IntPtr id, string text);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll",
+        CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern bool ModifyMenu(IntPtr menu, uint position, uint flags, IntPtr id, string text);
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern IntPtr CreatePopupMenu();
@@ -221,8 +228,20 @@ public sealed class MainForm : Form
             && command < SysCacheItemBase + CacheItems.Length * 16
             && (command - SysCacheItemBase) % 16 == 0)
         {
-            string key = CacheItems[(command - SysCacheItemBase) / 16].Key;
-            AppSettings.SetBool(key, !AppSettings.GetBool(key, SiteCrawler.Config.DefaultFor(key)));
+            int i = (command - SysCacheItemBase) / 16;
+            string key = CacheItems[i].Key;
+            string label = CacheItems[i].Label;
+            bool value = !AppSettings.GetBool(key, SiteCrawler.Config.DefaultFor(key));
+            AppSettings.SetBool(key, value);
+            if (!value)
+            {
+                // Unchecked: offer to prune what this type already stored.
+                long stored = StoredBytes(key);
+                if (stored > 0 && ConfirmDeleteCached(label, stored))
+                {
+                    DeleteCached(key);
+                }
+            }
             return true;
         }
         return false;
@@ -243,13 +262,216 @@ public sealed class MainForm : Form
         }
         if (menu == _sysCacheSubMenu || menu == IntPtr.Zero)
         {
+            // Stored bytes per type, summed here because the menu is about to
+            // be shown - never on a timer.
+            Dictionary<string, long> usage = CategoryUsage();
             for (int i = 0; i < CacheItems.Length; i++)
             {
                 string key = CacheItems[i].Key;
-                SetCheck(_sysCacheSubMenu, SysCacheItemBase + i * 16,
-                    AppSettings.GetBool(key, SiteCrawler.Config.DefaultFor(key)));
+                int id = SysCacheItemBase + i * 16;
+                bool enabled = AppSettings.GetBool(key, SiteCrawler.Config.DefaultFor(key));
+                long bytes = usage.TryGetValue(key, out long stored) ? stored : 0;
+                string label = bytes == 0
+                    ? CacheItems[i].Label
+                    : CacheItems[i].Label + " (" + FormatSize(bytes) + ")";
+                // ModifyMenu replaces the item's flags as well as its text, so
+                // the check mark goes in here rather than through CheckMenuItem.
+                ModifyMenu(_sysCacheSubMenu, (uint)id,
+                    MfString | MfByCommand | (enabled ? MfChecked : MfUnchecked),
+                    (IntPtr)id, label);
             }
         }
+    }
+
+    // ----------------------------------------------------- cache categories
+
+    /// <summary>
+    /// Maps a stored entry to its "What to cache" setting key: page types by
+    /// URL path, assets by mime - the same classification as the Android app.
+    /// </summary>
+    private static string CacheKeyFor(string url, string mime)
+    {
+        string m = (mime ?? "").ToLowerInvariant();
+        if (m.Contains("html") || m.Contains("xml") || m.Contains("json"))
+        {
+            string path = url.ToLowerInvariant();
+            if (Uri.TryCreate(url, UriKind.Absolute, out Uri? uri))
+            {
+                path = uri.AbsolutePath.ToLowerInvariant();
+            }
+            if (path.Contains("/inbox") || path.Contains("/message"))
+            {
+                return "cache_messages";
+            }
+            if (path.Contains("/notification"))
+            {
+                return "cache_notifications";
+            }
+            if (path.Contains("to_do") || path.Contains("todo"))
+            {
+                return "cache_todo";
+            }
+            if (path.Contains("calendar"))
+            {
+                return "cache_calendar";
+            }
+            if (path.Contains("/files/") || path.Contains("/uploads/")
+                || path.Contains("/download") || path.Contains("/documents/"))
+            {
+                return "cache_files";
+            }
+            if (path.Contains("/student_") || path.Contains("/course") || path.Contains("dashboard"))
+            {
+                return "cache_enrolled";
+            }
+            return "cache_other_pages";
+        }
+        if (m.StartsWith("image/"))
+        {
+            return "cache_images";
+        }
+        if (m.Contains("css") || m.Contains("font") || m.Contains("woff"))
+        {
+            return "cache_styles";
+        }
+        if (m.Contains("javascript"))
+        {
+            return "cache_scripts";
+        }
+        if (m.StartsWith("video/"))
+        {
+            return "cache_video";
+        }
+        if (m.StartsWith("audio/"))
+        {
+            return "cache_audio";
+        }
+        if (m.Contains("pdf"))
+        {
+            return "cache_pdf";
+        }
+        return "cache_docs";
+    }
+
+    /// <summary>Stored bytes per cache-type key.</summary>
+    private static Dictionary<string, long> CategoryUsage()
+    {
+        var usage = new Dictionary<string, long>();
+        OfflineStore.Instance.VisitEntries((url, mime, size) =>
+        {
+            string key = CacheKeyFor(url, mime);
+            usage[key] = usage.TryGetValue(key, out long total) ? total + size : size;
+        });
+        return usage;
+    }
+
+    private static long StoredBytes(string key)
+    {
+        long total = 0;
+        OfflineStore.Instance.VisitEntries((url, mime, size) =>
+        {
+            if (key == CacheKeyFor(url, mime))
+            {
+                total += size;
+            }
+        });
+        return total;
+    }
+
+    /// <summary>KB/MB - same format as the Android app.</summary>
+    private static string FormatSize(long bytes)
+    {
+        if (bytes >= 1024L * 1024L)
+        {
+            return (bytes / (1024.0 * 1024.0))
+                .ToString("0.0", CultureInfo.InvariantCulture) + " MB";
+        }
+        return Math.Max(1, bytes / 1024) + " KB";
+    }
+
+    /// <summary>Modal Delete/Keep confirmation before pruning a cache type.</summary>
+    private bool ConfirmDeleteCached(string label, long stored)
+    {
+        using var dialog = new Form
+        {
+            Text = label,
+            Width = 420,
+            Height = 180,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterParent,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            ShowInTaskbar = false
+        };
+        var message = new Label
+        {
+            Text = "Delete the cached " + label + " (" + FormatSize(stored) + ") now?",
+            AutoSize = false,
+            Left = 20,
+            Top = 20,
+            Width = 370,
+            Height = 50
+        };
+        var delete = new Button
+        {
+            Text = "Delete",
+            DialogResult = DialogResult.Yes,
+            Left = 230,
+            Top = 100,
+            Width = 74
+        };
+        var keep = new Button
+        {
+            Text = "Keep",
+            DialogResult = DialogResult.No,
+            Left = 310,
+            Top = 100,
+            Width = 74
+        };
+        dialog.Controls.AddRange(new Control[] { message, delete, keep });
+        dialog.AcceptButton = delete;
+        dialog.CancelButton = keep;
+        return dialog.ShowDialog(this) == DialogResult.Yes;
+    }
+
+    /// <summary>
+    /// Prunes one cache type on a worker (the scan, file deletes and index
+    /// rewrite are disk work) and reports the freed bytes in the title.
+    /// </summary>
+    private void DeleteCached(string key)
+    {
+        System.Threading.Tasks.Task.Run(() =>
+        {
+            long freed;
+            try
+            {
+                freed = OfflineStore.Instance.RemoveMatching(
+                    (url, mime) => key == CacheKeyFor(url, mime));
+            }
+            catch (Exception ex)
+            {
+                DebugLog.E("cache type delete failed: " + ex.Message);
+                return;
+            }
+            if (IsDisposed || !IsHandleCreated)
+            {
+                return;
+            }
+            try
+            {
+                BeginInvoke(() =>
+                {
+                    if (!IsDisposed)
+                    {
+                        ShowStatus("Freed " + FormatSize(freed));
+                    }
+                });
+            }
+            catch (InvalidOperationException)
+            {
+                // The window closed between the check and the post.
+            }
+        });
     }
 
     /// <summary>

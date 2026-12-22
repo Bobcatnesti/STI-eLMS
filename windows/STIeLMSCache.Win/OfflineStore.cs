@@ -35,6 +35,9 @@ internal sealed class OfflineStore
     /// <summary>zstd-compressed with the shared eLMS dictionary.</summary>
     public const int EncZstd = 2;
 
+    /// <summary>Entries older than this are evicted first when space is needed (never deleted on a timer).</summary>
+    public const long TtlMs = 30L * 24 * 60 * 60 * 1000;
+
     /// <summary>Trained dictionary embedded in the assembly and shared by every payload.</summary>
     private const string DictionaryResource = "elms-dict.zstd";
     private const int ZstdLevel = 3;
@@ -477,7 +480,9 @@ internal sealed class OfflineStore
 
     /// <summary>
     /// Drops the lowest-priority entries until the store fits the limit.
-    /// The caller holds _lock; the returned files must be deleted outside it.
+    /// Expired entries (older than <see cref="TtlMs"/>) go first, then the
+    /// lowest keep class, then the oldest. The caller holds _lock; the
+    /// returned files must be deleted outside it.
     /// </summary>
     private List<string> EvictIfNeeded()
     {
@@ -486,8 +491,10 @@ internal sealed class OfflineStore
         {
             return victims;
         }
+        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         foreach (KeyValuePair<string, OfflineEntry> victim in _index
-                     .OrderBy(kv => kv.Value.KeepClass)
+                     .OrderBy(kv => now - kv.Value.Time > TtlMs ? 0 : 1)
+                     .ThenBy(kv => kv.Value.KeepClass)
                      .ThenBy(kv => kv.Value.Time)
                      .ToList())
         {
@@ -602,6 +609,59 @@ internal sealed class OfflineStore
                 CompactIndexLocked();
             }
         }
+    }
+
+    /// <summary>Read-only walk over every stored entry (used for per-category sizes).</summary>
+    public void VisitEntries(Action<string, string, long> visitor)
+    {
+        EnsureLoaded();
+        // Snapshot under the lock, call out outside it: the visitor runs on
+        // the UI thread and must never deadlock against the crawler.
+        List<KeyValuePair<string, OfflineEntry>> snapshot;
+        lock (_lock)
+        {
+            snapshot = _index.ToList();
+        }
+        foreach (KeyValuePair<string, OfflineEntry> item in snapshot)
+        {
+            visitor(item.Key, item.Value.Mime, item.Value.Size);
+        }
+    }
+
+    /// <summary>
+    /// Removes every entry matching the filter, deleting a payload file only
+    /// when no remaining entry references it. @return the bytes freed.
+    /// </summary>
+    public long RemoveMatching(Func<string, string, bool> filter)
+    {
+        EnsureLoaded();
+        long freed = 0;
+        // Same lock order as Put and Clear: _ioLock keeps a concurrent write
+        // from racing the payload deletes and the index rewrite below.
+        lock (_ioLock)
+        {
+            var files = new List<string>();
+            lock (_lock)
+            {
+                foreach (KeyValuePair<string, OfflineEntry> item in _index.ToList())
+                {
+                    if (!filter(item.Key, item.Value.Mime))
+                    {
+                        continue;
+                    }
+                    _index.Remove(item.Key);
+                    _totalSize -= item.Value.Size;
+                    freed += item.Value.Size;
+                    files.Add(item.Value.File);
+                }
+            }
+            if (files.Count > 0)
+            {
+                DeleteUnreferenced(files);
+                CompactIndexLocked();
+            }
+        }
+        return freed;
     }
 
     /// <summary>Lowers the priority of every entry, e.g. when another account logs in.</summary>

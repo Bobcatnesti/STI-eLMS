@@ -48,6 +48,8 @@ internal static class Program
             BinaryStoredRaw();
             OldIndexFormat();
             EvictionKeepsSharedFile();
+            RemoveMatchingPrunesSharedFiles();
+            TtlEvictsExpiredFirst();
             ConcurrentWritersAndReader();
         }
         finally
@@ -223,6 +225,86 @@ internal static class Program
                     $"after filler {i}: shared file exists iff still referenced ({anySharedLeft})");
             }
             Check(!anySharedLeft, "both shared entries eventually evicted");
+        }
+        finally
+        {
+            AppSettings.CacheLimitMb = 500;
+        }
+    }
+
+    private static void RemoveMatchingPrunesSharedFiles()
+    {
+        Console.WriteLine("-- remove matching entries");
+        string dir = NewDir("removematching");
+        var store = new OfflineStore(dir);
+        byte[] shared = Encoding.UTF8.GetBytes(HtmlPage(30 * 1024));
+        byte[] other = Encoding.UTF8.GetBytes(HtmlPage(12 * 1024) + "<!-- other -->");
+        const string urlA = "https://elms.sti.edu/course/a";
+        const string urlB = "https://elms.sti.edu/course/b";
+        const string urlC = "https://elms.sti.edu/files/photo.png";
+        store.Put(urlA, "text/html", shared, 7);
+        store.Put(urlB, "text/html", shared, 7);
+        store.Put(urlC, "image/png", other, 5);
+        string sharedFile = IndexFileOf(dir, urlA);
+        Check(sharedFile == IndexFileOf(dir, urlB), "A and B share one file");
+
+        Check(store.RemoveMatching((url, mime) => url == "https://elms.sti.edu/none") == 0,
+            "no match frees nothing");
+        Check(store.Count == 3, "no match keeps every entry");
+
+        long freed = store.RemoveMatching((url, mime) => url == urlA);
+        Check(freed > 0, $"remove returns the freed bytes ({freed})");
+        Check(store.Count == 2, "one entry removed");
+        Check(!store.Has(urlA), "removed entry is gone");
+        Check(store.Has(urlB), "other entry still served");
+        Check(File.Exists(Path.Combine(dir, sharedFile)),
+            "shared payload kept while B references it");
+
+        freed = store.RemoveMatching((url, mime) => url == urlB);
+        Check(!File.Exists(Path.Combine(dir, sharedFile)),
+            "payload deleted with its last reference");
+        string indexText = File.ReadAllText(Path.Combine(dir, "index.tsv"));
+        Check(!indexText.Contains(urlA) && !indexText.Contains(urlB),
+            "index compacted (removed URLs gone)");
+        Check(indexText.Contains(urlC), "remaining entry kept in the index");
+        Check(store.Bytes == other.Length, "byte total matches the remaining entry");
+    }
+
+    private static void TtlEvictsExpiredFirst()
+    {
+        Console.WriteLine("-- 30-day TTL: expired entries evicted first");
+        AppSettings.CacheLimitMb = 1; // 1 MB
+        try
+        {
+            string dir = NewDir("ttl");
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            long month = 31L * 24 * 60 * 60 * 1000;
+            const string oldUrl = "https://elms.sti.edu/old";
+            const string freshUrl = "https://elms.sti.edu/fresh";
+            byte[] payload = RandomBytes(400 * 1024, seed: 11);
+            string oldFile = new('a', 40);
+            string freshFile = new('b', 40);
+            File.WriteAllBytes(Path.Combine(dir, oldFile), payload);
+            File.WriteAllBytes(Path.Combine(dir, freshFile), payload);
+            // Old entry: expired but highest keep class. Fresh entry: lowest keep class.
+            File.WriteAllText(Path.Combine(dir, "index.tsv"),
+                oldUrl + "\t" + oldFile + "\ttext/html\t" + (now - month) + "\t"
+                + payload.Length + "\t7\t0\n"
+                + freshUrl + "\t" + freshFile + "\ttext/html\t" + now + "\t"
+                + payload.Length + "\t0\t0\n");
+
+            var store = new OfflineStore(dir);
+            Check(store.Count == 2, "both entries loaded");
+            // Nothing is deleted on a timer or while the store fits the limit.
+            store.ApplyLimit();
+            Check(store.Count == 2, "expired entry kept while under the limit");
+
+            // A new put pushes the store over the limit: the expired entry must
+            // go before the fresh one despite its higher keep class.
+            store.Put("https://elms.sti.edu/new", "application/octet-stream",
+                RandomBytes(400 * 1024, seed: 12), 0);
+            Check(!store.Has(oldUrl), "expired entry evicted first despite keep class 7");
+            Check(store.Has(freshUrl), "fresh low-keep entry survives");
         }
         finally
         {
