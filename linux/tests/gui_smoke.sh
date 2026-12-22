@@ -14,13 +14,14 @@ session_err=gui.session.err
 windows=gui.windows
 pidfile=gui.pid
 sidfile=gui.sid
+runner_script=gui-runner.sh
 
 cleanup() {
-    rm -rf "$work" "$out" "$err" "$session_err" "$windows" "$pidfile" "$sidfile"
+    rm -rf "$work" "$out" "$err" "$session_err" "$windows" "$pidfile" "$sidfile" "$runner_script"
 }
 trap cleanup EXIT
 
-rm -rf "$work" "$out" "$err" "$session_err" "$windows" "$pidfile" "$sidfile"
+rm -rf "$work" "$out" "$err" "$session_err" "$windows" "$pidfile" "$sidfile" "$runner_script"
 mkdir -p "$work"
 export HOME=$PWD/$work
 export XDG_DATA_HOME=$HOME/.local/share
@@ -45,11 +46,24 @@ fi
 # GtkApplication probe hangs the same way), so give the app one.
 # The app runs in its own session (setsid): its pid and session id are saved
 # so leftovers can be scoped to the app and its descendants only.
+# The session id is written from *inside* the new session: reading it from the
+# parent right after `&` races with setsid() and can capture the CI runner's
+# own session (which must never be killed).
+cat > "$runner_script" <<'RUNNER'
+#!/bin/bash
+ps -o sid= -p $$ | tr -d "[:space:]" > gui.sid
+exec timeout --signal=TERM --kill-after=3 10 ./sti-elms
+RUNNER
+chmod +x "$runner_script"
+
 if ! dbus-run-session -- xvfb-run -a --server-args="-screen 0 1280x900x24" bash -c '
-    setsid timeout --signal=TERM --kill-after=3 10 ./sti-elms > gui.out 2> gui.err &
+    setsid --wait ./gui-runner.sh > gui.out 2> gui.err &
     runner=$!
     echo "$runner" > gui.pid
-    ps -o sid= -p "$runner" | tr -d " " > gui.sid
+    for _ in $(seq 1 50); do
+        [ -s gui.sid ] && break
+        sleep 0.1
+    done
     sleep 6
     xwininfo -root -tree > gui.windows 2>&1
     wait $runner
@@ -81,6 +95,13 @@ fi
 case "$sid" in
     ''|*[!0-9]*) sid="" ;;
 esac
+# Safety net: never kill the session this test itself runs in (a bad capture
+# would otherwise take down the whole CI runner).
+own_sid=$(ps -o sid= -p $$ | tr -d '[:space:]')
+if [ -n "$sid" ] && [ "$sid" = "$own_sid" ]; then
+    echo "FAIL: captured app session $sid is the test session; refusing to kill it" >&2
+    exit 1
+fi
 session_processes() {
     if [ -z "$sid" ]; then
         return 0
