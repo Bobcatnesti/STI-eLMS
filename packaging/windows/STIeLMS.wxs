@@ -3,10 +3,15 @@
   MSI package for the STI eLMS Windows app.
 
   Requirements: the single-file exe must exist in out\win-single (build-msi.ps1
-  publishes it first). Requires WiX v4+ (v5 recommended), architecture x64.
+  publishes it first). Requires WiX v4+ (v5 recommended).
 
-  The ProductVersion comes from the build script:
-    wix build STIeLMS.wxs -arch x64 -d Version=0.1.42 -o ..\..\out\STIeLMS-0.1.42.msi
+  The ProductVersion and architecture-specific values come from the build script:
+    wix build STIeLMS.wxs -arch x64 -d Version=0.1.42 -d DotnetArch=x64 `
+      -d DotnetBitness=always32 -d ArchLabel=x64 -d ProgramFilesFolder=ProgramFiles64Folder `
+      -o ..\..\out\STIeLMS-0.1.42.msi
+
+  x86 packages must use ProgramFilesFolder (a 32-bit package cannot reference
+  ProgramFiles64Folder); x64 and ARM64 use ProgramFiles64Folder.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
 
@@ -30,12 +35,14 @@
       Prerequisites. The app is framework-dependent (net8.0-windows), so the
       .NET 8 Desktop Runtime must be installed before the MSI is applied.
 
-      The .NET installer is 32-bit even on x64 Windows, so its HKLM keys live
-      in the 32-bit registry view (WOW6432Node) and the sharedfx key contains
-      version-named values, not a "Version" value: a Bitness="always64" search
-      for Name="Version" could never succeed. Search the runtime directory the
-      host actually uses instead (machine-wide), plus the HKCU InstallLocation
-      for per-user installs. The `Installed` term keeps repair and uninstall
+      On x64 the .NET installer is 32-bit even on 64-bit Windows, so its HKLM
+      keys live in the 32-bit registry view (WOW6432Node) and the sharedfx key
+      contains version-named values, not a "Version" value: a Bitness="always64"
+      search for Name="Version" could never succeed. On ARM64 the runtime is
+      native, so its keys live in the 64-bit view. build-msi.ps1 passes the
+      matching registry key and bitness. Search the runtime directory the host
+      actually uses instead (machine-wide), plus the HKCU InstallLocation for
+      per-user installs. The `Installed` term keeps repair and uninstall
       working even when the runtime check fails.
 
       WebView2 is also required, but it ships with Windows 10/11 and can be
@@ -43,20 +50,20 @@
     -->
     <Property Id="DOTNET8DESKTOP">
       <DirectorySearch Id="DotNet8DesktopDir"
-                       Path="[ProgramFiles64Folder]dotnet\shared\Microsoft.WindowsDesktop.App" />
+                       Path="[$(var.ProgramFilesFolder)]dotnet\shared\Microsoft.WindowsDesktop.App" />
     </Property>
     <!--
       Same runtime directory, but found through the registry for non-default
-      install paths. Bitness="always32" is deliberate: the .NET installer is
-      32-bit, so on x64 Windows its HKLM keys live under WOW6432Node.
+      install paths. Bitness is architecture-specific: on x64 the .NET
+      installer is 32-bit (WOW6432Node), on ARM64 it is native.
     -->
     <Property Id="DOTNET8DESKTOP_REG">
       <RegistrySearch Id="DotNet8DesktopRegSearch"
                       Root="HKLM"
-                      Key="SOFTWARE\dotnet\Setup\InstalledVersions\x64"
+                      Key="SOFTWARE\dotnet\Setup\InstalledVersions\$(var.DotnetArch)"
                       Name="InstallLocation"
                       Type="directory"
-                      Bitness="always32">
+                      Bitness="$(var.DotnetBitness)">
         <DirectorySearch Id="DotNet8DesktopRegDir"
                          Path="shared\Microsoft.WindowsDesktop.App" />
       </RegistrySearch>
@@ -64,7 +71,7 @@
     <Property Id="DOTNET8DESKTOP_USER">
       <RegistrySearch Id="DotNet8DesktopUserSearch"
                       Root="HKCU"
-                      Key="SOFTWARE\dotnet\Setup\InstalledVersions\x64"
+                      Key="SOFTWARE\dotnet\Setup\InstalledVersions\$(var.DotnetArch)"
                       Name="InstallLocation"
                       Type="directory">
         <DirectorySearch Id="DotNet8DesktopUserDir"
@@ -72,7 +79,7 @@
       </RegistrySearch>
     </Property>
     <Launch Condition="Installed OR DOTNET8DESKTOP OR DOTNET8DESKTOP_REG OR DOTNET8DESKTOP_USER"
-           Message="STI eLMS requires the .NET 8 Desktop Runtime (x64) and the Microsoft Edge WebView2 Runtime. Install the .NET 8 Desktop Runtime from https://dotnet.microsoft.com/download/dotnet/8.0 (WebView2: https://developer.microsoft.com/microsoft-edge/webview2/) and run setup again." />
+           Message="STI eLMS requires the .NET 8 Desktop Runtime ($(var.ArchLabel)) and the Microsoft Edge WebView2 Runtime. Install the .NET 8 Desktop Runtime from https://dotnet.microsoft.com/download/dotnet/8.0 (WebView2: https://developer.microsoft.com/microsoft-edge/webview2/) and run setup again." />
 
     <!-- App icon shown in Apps &amp; features. -->
     <Icon Id="AppIcon" SourceFile="..\..\windows\STIeLMSCache.Win\app.ico" />
@@ -84,7 +91,7 @@
   </Package>
 
   <Fragment>
-    <StandardDirectory Id="ProgramFiles64Folder">
+    <StandardDirectory Id="$(var.ProgramFilesFolder)">
       <Directory Id="INSTALLFOLDER" Name="STI eLMS" />
     </StandardDirectory>
 

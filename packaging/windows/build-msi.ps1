@@ -1,13 +1,14 @@
-# Publishes the single-file Windows exe and builds the MSI installer.
+# Publishes the single-file Windows exe and builds the MSI + setup exe for one
+# architecture.
 #
 # Usage (from anywhere):
-#   .\packaging\windows\build-msi.ps1 [-Version 0.1.42]
+#   .\packaging\windows\build-msi.ps1 [-Version 0.1.42] [-Arch x64|arm64|x86]
 #
-# Output:
+# Output (x64 keeps the original names, other architectures get a suffix):
 #   out\win-single\STIeLMS.exe
-#   out\STIeLMS-<Version>.msi
-#   out\setup-payload\STIeLMS.msi   (fixed path embedded by the setup exe)
-#   out\STIeLMS-setup.exe
+#   out\STIeLMS-<Version>.msi            / out\STIeLMS-<Version>-<arch>.msi
+#   out\setup-payload\STIeLMS.msi        (fixed path embedded by the setup exe)
+#   out\STIeLMS-setup.exe                / out\STIeLMS-setup-<arch>.exe
 #
 # Requires the .NET 8 SDK (user-local install supported) and the WiX tool:
 #   dotnet tool install --global wix --version 5.0.2
@@ -15,7 +16,11 @@
 param(
     # MSI ProductVersion. CI passes 0.1.<run_number> so every release is
     # newer than the previous one (the MSI refuses downgrades).
-    [string]$Version = "0.1.0"
+    [string]$Version = "0.1.0",
+    # MSI platform. x64 is the historical default; arm64 and x86 produce
+    # packages for those architectures from the same sources.
+    [ValidateSet("x64", "arm64", "x86")]
+    [string]$Arch = "x64"
 )
 
 $ErrorActionPreference = "Stop"
@@ -30,6 +35,15 @@ if ([int]$versionParts[0] -gt 255 -or [int]$versionParts[1] -gt 255 -or [int]$ve
     throw "Version '$Version' is out of MSI range (major <= 255, minor <= 255, build <= 65535)."
 }
 
+# Architecture-specific WiX preprocessor values. On x64/x86 the .NET
+# installer is 32-bit (WOW6432Node); the ARM64 runtime is native. A 32-bit MSI
+# must use ProgramFilesFolder instead of ProgramFiles64Folder.
+switch ($Arch) {
+    "x64"   { $dotnetArch = "x64";   $dotnetBitness = "always32"; $archLabel = "x64";   $programFiles = "ProgramFiles64Folder" }
+    "arm64" { $dotnetArch = "arm64"; $dotnetBitness = "always64"; $archLabel = "ARM64"; $programFiles = "ProgramFiles64Folder" }
+    "x86"   { $dotnetArch = "x86";   $dotnetBitness = "always32"; $archLabel = "x86";   $programFiles = "ProgramFilesFolder" }
+}
+
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 # Prefer the user-local SDK; CI runners have dotnet on PATH instead.
 $dotnet = Join-Path $env:USERPROFILE ".dotnet\dotnet.exe"
@@ -40,9 +54,14 @@ $env:PATH = (Join-Path $env:USERPROFILE ".dotnet\tools") + ";" + $env:PATH
 
 $project = Join-Path $root "windows\STIeLMSCache.Win"
 $publishDir = Join-Path $root "out\win-single"
-$msi = Join-Path $root "out\STIeLMS-$Version.msi"
+$msiName = if ($Arch -eq "x64") { "STIeLMS-$Version.msi" } else { "STIeLMS-$Version-$Arch.msi" }
+$msi = Join-Path $root "out\$msiName"
 $payloadDir = Join-Path $root "out\setup-payload"
 $payloadMsi = Join-Path $payloadDir "STIeLMS.msi"
+$setupOut = Join-Path $root "out\setup-$Arch"
+$setupExeName = if ($Arch -eq "x64") { "STIeLMS-setup.exe" } else { "STIeLMS-setup-$Arch.exe" }
+$exe = Join-Path $root "out\$setupExeName"
+$rid = "win-$Arch"
 
 # The exe cannot be overwritten while it is running.
 $running = Get-Process -Name STIeLMS -ErrorAction SilentlyContinue
@@ -51,20 +70,22 @@ if ($running) {
     $running | Stop-Process -Force
 }
 
-Write-Host "Publishing single-file exe..."
-& $dotnet publish $project -c Release -r win-x64 --self-contained false `
+Write-Host "Publishing single-file $Arch exe..."
+& $dotnet publish $project -c Release -r $rid --self-contained false `
     -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
     -o $publishDir
 if ($LASTEXITCODE -ne 0) {
     throw "dotnet publish failed with exit code $LASTEXITCODE"
 }
 
-Write-Host "Building MSI (version $Version)..."
+Write-Host "Building $Arch MSI (version $Version)..."
 # SourceFile paths in the .wxs are relative to the .wxs location.
 Push-Location $PSScriptRoot
 try
 {
-    & wix build "STIeLMS.wxs" -arch x64 -d "Version=$Version" -o $msi
+    & wix build "STIeLMS.wxs" -arch $Arch -d "Version=$Version" `
+        -d "DotnetArch=$dotnetArch" -d "DotnetBitness=$dotnetBitness" -d "ArchLabel=$archLabel" `
+        -d "ProgramFilesFolder=$programFiles" -o $msi
 }
 finally
 {
@@ -101,10 +122,9 @@ Copy-Item $msi $payloadMsi -Force
 
 Write-Host "MSI written to $msi"
 
-$exe = Join-Path $root "out\STIeLMS-setup.exe"
-Write-Host "Building EXE setup..."
-$setupOut = Join-Path $root "out\setup"
-& $dotnet publish (Join-Path $PSScriptRoot "Setup\Setup.csproj") -c Release -o $setupOut `
+Write-Host "Building $Arch EXE setup..."
+if (Test-Path $setupOut) { Remove-Item -Recurse -Force $setupOut }
+& $dotnet publish (Join-Path $PSScriptRoot "Setup\Setup.csproj") -c Release -r $rid -o $setupOut `
     -p:PublishSingleFile=true -p:SelfContained=false -p:Version=$Version
 if ($LASTEXITCODE -ne 0) {
     throw "setup publish failed with exit code $LASTEXITCODE"
