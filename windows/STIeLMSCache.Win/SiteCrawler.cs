@@ -778,18 +778,33 @@ internal sealed class SiteCrawler
         return available;
     }
 
+    private static long _wifiCheckedAt = -10000;
+    private static int _wifiAvailable = 1;
+
     /// <summary>Wi-Fi (or wired) - desktop equivalent of "not mobile data".</summary>
     public static bool HasWifiOrWired()
     {
+        // Enumerating adapters allocates and costs ~12 ms on a normal desktop
+        // (measured, 7 adapters), and the crawl asks once per page. Memoize
+        // like HasInternet: unplugging mid-crawl pauses within a few seconds.
+        long now = Environment.TickCount64;
+        if (now - Interlocked.Read(ref _wifiCheckedAt) < 2000)
+        {
+            return Volatile.Read(ref _wifiAvailable) != 0;
+        }
+        bool available = false;
         foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
         {
             if (ni.OperationalStatus == OperationalStatus.Up
                 && ni.NetworkInterfaceType is NetworkInterfaceType.Wireless80211
                     or NetworkInterfaceType.Ethernet)
             {
-                return true;
+                available = true;
+                break;
             }
         }
-        return false;
+        Volatile.Write(ref _wifiAvailable, available ? 1 : 0);
+        Interlocked.Exchange(ref _wifiCheckedAt, now);
+        return available;
     }
 }

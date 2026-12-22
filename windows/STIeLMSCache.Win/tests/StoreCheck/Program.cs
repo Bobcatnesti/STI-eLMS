@@ -49,6 +49,8 @@ internal static class Program
             OldIndexFormat();
             EvictionKeepsSharedFile();
             ImmediateEvictionIsNotCounted();
+            DeferredCompactionKeepsIndexBounded();
+            MissingPayloadLineIsDropped();
             CorruptCompressedPayloadIsRefused();
             RemoveMatchingPrunesSharedFiles();
             TtlEvictsExpiredFirst();
@@ -261,6 +263,59 @@ internal static class Program
         {
             AppSettings.CacheLimitMb = 500;
         }
+    }
+
+    private static void DeferredCompactionKeepsIndexBounded()
+    {
+        Console.WriteLine("-- index compaction is amortized, reload stays exact");
+        AppSettings.CacheLimitMb = 1; // 1 MB
+        try
+        {
+            string dir = NewDir("compaction");
+            var store = new OfflineStore(dir);
+            byte[] payload = new byte[4096];
+            // ~256 live entries; 400 puts force several deferred rewrites.
+            for (int i = 0; i < 400; i++)
+            {
+                BitConverter.GetBytes(i).CopyTo(payload, 0);
+                store.Put("https://elms.sti.edu/c/" + i, "application/octet-stream", payload, 1);
+            }
+            int live = store.Count;
+            int lines = File.ReadLines(Path.Combine(dir, "index.tsv")).Count();
+            Check(lines <= live + Math.Max(64, live / 4),
+                $"index lines stay bounded ({lines} lines, {live} live)");
+            Check(lines > live, "stale lines are kept between rewrites (deferred)");
+            var reloaded = new OfflineStore(dir);
+            Check(reloaded.Count == live,
+                $"reload has exactly the live entries ({reloaded.Count} vs {live})");
+            int readable = 0;
+            for (int i = 0; i < 400; i++)
+            {
+                if (reloaded.Read("https://elms.sti.edu/c/" + i) != null)
+                {
+                    readable++;
+                }
+            }
+            Check(readable == live, $"every live entry reads after reload ({readable})");
+        }
+        finally
+        {
+            AppSettings.CacheLimitMb = 500;
+        }
+    }
+
+    private static void MissingPayloadLineIsDropped()
+    {
+        Console.WriteLine("-- index line without payload does not resurrect");
+        string dir = NewDir("missingpayload");
+        const string url = "https://elms.sti.edu/gone";
+        string name = new('c', 40);
+        File.WriteAllText(Path.Combine(dir, "index.tsv"),
+            url + "\t" + name + "\ttext/html\t123\t4096\t1\t0\n");
+        var store = new OfflineStore(dir);
+        Check(store.Count == 0, "entry with a missing payload is dropped on load");
+        Check(store.Read(url) == null, "dropped entry is not served");
+        Check(store.Bytes == 0, "byte total ignores the dropped entry");
     }
 
     private static void CorruptCompressedPayloadIsRefused()
