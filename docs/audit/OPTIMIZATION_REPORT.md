@@ -58,6 +58,30 @@ Measured: 75,976 B binary produced for the .deb test package.
 | Architecture-matrix release notes with installer links | easier downloads |
 | Installer builds (.deb, .msi, .dmg, .ipa) in the pipeline | real distribution instead of zips |
 
+## Dependency evaluation (cycle 2)
+
+The project may use dependencies; each candidate was judged on whether it
+actually lowers system requirements or improves compatibility.
+
+| Platform | Candidate | Verdict |
+| --- | --- | --- |
+| Android | `androidx.webkit` (compat helpers for old WebViews) | Rejected: the WebView is a Play-Store-updated system component, so old devices already get modern Chromium; adds APK size and startup cost for no requirement change. |
+| Android | OkHttp (HTTP/2, connection pool) | Rejected: `HttpURLConnection` already keeps connections alive; +~1 MB APK for a marginal crawl gain. |
+| Android | AndroidX Core/AppCompat | Rejected: the whole UI is one Activity with framework widgets (~66 KB APK today). |
+| Windows | WebView2 Runtime bootstrapper in the setup | Recorded opportunity: would help clean machines, but the runtime is preinstalled on Windows 10/11 and the MSI already checks it. |
+| Windows | Self-contained .NET publish | Rejected for now: +~150 MB to remove a runtime that the MSI verifies and Windows users can install once. |
+| Linux | Anything beyond GTK3/WebKitGTK | Rejected: those are the system libraries any WebKit app already needs. |
+| Apple | Anything beyond system frameworks | Rejected: SwiftUI/WebKit cover the whole app. |
+
+## Late cycle-2 optimizations
+
+- Android: markup/CSS buffering capped at 32 MB even with "Large files"
+  on; queue pruning moved off the UI thread; the offline index is parsed
+  on a preload thread at startup.
+- Windows: index warm-up on a worker, bounded I/O locks (see cycle-2
+  Windows fixes).
+- Linux: payload writes moved outside the store lock (L2-06).
+
 ## Opportunities evaluated but not implemented
 
 - HTTP/2 for the crawler via OkHttp (adds a dependency for marginal gain).
