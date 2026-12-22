@@ -122,7 +122,6 @@ internal sealed class SiteCrawler
     private readonly string _userAgent;
     private readonly Func<string, string?> _cookieProvider;
     private readonly Config _config;
-    private readonly bool _requireWifi;
     private readonly bool _weak;
 
     private readonly object _queueLock = new();
@@ -140,14 +139,13 @@ internal sealed class SiteCrawler
     public event Action<string, int>? Finished;
 
     public SiteCrawler(OfflineStore store, string startUrl, string userAgent,
-        Func<string, string?> cookieProvider, Config config, bool requireWifi)
+        Func<string, string?> cookieProvider, Config config)
     {
         _store = store;
         _startUrl = startUrl;
         _userAgent = userAgent;
         _cookieProvider = cookieProvider;
         _config = config;
-        _requireWifi = requireWifi;
         _weak = Environment.ProcessorCount <= 2;
     }
 
@@ -233,13 +231,16 @@ internal sealed class SiteCrawler
                     WalkCached(item.Url);
                     continue;
                 }
-                if (_requireWifi && !HasWifiOrWired())
+                // Read live, not captured at start: unchecking "Wi-Fi Cache
+                // only" mid-crawl must let a paused crawl continue. The short
+                // delay keeps that responsive without busy-waiting.
+                if (AppSettings.WifiOnly && !HasWifiOrWired())
                 {
                     // Requeue, not Enqueue: the URL is already in _seen, so
                     // Enqueue would silently drop it.
                     Requeue(item.Url);
                     Progress?.Invoke(_cached, QueueSize(), true, "Paused - waiting for Wi-Fi");
-                    await Task.Delay(5000, token);
+                    await Task.Delay(500, token);
                     continue;
                 }
                 if (!HasInternet())

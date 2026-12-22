@@ -48,6 +48,9 @@ public sealed class MainForm : Form
     private bool _crawlStarting;
     private bool _autoCrawlStarted;
     private string _cookieHeader = "";
+    private NotifyIcon? _trayIcon;
+    private ContextMenuStrip? _trayMenu;
+    private bool _exitRequested;
 
     public MainForm()
     {
@@ -94,6 +97,7 @@ public sealed class MainForm : Form
     private const int SysClearCache = 0x3060;
     private const int SysDebugLogging = 0x3070;
     private const int SysDebugLogDialog = 0x3080;
+    private const int SysAutoCrawl = 0x3090;
     private const int SysCacheItemBase = 0x3100;
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -153,6 +157,7 @@ public sealed class MainForm : Form
         AppendMenu(_sysSubMenu, MfSeparator, IntPtr.Zero, "");
         AppendMenu(_sysSubMenu, MfString, (IntPtr)SysCacheFirst, "Cache-first mode");
         AppendMenu(_sysSubMenu, MfString, (IntPtr)SysDataSaver, "Data saver");
+        AppendMenu(_sysSubMenu, MfString, (IntPtr)SysAutoCrawl, "Auto-crawl");
         AppendMenu(_sysSubMenu, MfString, (IntPtr)SysWifiOnly, "Wi-Fi Cache only");
         AppendMenu(_sysSubMenu, MfPopup, _sysCacheSubMenu, "What to cache");
         AppendMenu(_sysSubMenu, MfSeparator, IntPtr.Zero, "");
@@ -207,6 +212,15 @@ public sealed class MainForm : Form
             case SysDataSaver:
                 AppSettings.DataSaver = !AppSettings.DataSaver;
                 return true;
+            case SysAutoCrawl:
+                AppSettings.AutoCrawl = !AppSettings.AutoCrawl;
+                if (AppSettings.AutoCrawl && _crawler?.IsRunning != true)
+                {
+                    // Same as Android: turning it on means "start caching
+                    // now", not "next launch".
+                    StartCrawl();
+                }
+                return true;
             case SysWifiOnly:
                 AppSettings.WifiOnly = !AppSettings.WifiOnly;
                 return true;
@@ -257,6 +271,7 @@ public sealed class MainForm : Form
         {
             SetCheck(_sysSubMenu, SysCacheFirst, AppSettings.CacheFirst);
             SetCheck(_sysSubMenu, SysDataSaver, AppSettings.DataSaver);
+            SetCheck(_sysSubMenu, SysAutoCrawl, AppSettings.AutoCrawl);
             SetCheck(_sysSubMenu, SysWifiOnly, AppSettings.WifiOnly);
             SetCheck(_sysSubMenu, SysDebugLogging, AppSettings.DebugEnabled);
         }
@@ -554,7 +569,7 @@ public sealed class MainForm : Form
                 // Session cookies only go to STI hosts, never to a redirect
                 // target on another domain.
                 url => IsStiCookieHost(url) ? _cookieHeader : null,
-                SiteCrawler.Config.FromSettings(), AppSettings.WifiOnly);
+                SiteCrawler.Config.FromSettings());
             _crawler = crawler;
             crawler.Progress += (cached, queued, paused, note) =>
             {
@@ -577,25 +592,40 @@ public sealed class MainForm : Form
                 {
                     return;
                 }
-                BeginInvoke(() =>
+                try
                 {
-                    if (IsDisposed)
+                    BeginInvoke(() =>
                     {
-                        return;
-                    }
-                    // A newer crawl may have replaced this crawler while the
-                    // event was queued, or may be starting right now (the new
-                    // crawler is only assigned after its awaits): it must not
-                    // reset the new title or report the old crawl's result.
-                    if (_crawlStarting || !ReferenceEquals(_crawler, crawler))
-                    {
-                        return;
-                    }
-                    _crawler = null;
-                    Text = "STI eLMS";
-                    MessageBox.Show(this, $"{reason} - {cached} pages cached", "STI eLMS",
-                        MessageBoxButtons.OK, MessageBoxIcon.Information);
-                });
+                        if (IsDisposed)
+                        {
+                            return;
+                        }
+                        // A newer crawl may have replaced this crawler while the
+                        // event was queued, or may be starting right now (the new
+                        // crawler is only assigned after its awaits): it must not
+                        // reset the new title or report the old crawl's result.
+                        if (_crawlStarting || !ReferenceEquals(_crawler, crawler))
+                        {
+                            return;
+                        }
+                        _crawler = null;
+                        Text = "STI eLMS";
+                        if (!Visible)
+                        {
+                            // The window was closed to the tray while caching:
+                            // with the crawl over, nothing keeps the app alive.
+                            _exitRequested = true;
+                            Close();
+                            return;
+                        }
+                        MessageBox.Show(this, $"{reason} - {cached} pages cached", "STI eLMS",
+                            MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    });
+                }
+                catch (InvalidOperationException)
+                {
+                    // The window closed between the check and the post.
+                }
             };
             crawler.Start();
             ShowStatus("Caching site...");
@@ -997,6 +1027,19 @@ public sealed class MainForm : Form
             Height = 40
         };
         var close = new Button { Text = "Close", DialogResult = DialogResult.Cancel, Width = 90 };
+        var copy = new Button { Text = "Copy", Width = 90 };
+        copy.Click += (_, _) =>
+        {
+            try
+            {
+                Clipboard.SetText(box.Text);
+            }
+            catch (Exception ex)
+            {
+                // Another app can hold the clipboard open; don't crash over it.
+                DebugLog.W("clipboard copy failed: " + ex.Message);
+            }
+        };
         var save = new Button { Text = "Save...", Width = 90 };
         save.Click += (_, _) =>
         {
@@ -1011,6 +1054,7 @@ public sealed class MainForm : Form
             }
         };
         buttons.Controls.Add(close);
+        buttons.Controls.Add(copy);
         buttons.Controls.Add(save);
         dialog.Controls.Add(box);
         dialog.Controls.Add(buttons);
@@ -1132,9 +1176,74 @@ public sealed class MainForm : Form
         }
     }
 
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        // A running crawl keeps the app alive in the tray instead of quitting;
+        // without one, closing the window quits as before.
+        if (e.CloseReason == CloseReason.UserClosing && !_exitRequested
+            && _crawler?.IsRunning == true)
+        {
+            e.Cancel = true;
+            ShowTrayIcon();
+            Hide();
+        }
+        base.OnFormClosing(e);
+    }
+
+    private void ShowTrayIcon()
+    {
+        if (_trayIcon != null)
+        {
+            _trayIcon.Visible = true;
+            return;
+        }
+        _trayMenu = new ContextMenuStrip();
+        _trayMenu.Items.Add("Show window", null, (_, _) => RestoreFromTray());
+        _trayMenu.Items.Add("Stop caching", null, (_, _) => _crawler?.Stop());
+        _trayMenu.Items.Add(new ToolStripSeparator());
+        _trayMenu.Items.Add("Exit", null, (_, _) =>
+        {
+            _exitRequested = true;
+            // After the click handler unwinds: the menu is disposed by exit.
+            BeginInvoke(Close);
+        });
+        _trayIcon = new NotifyIcon
+        {
+            Icon = Icon ?? SystemIcons.Application,
+            Text = "STI eLMS",
+            Visible = true,
+            ContextMenuStrip = _trayMenu
+        };
+        _trayIcon.DoubleClick += (_, _) => RestoreFromTray();
+    }
+
+    private void RestoreFromTray()
+    {
+        Show();
+        if (WindowState == FormWindowState.Minimized)
+        {
+            WindowState = FormWindowState.Normal;
+        }
+        Activate();
+        // Kept allocated (disposed on close) so it can be shown again if the
+        // window is closed to the tray another time.
+        if (_trayIcon != null)
+        {
+            _trayIcon.Visible = false;
+        }
+    }
+
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         _crawler?.Stop();
+        if (_trayIcon != null)
+        {
+            _trayIcon.Visible = false;
+            _trayIcon.Dispose();
+            _trayIcon = null;
+        }
+        _trayMenu?.Dispose();
+        _trayMenu = null;
         RemoveSystemMenuPopups();
         _webView.Dispose();
         base.OnFormClosed(e);
