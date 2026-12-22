@@ -130,10 +130,10 @@ final class OfflineStore {
     // MARK: - Reads
 
     func has(_ url: String) -> Bool {
-        withLock {
-            guard let entry = index[url] else { return false }
-            return FileManager.default.fileExists(atPath: dir.appendingPathComponent(entry.file).path)
-        }
+        // Only the index lookup is guarded: the file check is a syscall and
+        // must not serialize the UI with the crawler's workers.
+        guard let file = withLock({ index[url]?.file }) else { return false }
+        return FileManager.default.fileExists(atPath: dir.appendingPathComponent(file).path)
     }
 
     var count: Int {
@@ -247,10 +247,17 @@ final class OfflineStore {
         // and shared by every URL that returns them.
         let name = Self.sha1(stored)
         return withLock {
-            do {
-                try stored.write(to: dir.appendingPathComponent(name), options: .atomic)
-            } catch {
-                return false
+            // Content-addressed: when another entry already references this
+            // file, the exact same bytes are on disk - rewriting them would
+            // be a full payload write per duplicate (shared CSS, JS, icons).
+            // The existence check heals a file deleted outside the app.
+            let file = dir.appendingPathComponent(name)
+            if fileRefs[name] == nil || !FileManager.default.fileExists(atPath: file.path) {
+                do {
+                    try stored.write(to: file, options: .atomic)
+                } catch {
+                    return false
+                }
             }
             // Reference the new file before releasing the old one:
             // re-putting the same content must not drop the shared file's
@@ -270,7 +277,7 @@ final class OfflineStore {
             )
             index[url] = entry
             totalSize += entry.size
-            let evicted = evictIfNeeded()
+            let evicted = evictIfNeeded(target: evictionTarget)
             // Only index entries that survived eviction: appending a line for
             // an entry evicted in this same call would resurrect a file that
             // no longer exists on the next load (A2-13).
@@ -284,11 +291,21 @@ final class OfflineStore {
         }
     }
 
+    /// Low-water mark for evictions triggered by a put: the store is left
+    /// some slack below the limit, so the next eviction (a full sort plus a
+    /// whole index rewrite) happens after many pages instead of on every put
+    /// once the store is full. Changing the limit still evicts to the exact
+    /// limit.
+    private var evictionTarget: Int64 {
+        let limit = limitBytes
+        return limit - min(limit / 20, 32 * 1024 * 1024)
+    }
+
     /// Evicts expired entries first, then lowest keep-class, then oldest,
-    /// until the store fits the limit. Expiry only reorders eviction:
+    /// until the store fits `target`. Expiry only reorders eviction:
     /// nothing is deleted on a timer.
-    private func evictIfNeeded() -> Bool {
-        if totalSize <= limitBytes { return false }
+    private func evictIfNeeded(target: Int64) -> Bool {
+        if totalSize <= target { return false }
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         let victims = index.sorted { a, b in
             let aExpired = now - a.value.time > Self.ttlMs
@@ -300,7 +317,7 @@ final class OfflineStore {
             return a.value.time < b.value.time
         }
         for (url, entry) in victims {
-            if totalSize <= limitBytes { break }
+            if totalSize <= target { break }
             index.removeValue(forKey: url)
             // The file may still be referenced by another URL with the same
             // stored bytes: only the last reference deletes it.
@@ -336,7 +353,7 @@ final class OfflineStore {
     /// Applies the current `cache_limit_mb` (evicts immediately if needed).
     func applyLimit() {
         withLock {
-            if evictIfNeeded() {
+            if evictIfNeeded(target: limitBytes) {
                 compactIndex()
             }
         }
@@ -372,7 +389,9 @@ final class OfflineStore {
                 freed += entry.size
                 releaseFile(entry.file)
             }
-            if freed > 0 {
+            // Compact even when the freed bytes are zero (empty payloads):
+            // the removed lines would otherwise resurrect on the next load.
+            if !removed.isEmpty {
                 compactIndex()
             }
             return freed

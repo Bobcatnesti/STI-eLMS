@@ -280,7 +280,8 @@ final class WebController: NSObject, ObservableObject {
 
     /// Documents/Downloads, visible in Files (file sharing is enabled in
     /// Info.plist). Existing files are never overwritten: "name (1).ext".
-    private nonisolated static func downloadDestination(_ suggestedFilename: String) -> URL? {
+    private nonisolated static func downloadDestination(_ suggestedFilename: String,
+                                                        for download: WKDownload) -> URL? {
         let manager = FileManager.default
         guard let documents = manager.urls(for: .documentDirectory, in: .userDomainMask).first else {
             return nil
@@ -289,7 +290,7 @@ final class WebController: NSObject, ObservableObject {
         try? manager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: nil)
         var name = (suggestedFilename as NSString).lastPathComponent
         if name.isEmpty { name = "download" }
-        return DownloadDestinations.pick { reserved in
+        return DownloadDestinations.pick(for: download) { reserved in
             var candidate = directory.appendingPathComponent(name)
             let base = candidate.deletingPathExtension().lastPathComponent
             let ext = candidate.pathExtension
@@ -347,8 +348,11 @@ extension WebController: WKNavigationDelegate {
     nonisolated func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
         // Types the web view cannot display (archives, installers, ...)
-        // are downloaded instead of showing a blank page.
-        decisionHandler(navigationResponse.canShowMIMEType ? .allow : .download)
+        // are downloaded instead of showing a blank page - but only when
+        // they are the page itself: a subframe loading such a type must
+        // not start a download.
+        let isDownload = navigationResponse.isForMainFrame && !navigationResponse.canShowMIMEType
+        decisionHandler(isDownload ? .download : .allow)
     }
 
     nonisolated func webView(_ webView: WKWebView, navigationAction: WKNavigationAction,
@@ -456,17 +460,32 @@ extension WebController: WKNavigationDelegate {
 
 /// Picks download destinations. WebKit creates the file only after the
 /// destination callback returns, so two overlapping downloads could
-/// otherwise choose the same name: chosen paths are reserved here.
+/// otherwise choose the same name: chosen paths are reserved until their
+/// download finishes or fails.
 private enum DownloadDestinations {
     private static let lock = NSLock()
     private static var reserved: Set<String> = []
+    /// Reservation per in-flight download, so it can be released instead of
+    /// growing for the whole session.
+    private static var byDownload: [ObjectIdentifier: String] = [:]
 
-    static func pick(_ choose: (Set<String>) -> URL) -> URL {
+    static func pick(for download: WKDownload, _ choose: (Set<String>) -> URL) -> URL {
         lock.lock()
         defer { lock.unlock() }
         let url = choose(reserved)
         reserved.insert(url.path)
+        byDownload[ObjectIdentifier(download)] = url.path
         return url
+    }
+
+    /// Frees the name once WebKit is done with the download: a finished
+    /// file is then found by the fileExists check instead.
+    static func release(for download: WKDownload) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let path = byDownload.removeValue(forKey: ObjectIdentifier(download)) {
+            reserved.remove(path)
+        }
     }
 }
 
@@ -474,7 +493,7 @@ extension WebController: WKDownloadDelegate {
     nonisolated func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
                  suggestedFilename: String,
                  completionHandler: @escaping (URL?) -> Void) {
-        let destination = Self.downloadDestination(suggestedFilename)
+        let destination = Self.downloadDestination(suggestedFilename, for: download)
         let name = destination?.lastPathComponent ?? suggestedFilename
         Task { @MainActor in
             self.showDownloadStatus("Downloading \(name)...", sticky: true)
@@ -483,12 +502,14 @@ extension WebController: WKDownloadDelegate {
     }
 
     nonisolated func downloadDidFinish(_ download: WKDownload) {
+        DownloadDestinations.release(for: download)
         Task { @MainActor in
             self.showDownloadStatus("Download finished", sticky: false)
         }
     }
 
     nonisolated func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        DownloadDestinations.release(for: download)
         Task { @MainActor in
             self.showDownloadStatus("Download failed: \(error.localizedDescription)", sticky: false)
         }

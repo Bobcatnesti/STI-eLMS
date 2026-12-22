@@ -204,13 +204,11 @@ final class AppModel: ObservableObject {
         return usage
     }
 
-    /// Stored bytes for one "What to cache" key.
+    /// Stored bytes for one "What to cache" key. Reuses the memoized scan:
+    /// the menu just computed it, and a second full walk of the index for a
+    /// single key is pure waste (the deletion re-checks the entries anyway).
     func storedBytes(for key: String) -> Int64 {
-        var total: Int64 = 0
-        OfflineStore.shared.visitEntries { url, mime, size in
-            if Settings.cacheKeyFor(url, mime) == key { total += size }
-        }
-        return total
+        storedBytesByKey()[key] ?? 0
     }
 
     /// Applies a new limit to the store immediately (evicts if needed).

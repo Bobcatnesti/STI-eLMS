@@ -302,12 +302,6 @@ final class SiteCrawler {
 
     // MARK: - Categories
 
-    private func category(_ url: String) -> Int {
-        condition.lock()
-        defer { condition.unlock() }
-        return categoryLocked(url)
-    }
-
     private func categoryLocked(_ url: String) -> Int {
         let path = Self.pathOf(url)
         if path.contains("/inbox") || path.contains("/message") { return Self.catMessages }
@@ -415,7 +409,7 @@ final class SiteCrawler {
 
         report(paused: false, note: "")
 
-        let result = fetch(item.url)
+        let result = fetch(item.url, category: item.priority)
         if let reason = result.stopReason {
             condition.lock()
             if stopReason == nil { stopReason = reason }
@@ -499,7 +493,7 @@ final class SiteCrawler {
 
     // MARK: - Fetch
 
-    private func fetch(_ url: String) -> FetchResult {
+    private func fetch(_ url: String, category: Int) -> FetchResult {
         var result = FetchResult()
         guard let requestUrl = URL(string: url) else { return result }
 
@@ -561,11 +555,13 @@ final class SiteCrawler {
         if mime.isEmpty {
             mime = Self.guessMime(url)
         }
-        guard shouldCache(url, mime) else {
+        // One settings snapshot per response instead of two full reads.
+        let config = Config.fromSettings()
+        guard shouldCache(mime, category: category, config: config) else {
             DebugLog.d("skip type \(mime) \(url)")
             return result
         }
-        if !Config.fromSettings().largeFiles && body.count > Self.largeFileBytes {
+        if !config.largeFiles && body.count > Self.largeFileBytes {
             DebugLog.d("skip large (\(body.count)B) \(url)")
             return result
         }
@@ -687,10 +683,8 @@ final class SiteCrawler {
             .lowercased() == "path"
     }
 
-    private func shouldCache(_ url: String, _ mime: String) -> Bool {
-        let config = Config.fromSettings()
+    private func shouldCache(_ mime: String, category: Int, config: Config) -> Bool {
         if mime.contains("html") || mime.contains("xml") || mime.contains("json") {
-            let category = self.category(url)
             if category == Self.catEnrolled { return config.enrolled }
             if category == Self.catFinished { return config.finished }
             if category == Self.catMessages { return config.messages }
