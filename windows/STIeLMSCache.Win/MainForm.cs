@@ -98,6 +98,7 @@ public sealed class MainForm : Form
     private const int SysDebugLogging = 0x3070;
     private const int SysDebugLogDialog = 0x3080;
     private const int SysAutoCrawl = 0x3090;
+    private const int SysRefresh = 0x30A0;
     private const int SysCacheItemBase = 0x3100;
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -152,6 +153,8 @@ public sealed class MainForm : Form
         }
 
         _sysSubMenu = CreatePopupMenu();
+        AppendMenu(_sysSubMenu, MfString, (IntPtr)SysRefresh, "Refresh");
+        AppendMenu(_sysSubMenu, MfSeparator, IntPtr.Zero, "");
         AppendMenu(_sysSubMenu, MfString, (IntPtr)SysCacheSite, "Cache site");
         AppendMenu(_sysSubMenu, MfString, (IntPtr)SysStopCaching, "Stop caching");
         AppendMenu(_sysSubMenu, MfSeparator, IntPtr.Zero, "");
@@ -200,6 +203,9 @@ public sealed class MainForm : Form
     {
         switch (command)
         {
+            case SysRefresh:
+                _webView.CoreWebView2?.Reload();
+                return true;
             case SysCacheSite:
                 StartCrawl();
                 return true;
@@ -368,8 +374,11 @@ public sealed class MainForm : Form
     }
 
     /// <summary>
-    /// Reads the page background's luminance and switches the chrome to it.
-    /// Runs after every completed navigation.
+    /// Reads the page background's luminance, switches the chrome to it and
+    /// keeps the document scrollbars in the matching theme. Runs after every
+    /// completed navigation and on the theme timer. The scrollbar part is
+    /// idempotent (it only touches the style element when it is missing or
+    /// stale), so a new document heals itself on the next tick.
     /// </summary>
     private async System.Threading.Tasks.Task UpdateWindowThemeAsync()
     {
@@ -378,15 +387,29 @@ public sealed class MainForm : Form
         {
             return;
         }
+        const string script =
+            "(function(){"
+            + "var el=document.body||document.documentElement;"
+            + "var c=getComputedStyle(el).backgroundColor;var m=c.match(/\\d+/g);"
+            + "var theme='light';"
+            + "if(m){var lum=(0.299*m[0]+0.587*m[1]+0.114*m[2])/255;theme=lum<0.5?'dark':'light';}"
+            + "var id='stielms-scrollbar',s=document.getElementById(id);"
+            + "if(theme==='dark'){"
+            + "if(!s){s=document.createElement('style');s.id=id;"
+            + "(document.head||document.documentElement).appendChild(s);}"
+            + "var css='::-webkit-scrollbar{width:12px!important;height:12px!important}'"
+            + "+'::-webkit-scrollbar-track{background:#0f0f11!important}'"
+            + "+'::-webkit-scrollbar-thumb{background:#3c3c42!important;border-radius:6px;"
+            + "border:2px solid #0f0f11!important}'"
+            + "+'::-webkit-scrollbar-thumb:hover{background:#55555c!important}'"
+            + "+'::-webkit-scrollbar-corner{background:#0f0f11!important}';"
+            + "if(s.textContent!==css)s.textContent=css;"
+            + "}else if(s){s.parentNode.removeChild(s);}"
+            + "return theme;})()";
         string result;
         try
         {
-            result = await core.ExecuteScriptAsync(
-                "(function(){var el=document.body||document.documentElement;"
-                + "var c=getComputedStyle(el).backgroundColor;var m=c.match(/\\d+/g);"
-                + "if(!m)return 'light';"
-                + "var lum=(0.299*m[0]+0.587*m[1]+0.114*m[2])/255;"
-                + "return lum<0.5?'dark':'light';})()");
+            result = await core.ExecuteScriptAsync(script);
         }
         catch (Exception ex)
         {
@@ -1352,6 +1375,7 @@ public sealed class MainForm : Form
         }
         _trayMenu = new ContextMenuStrip();
         _trayMenu.Items.Add("Show window", null, (_, _) => RestoreFromTray());
+        AddTrayCommand("Refresh", SysRefresh);
         _trayMenu.Items.Add(new ToolStripSeparator());
 
         AddTrayCommand("Cache site", SysCacheSite);
