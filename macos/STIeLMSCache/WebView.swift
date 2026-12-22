@@ -44,9 +44,22 @@ final class WebController: NSObject, ObservableObject {
         configuration.websiteDataStore = .default() // persistent cookies/storage
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         configuration.defaultWebpagePreferences.preferredContentMode = .desktop
+        // eLMS toggles its theme with JavaScript (the toggle is a
+        // javascript:void(0) link), so no navigation fires: a document-start
+        // watcher messages DOM-driven theme changes; the didFinish probe
+        // stays as the fallback.
+        // The user content controller retains the handler; the handler holds
+        // the controller weakly (see ThemeMessageHandler), so no cycle.
+        let themeHandler = ThemeMessageHandler()
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: WebController.themeWatcherScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true))
+        configuration.userContentController.add(themeHandler, name: WebController.themeHandlerName)
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init()
 
+        themeHandler.controller = self
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsMagnification = true
@@ -110,10 +123,53 @@ final class WebController: NSObject, ObservableObject {
 
     // MARK: - Page theme
 
+    /// Message handler the injected theme watcher posts to.
+    nonisolated static let themeHandlerName = "stielmsTheme"
+
+    /// Keeps the document scrollbars in the page theme's colors (the same CSS
+    /// as the Windows app). Expects a `theme` variable in scope. macOS shows
+    /// scrollbars permanently, so it matters there; iOS overlays them, so it
+    /// is harmless.
+    private nonisolated static let scrollbarScript =
+        "var id='stielms-scrollbar',s=document.getElementById(id);"
+        + "if(theme==='dark'){"
+        + "if(!s){s=document.createElement('style');s.id=id;(document.head||document.documentElement).appendChild(s);}"
+        + "var css='::-webkit-scrollbar{width:12px!important;height:12px!important}'"
+        + "+'::-webkit-scrollbar-track{background:#0f0f11!important}'"
+        + "+'::-webkit-scrollbar-thumb{background:#3c3c42!important;border-radius:6px;border:2px solid #0f0f11!important}'"
+        + "+'::-webkit-scrollbar-thumb:hover{background:#55555c!important}'"
+        + "+'::-webkit-scrollbar-corner{background:#0f0f11!important}';"
+        + "if(s.textContent!==css)s.textContent=css;"
+        + "}else if(s){s.parentNode.removeChild(s);}"
+
     /// Background luminance of the loaded page: "dark" or "light". The app
-    /// chrome follows it so the window matches the eLMS page.
-    static let pageThemeScript =
-        "(function(){var el=document.body||document.documentElement;var c=getComputedStyle(el).backgroundColor;var m=c.match(/\\d+/g);if(!m)return 'light';var lum=(0.299*m[0]+0.587*m[1]+0.114*m[2])/255;return lum<0.5?'dark':'light';})()"
+    /// chrome follows it so the window matches the eLMS page. Also keeps the
+    /// scrollbars themed (the didFinish fallback probe).
+    nonisolated static let pageThemeScript =
+        "(function(){var el=document.body||document.documentElement;var c=getComputedStyle(el).backgroundColor;var m=c.match(/\\d+/g);var theme='light';if(m){var lum=(0.299*m[0]+0.587*m[1]+0.114*m[2])/255;theme=lum<0.5?'dark':'light';}"
+        + scrollbarScript
+        + "return theme;})()"
+
+    /// Runs at document start in the main frame. The eLMS theme toggle is a
+    /// javascript:void(0) link, so no navigation fires: a MutationObserver on
+    /// document (documentElement can still be null here) debounces DOM
+    /// changes, recomputes the luminance and messages the host only when the
+    /// result changed.
+    nonisolated static let themeWatcherScript =
+        "(function(){if(window.__stielmsThemeWatch)return;window.__stielmsThemeWatch=true;"
+        + "var last=null,pending=false;"
+        + "function check(){pending=false;"
+        + "var el=document.body||document.documentElement;if(!el)return;"
+        + "var m=getComputedStyle(el).backgroundColor.match(/\\d+/g);"
+        + "var theme='light';"
+        + "if(m){var lum=(0.299*m[0]+0.587*m[1]+0.114*m[2])/255;theme=lum<0.5?'dark':'light';}"
+        + scrollbarScript
+        + "if(theme!==last){last=theme;"
+        + "try{window.webkit.messageHandlers.\(themeHandlerName).postMessage(theme);}catch(e){}}}"
+        + "function schedule(){if(pending)return;pending=true;setTimeout(check,150);}"
+        + "try{new MutationObserver(schedule).observe(document,{subtree:true,childList:true,attributes:true,characterData:true});}catch(e){}"
+        + "if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',schedule);}else{schedule();}"
+        + "})()"
 
     /// Re-evaluates the page theme after a finished main-frame navigation.
     private func updatePageTheme(_ webView: WKWebView) {
@@ -129,7 +185,8 @@ final class WebController: NSObject, ObservableObject {
 
     /// Sets the window appearance to match the page. The last value is cached
     /// so unchanged pages don't touch the UI.
-    private func applyPageTheme(_ theme: String) {
+    /// fileprivate: the message handler proxy in this file calls it too.
+    fileprivate func applyPageTheme(_ theme: String) {
         guard let window = webView.window, theme != lastPageTheme else { return }
         lastPageTheme = theme
         window.appearance = NSAppearance(named: theme == "dark" ? .darkAqua : .aqua)
@@ -346,6 +403,27 @@ final class WebController: NSObject, ObservableObject {
                 index += 1
             }
             return candidate
+        }
+    }
+}
+
+/// Forwards the injected watcher's theme messages to the controller.
+/// WKUserContentController retains its script message handlers strongly, so
+/// this proxy holds the controller weakly - otherwise controller -> webView ->
+/// configuration -> userContentController -> proxy -> controller would leak
+/// the whole web view stack.
+private final class ThemeMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var controller: WebController?
+
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        guard let theme = message.body as? String,
+              theme == "dark" || theme == "light" else { return }
+        let target = controller
+        // The callback is on the main thread but is not main-actor isolated:
+        // hop back before touching the window.
+        Task { @MainActor in
+            target?.applyPageTheme(theme)
         }
     }
 }

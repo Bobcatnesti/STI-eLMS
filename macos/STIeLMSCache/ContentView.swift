@@ -67,6 +67,11 @@ struct ContentView: View {
                     }
                     .keyboardShortcut("h", modifiers: [.command, .shift])
                     .help("Home (Shift-Command-H)")
+                    Button { web.reload() } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .keyboardShortcut("r", modifiers: .command)
+                    .help("Refresh (Command-R)")
                 }
                 .buttonStyle(.borderless)
                 .padding(10)

@@ -38,6 +38,7 @@ struct ContentView: View {
                 CacheMenu(
                     model: model,
                     crawling: crawling,
+                    onReload: { web.reload() },
                     onCacheSite: startCrawl,
                     onStopCaching: {
                         autoCrawlStopped = true
@@ -207,6 +208,7 @@ struct ContentView: View {
 struct CacheMenu: View {
     @ObservedObject var model: AppModel
     let crawling: Bool
+    let onReload: () -> Void
     let onCacheSite: () -> Void
     let onStopCaching: () -> Void
     let onClearCache: () -> Void
@@ -226,6 +228,10 @@ struct CacheMenu: View {
 
     var body: some View {
         Menu {
+            Button(action: onReload) {
+                Label("Refresh", systemImage: "arrow.clockwise")
+            }
+            Divider()
             Button(action: onCacheSite) {
                 Label("Cache site", systemImage: "arrow.down.circle")
             }
