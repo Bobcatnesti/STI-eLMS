@@ -68,9 +68,11 @@ runs the desktop store check; the Apple jobs assert both slices with `lipo`.
   `workflow_dispatch` run can set `allow_partial_release` to publish anyway;
   missing artifacts are then skipped, so check the run before trusting such a
   release.
-- The release body is a download table generated in the workflow; the
-  platform notes at its bottom (Android 5.0+, MSI behavior, unsigned Apple
-  artifacts) are part of the workflow file and must be updated there.
+- The release body is generated in the workflow: the commit list since the
+  previous `v0.1.*` tag, then a download table, then platform notes (Android
+  5.0+, MSI behavior, unsigned Apple artifacts). The table and notes are part
+  of the workflow file and must be updated there. The changelog needs full
+  history, hence `fetch-depth: 0` on the release job's checkout.
 - Apple has no test suite, so only its builds are checked. The Android store
   check runs in CI (`run.ps1` works with PowerShell 7 on Linux). Run anything
   CI skips locally before pushing (see below).

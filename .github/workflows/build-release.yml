@@ -338,6 +338,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          # Full history + tags: the release notes list the commits since the
+          # previous release tag.
+          fetch-depth: 0
       - uses: actions/download-artifact@v8
         continue-on-error: ${{ inputs.allow_partial_release }}
         with:
@@ -402,6 +405,17 @@ jobs:
         run: |
             cat > release-notes.md <<'EOF'
             Automatic build of `${{ github.sha }}` on `${{ github.ref_name }}`.
+
+            EOF
+            prev=$(git tag --sort=-v:refname --list 'v0.1.*' | head -n1)
+            if [ -n "$prev" ]; then
+              echo "## Changes since $prev" >> release-notes.md
+              git log --pretty='- %s (%h)' "$prev..HEAD" >> release-notes.md
+            else
+              echo "## Changes" >> release-notes.md
+              git log --pretty='- %s (%h)' HEAD >> release-notes.md
+            fi
+            cat >> release-notes.md <<'EOF'
 
             | Architecture | Windows | Ubuntu | Flatpak | Android | iOS | macOS |
             | --- | --- | --- | --- | --- | --- | --- |
