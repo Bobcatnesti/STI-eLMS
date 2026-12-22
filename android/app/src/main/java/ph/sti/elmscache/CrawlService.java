@@ -165,9 +165,16 @@ public class CrawlService extends Service {
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
-        if (crawler != null && crawler.isRunning()) {
-            crawler.setMemoryPaused(level >= TRIM_MEMORY_RUNNING_LOW);
+        SiteCrawler current = crawler;
+        if (current == null || !current.isRunning()) {
+            return;
         }
+        // "UI hidden" (leaving the app) is not memory pressure: the whole
+        // point of the foreground service is to keep crawling in background.
+        if (level == TRIM_MEMORY_UI_HIDDEN) {
+            return;
+        }
+        current.setMemoryPaused(level >= TRIM_MEMORY_RUNNING_LOW);
     }
 
     private void ensureChannel() {

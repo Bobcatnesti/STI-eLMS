@@ -45,6 +45,9 @@ public sealed class MainForm : Form
     private readonly Panel _offlinePanel = new() { Dock = DockStyle.Fill, Visible = false };
 
     private CoreWebView2Environment? _environment;
+    private bool _webViewInitializing;
+    private bool _webViewEventsWired;
+    private string? _openInsideUrl;
     private SiteCrawler? _crawler;
     private bool _crawlStarting;
     private bool _autoCrawlStarted;
@@ -882,48 +885,110 @@ public sealed class MainForm : Form
                     // A failed warm-up is retried lazily by the next store call.
                 }
             });
-            await InitializeWebViewAsync();
+            await StartWebViewAsync();
         }
         catch (Exception ex)
         {
-            DebugLog.E("webview init failed: " + ex);
+            // StartWebViewAsync reports browser startup failures itself; this
+            // only catches unexpected errors from the warm-up above.
+            DebugLog.E("startup failed: " + ex);
             MessageBox.Show(this,
-                "STI eLMS could not start the browser:\n\n" + ex.Message,
+                "STI eLMS could not start:\n\n" + ex.Message,
                 "STI eLMS", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    /// <summary>
+    /// Initializes the WebView and guides the user through a failure. Retry
+    /// loops back into initialization, so installing the WebView2 Runtime and
+    /// pressing Retry works without restarting the app.
+    /// </summary>
+    private async System.Threading.Tasks.Task StartWebViewAsync()
+    {
+        while (true)
+        {
+            try
+            {
+                await InitializeWebViewAsync();
+                return;
+            }
+            catch (Exception ex)
+            {
+                DebugLog.E("webview init failed: " + ex);
+                if (ShowWebViewStartupError(ex) != DialogResult.Retry)
+                {
+                    return;
+                }
+            }
         }
     }
 
     private async System.Threading.Tasks.Task InitializeWebViewAsync()
     {
-        // Persistent profile: HTTP cache, cookies and local storage survive restarts.
-        string userDataFolder = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "STI eLMS Cache", "WebView2");
-        Directory.CreateDirectory(userDataFolder);
-
-        // 100 MB disk cache; STIELMS_DEBUG_PORT exposes DevTools for testing.
-        string browserArgs = "--disk-cache-size=104857600";
-        if (Environment.GetEnvironmentVariable("STIELMS_DEBUG_PORT") is { Length: > 0 } debugPort)
+        // A Retry is only shown after an attempt finished, but a double click
+        // must not run two initializations at once (EnsureCoreWebView2Async
+        // rejects concurrent calls).
+        if (_webViewInitializing)
         {
-            browserArgs += $" --remote-debugging-port={debugPort}";
+            return;
         }
-        var options = new CoreWebView2EnvironmentOptions(additionalBrowserArguments: browserArgs);
-        _environment = await CoreWebView2Environment.CreateAsync(null, userDataFolder, options);
-        await _webView.EnsureCoreWebView2Async(_environment);
+        _webViewInitializing = true;
+        try
+        {
+            // Persistent profile: HTTP cache, cookies and local storage survive restarts.
+            string userDataFolder = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "STI eLMS Cache", "WebView2");
+            Directory.CreateDirectory(userDataFolder);
 
-        CoreWebView2 core = _webView.CoreWebView2;
-        CoreWebView2Settings settings = core.Settings;
-        settings.IsStatusBarEnabled = false;
-        settings.IsZoomControlEnabled = true;
-        settings.AreBrowserAcceleratorKeysEnabled = true;
-        settings.IsPasswordAutosaveEnabled = false;
-        settings.IsGeneralAutofillEnabled = false;
+            // 100 MB disk cache; STIELMS_DEBUG_PORT exposes DevTools for testing.
+            string browserArgs = "--disk-cache-size=104857600";
+            if (Environment.GetEnvironmentVariable("STIELMS_DEBUG_PORT") is { Length: > 0 } debugPort)
+            {
+                browserArgs += $" --remote-debugging-port={debugPort}";
+            }
+            var options = new CoreWebView2EnvironmentOptions(additionalBrowserArguments: browserArgs);
+            // Reuse an environment that was already created: a Retry only
+            // repeats what failed (usually the runtime lookup itself).
+            _environment ??= await CoreWebView2Environment.CreateAsync(null, userDataFolder, options);
+            await _webView.EnsureCoreWebView2Async(_environment);
+
+            CoreWebView2 core = _webView.CoreWebView2;
+            CoreWebView2Settings settings = core.Settings;
+            settings.IsStatusBarEnabled = false;
+            settings.IsZoomControlEnabled = true;
+            settings.AreBrowserAcceleratorKeysEnabled = true;
+            settings.IsPasswordAutosaveEnabled = false;
+            settings.IsGeneralAutofillEnabled = false;
 #if DEBUG
-        settings.AreDevToolsEnabled = true;
+            settings.AreDevToolsEnabled = true;
 #else
-        settings.AreDevToolsEnabled = false;
+            settings.AreDevToolsEnabled = false;
 #endif
 
+            WireWebViewEvents(core);
+            await core.AddScriptToExecuteOnDocumentCreatedAsync(ThemeWatcherScript);
+            _themeTimer.Start();
+            core.Navigate(HomeUrl);
+        }
+        finally
+        {
+            _webViewInitializing = false;
+        }
+    }
+
+    /// <summary>
+    /// Subscribes to the WebView events exactly once: a Retry re-runs the
+    /// initialization, and a second subscription would run every handler
+    /// twice. Start() on the theme timer is idempotent, so it stays outside.
+    /// </summary>
+    private void WireWebViewEvents(CoreWebView2 core)
+    {
+        if (_webViewEventsWired)
+        {
+            return;
+        }
+        _webViewEventsWired = true;
         core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
         core.WebResourceRequested += OnWebResourceRequested;
         core.NewWindowRequested += OnNewWindowRequested;
@@ -931,12 +996,110 @@ public sealed class MainForm : Form
         core.NavigationCompleted += OnNavigationCompleted;
         core.ProcessFailed += OnProcessFailed;
         core.WebMessageReceived += OnWebMessageReceived;
-        await core.AddScriptToExecuteOnDocumentCreatedAsync(ThemeWatcherScript);
-
         _themeTimer.Tick += OnThemeTimerTick;
-        _themeTimer.Start();
+    }
 
-        core.Navigate(HomeUrl);
+    // The official overview page, not a direct installer/bootstrapper link:
+    // the app never downloads or runs an installer by itself.
+    private const string WebView2DownloadUrl = "https://developer.microsoft.com/en-us/microsoft-edge/webview2";
+
+    /// <summary>
+    /// Guide shown when the browser engine could not start. Returns Retry
+    /// when the user wants initialization to run again (for example after
+    /// installing the runtime). The app only opens Microsoft's download page;
+    /// it never runs an installer by itself.
+    /// </summary>
+    private DialogResult ShowWebViewStartupError(Exception error)
+    {
+        bool runtimeMissing = IsWebView2RuntimeMissing(error);
+        using var dialog = new Form
+        {
+            Text = "STI eLMS",
+            Width = 560,
+            Height = runtimeMissing ? 300 : 240,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterParent,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            ShowInTaskbar = false
+        };
+        var message = new Label
+        {
+            AutoSize = false,
+            Left = 20,
+            Top = 18,
+            Width = 505,
+            Height = runtimeMissing ? 150 : 100,
+            Text = runtimeMissing
+                ? "STI eLMS could not start its built-in browser: the Microsoft Edge "
+                  + "WebView2 Runtime is not installed.\n\n"
+                  + "It is a free Microsoft component, already included with Windows 10 "
+                  + "and 11. Open the official download page, install it, then click "
+                  + "Retry - the app does not need to restart.\n\n"
+                  + "The app never installs anything by itself."
+                : "STI eLMS could not start the browser:\n\n" + error.Message
+        };
+        var buttons = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            FlowDirection = FlowDirection.RightToLeft,
+            Height = 44
+        };
+        var close = new Button { Text = "Close", DialogResult = DialogResult.Cancel, Width = 80 };
+        var retry = new Button { Text = "Retry", Width = 80 };
+        retry.Click += (_, _) => dialog.DialogResult = DialogResult.Retry;
+        buttons.Controls.Add(close);
+        buttons.Controls.Add(retry);
+        if (runtimeMissing)
+        {
+            var download = new Button { Text = "Download WebView2", Width = 140 };
+            download.Click += (_, _) => OpenWebView2DownloadPage();
+            // Right-to-left flow: added last, so it sits leftmost.
+            buttons.Controls.Add(download);
+        }
+        dialog.Controls.Add(message);
+        dialog.Controls.Add(buttons);
+        dialog.AcceptButton = retry;
+        dialog.CancelButton = close;
+        return dialog.ShowDialog(this);
+    }
+
+    /// <summary>
+    /// True when the failure is (or wraps) WebView2RuntimeNotFoundException:
+    /// the typed signal that the runtime is missing rather than a profile or
+    /// process problem.
+    /// </summary>
+    private static bool IsWebView2RuntimeMissing(Exception error)
+    {
+        if (error is AggregateException aggregate)
+        {
+            return aggregate.InnerExceptions.Any(IsWebView2RuntimeMissing);
+        }
+        if (error is WebView2RuntimeNotFoundException)
+        {
+            return true;
+        }
+        return error.InnerException != null && IsWebView2RuntimeMissing(error.InnerException);
+    }
+
+    /// <summary>
+    /// Opens Microsoft's official WebView2 download page in the default
+    /// browser. Nothing is installed from here.
+    /// </summary>
+    private void OpenWebView2DownloadPage()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(WebView2DownloadUrl) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            DebugLog.W("open WebView2 download page failed: " + ex.Message);
+            MessageBox.Show(this,
+                "Could not open the browser. The WebView2 Runtime can be downloaded from:\n\n"
+                + WebView2DownloadUrl,
+                "STI eLMS", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
     }
 
     /// <summary>Reacts to a crashed/hung WebView2 process.</summary>
@@ -1033,11 +1196,48 @@ public sealed class MainForm : Form
 
     private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
     {
-        if (!IsInternal(e.Uri))
+        if (IsInternal(e.Uri))
         {
-            e.Cancel = true;
-            OpenExternal(e.Uri);
+            return;
         }
+        if (ConsumeOpenInside(e.Uri))
+        {
+            // The user explicitly chose "Open inside the app" for this URL.
+            return;
+        }
+        e.Cancel = true;
+        OpenExternal(e.Uri);
+    }
+
+    /// <summary>
+    /// Loads an external URL in the app's own WebView - only after the user
+    /// chose it in the "could not open" dialog. The one-shot allowance lets
+    /// that exact navigation through OnNavigationStarting instead of
+    /// bouncing it back to OpenExternal.
+    /// </summary>
+    private void NavigateInside(string url)
+    {
+        CoreWebView2? core = _webView.CoreWebView2;
+        if (core == null)
+        {
+            return;
+        }
+        _openInsideUrl = url;
+        core.Navigate(url);
+    }
+
+    /// <summary>Consumes the one-shot in-app allowance set by NavigateInside.</summary>
+    private bool ConsumeOpenInside(string url)
+    {
+        if (_openInsideUrl == null)
+        {
+            return false;
+        }
+        bool match = string.Equals(_openInsideUrl, url, StringComparison.OrdinalIgnoreCase);
+        // One-shot either way: it never becomes a standing exception that
+        // would silently pull later external links into the app.
+        _openInsideUrl = null;
+        return match;
     }
 
     private async void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
@@ -1364,6 +1564,9 @@ public sealed class MainForm : Form
     protected override async void OnResize(EventArgs e)
     {
         base.OnResize(e);
+        // While minimized or hidden the WebView is suspended and probes would
+        // only fail (or wake it); the timer resumes with the window.
+        UpdateThemeTimer();
         if (_webView.CoreWebView2 is null)
         {
             return;
@@ -1394,6 +1597,30 @@ public sealed class MainForm : Form
         catch (Exception ex)
         {
             DebugLog.W("resize handler error: " + ex.Message);
+        }
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        // Hidden in the tray: nothing to poll, and the WebView may be suspended.
+        UpdateThemeTimer();
+    }
+
+    /// <summary>Runs the theme probe only while the window is really on screen.</summary>
+    private void UpdateThemeTimer()
+    {
+        if (IsDisposed)
+        {
+            return;
+        }
+        if (Visible && WindowState != FormWindowState.Minimized)
+        {
+            _themeTimer.Start();
+        }
+        else
+        {
+            _themeTimer.Stop();
         }
     }
 
@@ -1570,7 +1797,7 @@ public sealed class MainForm : Form
     };
 
     /// <summary>Opens a link outside the app, but only for known-safe schemes.</summary>
-    private static void OpenExternal(string url)
+    private void OpenExternal(string url)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri)
             || uri.Scheme is not ("http" or "https" or "mailto"))
@@ -1584,10 +1811,100 @@ public sealed class MainForm : Form
         {
             Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
         }
-        catch
+        catch (Exception ex)
         {
-            MessageBox.Show("No app can open this link.", "STI eLMS",
-                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            // No handler for the scheme: offer to copy the link and, for web
+            // links, a deliberate in-app fallback - never a silent redirect.
+            DebugLog.W("external open failed: " + ex.Message);
+            ShowExternalLinkFailed(uri);
+        }
+    }
+
+    /// <summary>
+    /// "No browser available" fallback for an external link: shows the URL
+    /// with Copy link and, for http/https, Open inside the app. The in-app
+    /// navigation only happens when the user picks that button.
+    /// </summary>
+    private void ShowExternalLinkFailed(Uri uri)
+    {
+        bool webLink = uri.Scheme is "http" or "https";
+        using var dialog = new Form
+        {
+            Text = "STI eLMS",
+            Width = 540,
+            Height = 260,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterParent,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            ShowInTaskbar = false
+        };
+        var message = new Label
+        {
+            AutoSize = false,
+            Left = 20,
+            Top = 18,
+            Width = 485,
+            Height = 36,
+            Text = "No app on this PC can open this link:"
+        };
+        // Read-only text box instead of a label: long URLs wrap and can be
+        // selected/scrolled, and nothing here is ever navigated by itself.
+        var link = new TextBox
+        {
+            ReadOnly = true,
+            Multiline = true,
+            WordWrap = true,
+            ScrollBars = ScrollBars.Vertical,
+            Left = 20,
+            Top = 58,
+            Width = 485,
+            Height = 54,
+            Text = uri.AbsoluteUri
+        };
+        var buttons = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            FlowDirection = FlowDirection.RightToLeft,
+            Height = 44
+        };
+        bool openInsideChosen = false;
+        var close = new Button { Text = "Close", DialogResult = DialogResult.Cancel, Width = 80 };
+        buttons.Controls.Add(close);
+        if (webLink && _webView.CoreWebView2 != null)
+        {
+            var openInside = new Button { Text = "Open inside the app", Width = 140 };
+            openInside.Click += (_, _) =>
+            {
+                openInsideChosen = true;
+                dialog.Close();
+            };
+            buttons.Controls.Add(openInside);
+        }
+        var copy = new Button { Text = "Copy link", Width = 90 };
+        copy.Click += (_, _) =>
+        {
+            try
+            {
+                Clipboard.SetText(uri.AbsoluteUri);
+                copy.Text = "Copied";
+                copy.Enabled = false;
+            }
+            catch (Exception ex)
+            {
+                // Another app can hold the clipboard open; don't crash over it.
+                DebugLog.W("clipboard copy failed: " + ex.Message);
+            }
+        };
+        buttons.Controls.Add(copy);
+        dialog.Controls.Add(message);
+        dialog.Controls.Add(link);
+        dialog.Controls.Add(buttons);
+        dialog.CancelButton = close;
+        dialog.ShowDialog(this);
+        if (openInsideChosen)
+        {
+            NavigateInside(uri.AbsoluteUri);
         }
     }
 }

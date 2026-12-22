@@ -137,6 +137,24 @@ Account-switch cache demotion did not exist on Linux or Apple - being added to L
 
 No High or Medium Apple findings; the cycle-2 fixes verified sound by inspection.
 
+## Loop 4 - optimize-audit round (four platform agents)
+
+Each platform ran Optimize -> Dynamic -> Static until clean (hard cap of 3
+cycles). Android and Windows were verified by builds/tests on this machine;
+Linux and Apple are code-review only (no Linux toolchain, no Mac).
+
+| Platform | Fixed in loop 4 | Verification |
+| --- | --- | --- |
+| Android | `TRIM_MEMORY_UI_HIDDEN` treated as memory pressure (crawl paused up to 60 s, WebView history cleared on backgrounding); `pruneQueue` iterator remove is a no-op on API 21 libcore - queued URLs survived a type disable (F-03 hardening: pruning flag); sign-in popup WebView leaked if the activity died while open | assembleDebug/Release + lint (0 errors) + storecheck PASS |
+| Windows | MSB3277 WindowsBase conflict from the unused WebView2 WPF reference (removed, not suppressed); `OfflineStore.Clear` missed `UnauthorizedAccessException` | Release builds 0 warnings, StoreCheck 13 groups PASS, MSI pipeline OK |
+| Linux | render-dir URI path traversal; 429 requeued before the 30 s sleep and no retry cap; link references not HTML-unescaped; Flatpak had no access to the Downloads folder | NOT RUN - static only |
+| Apple | crawler cookie forwarded to redirect hosts by `URLSession` (per-hop re-scoping, parity with Windows C3-09); `limitBytes` overflow trap on corrupt defaults | NOT RUN - static only (no Mac) |
+
+Doc-only notes: Apple READMEs/comments call encoding 1 "gzip" while the code
+uses the Compression framework (`.zlib`) - exact wording needs a Mac to
+verify; the Windows exe size in `OPTIMIZATION_REPORT.md` was a
+pre-dictionary artifact (corrected).
+
 ## Cross-platform issue families
 
 | Family | IDs | Status |

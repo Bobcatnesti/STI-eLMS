@@ -187,23 +187,118 @@ static gboolean is_safe_external_scheme(const gchar *uri_text) {
     return safe;
 }
 
+/* http(s): the only scheme the in-app fallback may load (a normal WebView
+ * navigation, so nothing else - file:, javascript: - can sneak in). */
+static gboolean is_web_uri(const gchar *uri_text) {
+    if (uri_text == NULL) {
+        return FALSE;
+    }
+    GUri *uri = g_uri_parse(uri_text, G_URI_FLAGS_PARSE_RELAXED, NULL);
+    if (uri == NULL) {
+        return FALSE;
+    }
+    const gchar *scheme = g_uri_get_scheme(uri);
+    gboolean web = g_strcmp0(scheme, "http") == 0 || g_strcmp0(scheme, "https") == 0;
+    g_uri_unref(uri);
+    return web;
+}
+
+typedef struct {
+    gchar *uri;
+    gchar *reason;
+} OpenFailure;
+
+/* One failure dialog at a time: gtk_dialog_run spins a nested main loop that
+ * could otherwise dispatch the next queued failure and stack dialogs. */
+static gboolean open_failure_active;
+
+/* Runs from an idle, not from the WebKit policy callback that reported the
+ * failure: a modal dialog must not run a nested main loop while the policy
+ * decision is still pending. */
+static gboolean on_open_failure_idle(gpointer data) {
+    OpenFailure *failure = data;
+    if (!open_failure_active && app.window != NULL) {
+        open_failure_active = TRUE;
+        /* The dialog is destroyed together with its parent window, so a
+         * response that arrives after that must not touch the dialog or the
+         * (already NULL) web view again. */
+        GtkWidget *parent = app.window;
+        GtkWidget *dialog = gtk_message_dialog_new(GTK_WINDOW(parent),
+            GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+            GTK_MESSAGE_WARNING, GTK_BUTTONS_NONE,
+            "Could not open the link in another application");
+        gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog),
+            "%s\n\n%s", failure->uri,
+            failure->reason != NULL ? failure->reason
+                                    : "No application is registered for this link.");
+        gtk_dialog_add_button(GTK_DIALOG(dialog), "_Close", GTK_RESPONSE_CLOSE);
+        gtk_dialog_add_button(GTK_DIALOG(dialog), "_Copy link", GTK_RESPONSE_APPLY);
+        gboolean can_open_inside = app.web_view != NULL && is_web_uri(failure->uri);
+        if (can_open_inside) {
+            gtk_dialog_add_button(GTK_DIALOG(dialog), "Open inside the app",
+                                  GTK_RESPONSE_ACCEPT);
+        }
+        gint response = gtk_dialog_run(GTK_DIALOG(dialog));
+        if (app.window == parent) {
+            gtk_widget_destroy(dialog);
+            if (response == GTK_RESPONSE_APPLY) {
+                GtkClipboard *clipboard = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+                if (clipboard != NULL) {
+                    gtk_clipboard_set_text(clipboard, failure->uri, -1);
+                    set_status("Link copied: %s", failure->uri);
+                }
+            } else if (response == GTK_RESPONSE_ACCEPT && can_open_inside
+                       && app.web_view != NULL) {
+                /* Only after the user chose it: an external link is never
+                 * redirected into the app silently. */
+                webkit_web_view_load_uri(app.web_view, failure->uri);
+                set_status("Opening %s inside the app", failure->uri);
+            }
+        }
+        open_failure_active = FALSE;
+    }
+    g_free(failure->reason);
+    g_free(failure->uri);
+    g_free(failure);
+    return G_SOURCE_REMOVE;
+}
+
+/* Hands a link to the system handler. When there is none, the user gets the
+ * URL back (copy it, or for http/https load it in our own view) instead of a
+ * click that does nothing. */
 static void open_external(const gchar *uri) {
     if (!is_safe_external_scheme(uri)) {
         debug_log_w("ignoring external uri %s", uri != NULL ? uri : "(null)");
         return;
     }
-    g_app_info_launch_default_for_uri(uri, NULL, NULL);
+    GError *error = NULL;
+    if (g_app_info_launch_default_for_uri(uri, NULL, &error)) {
+        return;
+    }
+    debug_log_w("could not open %s: %s", uri,
+                error != NULL ? error->message : "no handler");
+    OpenFailure *failure = g_new0(OpenFailure, 1);
+    failure->uri = g_strdup(uri);
+    failure->reason = error != NULL ? g_strdup(error->message) : NULL;
+    g_clear_error(&error);
+    g_idle_add(on_open_failure_idle, failure);
 }
 
 static gboolean is_offline_render_uri(const gchar *uri_text) {
     if (app.offline_render_dir == NULL || uri_text == NULL) {
         return FALSE;
     }
-    gchar *dir_uri = g_filename_to_uri(app.offline_render_dir, NULL, NULL);
-    gchar *prefix = dir_uri != NULL ? g_strconcat(dir_uri, "/", NULL) : NULL;
-    gboolean matches = prefix != NULL && g_str_has_prefix(uri_text, prefix);
-    g_free(prefix);
-    g_free(dir_uri);
+    /* Compare the resolved path, not a URI prefix: a prefix would also accept
+     * file:///.../offline-render/../../anything. The app only ever loads its
+     * own offline-page.html from that directory. */
+    gchar *path = g_filename_from_uri(uri_text, NULL, NULL);
+    if (path == NULL) {
+        return FALSE;
+    }
+    gchar *expected = g_build_filename(app.offline_render_dir, "offline-page.html", NULL);
+    gboolean matches = g_strcmp0(path, expected) == 0;
+    g_free(expected);
+    g_free(path);
     return matches;
 }
 
@@ -574,13 +669,16 @@ static void on_account_id_checked(GObject *source, GAsyncResult *result,
         gchar *id = jsc_value_to_string(value);
         if (id != NULL && *id != '\0') {
             gchar *last = settings_get_string("last_user_id", "");
-            if (last != NULL && *last != '\0' && g_strcmp0(last, id) != 0
-                && app.store != NULL) {
-                offline_store_demote_all(app.store, -1);
-                set_status("New account - old cached pages will be replaced");
-                debug_log_w("new account - old cached pages demoted");
+            if (g_strcmp0(last, id) != 0) {
+                if (last != NULL && *last != '\0' && app.store != NULL) {
+                    offline_store_demote_all(app.store, -1);
+                    set_status("New account - old cached pages will be replaced");
+                    debug_log_w("new account - old cached pages demoted");
+                }
+                /* Only write when it changed: every dashboard load would
+                 * otherwise rewrite settings.conf. */
+                settings_set_string("last_user_id", id);
             }
-            settings_set_string("last_user_id", id);
             g_free(last);
         }
         g_free(id);
@@ -1260,6 +1358,11 @@ static GtkWidget *on_create(WebKitWebView *view, WebKitNavigationAction *action,
     destroy_popup();
     app.popup_folding = FALSE;
     WebKitWebView *popup = WEBKIT_WEB_VIEW(webkit_web_view_new_with_related_view(view));
+    if (popup == NULL) {
+        /* Returning NULL cancels the new window instead of crashing. */
+        debug_log_w("could not create the popup web view");
+        return NULL;
+    }
     app.popup = popup;
     g_signal_connect(popup, "decide-policy", G_CALLBACK(on_popup_decide_policy), NULL);
     g_signal_connect(popup, "load-changed", G_CALLBACK(on_popup_load_changed), NULL);
@@ -1629,6 +1732,46 @@ static void on_download_started(WebKitWebContext *context, WebKitDownload *downl
     g_signal_connect(download, "failed", G_CALLBACK(on_download_failed), NULL);
 }
 
+/* The web engine runs in a separate WebKit web process that can crash or be
+ * killed by the OOM killer. Report it with guidance and offer a reload (which
+ * restarts the process) instead of leaving a silently dead view. */
+static gboolean engine_dialog_active;
+
+static void on_web_process_terminated(WebKitWebView *view,
+                                      WebKitWebProcessTerminationReason reason,
+                                      gpointer user_data) {
+    if (app.window == NULL || gtk_widget_in_destruction(app.window)
+        || engine_dialog_active) {
+        return;
+    }
+    const gchar *what = reason == WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT
+                            ? "ran out of memory" : "crashed";
+    const gchar *hint = reason == WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT
+        ? "Close other applications to free memory, then Reload. The app never "
+          "installs software itself."
+        : "Reload restarts it. If this keeps happening, check that the WebKitGTK "
+          "package (libwebkit2gtk-4.1-0) is correctly installed - the app never "
+          "installs software itself.";
+    debug_log_w("web process terminated: %s", what);
+    engine_dialog_active = TRUE;
+    GtkWidget *parent = app.window;
+    GtkWidget *dialog = gtk_message_dialog_new(GTK_WINDOW(parent),
+        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+        GTK_MESSAGE_ERROR, GTK_BUTTONS_NONE,
+        "The web engine stopped (%s)", what);
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog), "%s", hint);
+    gtk_dialog_add_button(GTK_DIALOG(dialog), "_Close", GTK_RESPONSE_CLOSE);
+    gtk_dialog_add_button(GTK_DIALOG(dialog), "_Reload", GTK_RESPONSE_ACCEPT);
+    gint response = gtk_dialog_run(GTK_DIALOG(dialog));
+    if (app.window == parent) {
+        gtk_widget_destroy(dialog);
+        if (response == GTK_RESPONSE_ACCEPT && app.web_view != NULL) {
+            webkit_web_view_reload(app.web_view);
+        }
+    }
+    engine_dialog_active = FALSE;
+}
+
 /* --------------------------------------------------------------- activate */
 
 static void on_window_destroy(GtkWidget *widget, gpointer data) {
@@ -1680,6 +1823,20 @@ static void on_window_destroy(GtkWidget *widget, gpointer data) {
     g_clear_object(&app.data_manager);
 }
 
+/* The engine comes from the package dependency: the app never installs it.
+ * When it cannot be created at all, say what to do and quit instead of
+ * dereferencing NULL later. No window exists yet, so the dialog has none. */
+static void report_engine_unavailable(void) {
+    GtkWidget *dialog = gtk_message_dialog_new(NULL, GTK_DIALOG_MODAL,
+        GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE,
+        "The web engine (WebKitGTK) could not be created");
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog),
+        "Reinstall the WebKitGTK package (libwebkit2gtk-4.1-0) and start the "
+        "app again. The app does not install software itself.");
+    gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);
+}
+
 static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
     if (app.window != NULL) {
         gtk_window_present(GTK_WINDOW(app.window));
@@ -1714,11 +1871,36 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
         "base-data-directory", data_dir,
         "base-cache-directory", cache_dir,
         NULL);
-    app.context = webkit_web_context_new_with_website_data_manager(app.data_manager);
+    app.context = app.data_manager != NULL
+        ? webkit_web_context_new_with_website_data_manager(app.data_manager)
+        : NULL;
+    if (app.context == NULL) {
+        report_engine_unavailable();
+        offline_store_free(app.store);
+        app.store = NULL;
+        g_clear_object(&app.data_manager);
+        g_application_quit(G_APPLICATION(gtk_app));
+        g_free(data_dir);
+        g_free(cache_dir);
+        return;
+    }
     g_signal_connect(app.context, "download-started",
                      G_CALLBACK(on_download_started), NULL);
 
     app.web_view = WEBKIT_WEB_VIEW(webkit_web_view_new_with_context(app.context));
+    if (app.web_view == NULL) {
+        /* g_object_new normally cannot fail, but a broken engine install must
+         * end in a message with guidance, not in a NULL dereference below. */
+        report_engine_unavailable();
+        offline_store_free(app.store);
+        app.store = NULL;
+        g_clear_object(&app.context);
+        g_clear_object(&app.data_manager);
+        g_application_quit(G_APPLICATION(gtk_app));
+        g_free(data_dir);
+        g_free(cache_dir);
+        return;
+    }
     WebKitSettings *web_settings = webkit_web_view_get_settings(app.web_view);
     webkit_settings_set_enable_javascript(web_settings, TRUE);
     webkit_settings_set_enable_html5_local_storage(web_settings, TRUE);
@@ -1733,6 +1915,8 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
     g_signal_connect(app.web_view, "create", G_CALLBACK(on_create), NULL);
     g_signal_connect(app.web_view, "load-failed", G_CALLBACK(on_load_failed), NULL);
     g_signal_connect(app.web_view, "load-changed", G_CALLBACK(on_load_changed), NULL);
+    g_signal_connect(app.web_view, "web-process-terminated",
+                     G_CALLBACK(on_web_process_terminated), NULL);
 
     /* Instant theme updates: the page-side watcher (THEME_WATCH_SCRIPT) posts
      * through window.webkit.messageHandlers.stielmsTheme when the background

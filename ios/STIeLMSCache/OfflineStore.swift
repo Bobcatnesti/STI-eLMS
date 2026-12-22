@@ -51,7 +51,9 @@ final class OfflineStore {
     }
 
     var limitBytes: Int64 {
-        Int64(max(1, Settings.cacheLimitMb)) * 1024 * 1024
+        // Clamp before scaling: a corrupt defaults value (the slider writes
+        // 100...8000) must not overflow the multiplication and trap.
+        Int64(min(max(1, Settings.cacheLimitMb), 1_000_000)) * 1024 * 1024
     }
 
     /// Loads the index now on the calling thread. Called on a worker at
@@ -107,11 +109,12 @@ final class OfflineStore {
         // entry is being added right now. A payload that a concurrent put
         // wrote outside the lock but has not indexed yet may be swept here;
         // put re-creates it when it takes the lock.
-        if let files = try? FileManager.default.contentsOfDirectory(
-            at: dir, includingPropertiesForKeys: nil) {
-            for file in files
-            where file.lastPathComponent != "index.tsv" && fileRefs[file.lastPathComponent] == nil {
-                try? FileManager.default.removeItem(at: file)
+        // Names only: building a URL object for every payload file (there can
+        // be tens of thousands) was pure allocation - a URL is only needed
+        // for the rare orphan that is actually deleted.
+        if let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) {
+            for name in names where name != "index.tsv" && fileRefs[name] == nil {
+                try? FileManager.default.removeItem(atPath: dir.appendingPathComponent(name).path)
             }
         }
     }

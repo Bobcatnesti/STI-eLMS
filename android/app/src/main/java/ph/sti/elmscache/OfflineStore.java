@@ -94,6 +94,9 @@ class OfflineStore {
      */
     private final java.util.ArrayDeque<ZstdCompressCtx> compressPool = new java.util.ArrayDeque<>();
     private static final int MAX_COMPRESS_CTX = 2;
+    /** Same reasoning for reads: reusing the context skips reloading the dictionary. */
+    private final java.util.ArrayDeque<ZstdDecompressCtx> decompressPool = new java.util.ArrayDeque<>();
+    private static final int MAX_DECOMPRESS_CTX = 2;
 
     private static OfflineStore instance;
 
@@ -361,9 +364,27 @@ class OfflineStore {
         try {
             long size = Zstd.getFrameContentSize(stored);
             if (size > 0 && size <= Integer.MAX_VALUE) {
-                try (ZstdDecompressCtx ctx = new ZstdDecompressCtx()) {
-                    ctx.loadDict(dict);
-                    return ctx.decompress(stored, (int) size);
+                ZstdDecompressCtx ctx;
+                try {
+                    ctx = borrowDecompressCtx();
+                } catch (RuntimeException | OutOfMemoryError e) {
+                    return null;
+                }
+                boolean ok = false;
+                try {
+                    byte[] output = ctx.decompress(stored, (int) size);
+                    ok = true;
+                    return output;
+                } finally {
+                    if (ok) {
+                        returnDecompressCtx(ctx);
+                    } else {
+                        // A failed call may have left the context unusable: drop it.
+                        try {
+                            ctx.close();
+                        } catch (RuntimeException ignored) {
+                        }
+                    }
                 }
             }
             // Streamed entries do not record the content size: decode as a stream.
@@ -381,6 +402,28 @@ class OfflineStore {
         } catch (IOException | RuntimeException e) {
             return null;
         }
+    }
+
+    private ZstdDecompressCtx borrowDecompressCtx() {
+        synchronized (decompressPool) {
+            ZstdDecompressCtx pooled = decompressPool.poll();
+            if (pooled != null) {
+                return pooled;
+            }
+        }
+        ZstdDecompressCtx ctx = new ZstdDecompressCtx();
+        ctx.loadDict(dict);
+        return ctx;
+    }
+
+    private void returnDecompressCtx(ZstdDecompressCtx ctx) {
+        synchronized (decompressPool) {
+            if (decompressPool.size() < MAX_DECOMPRESS_CTX) {
+                decompressPool.push(ctx);
+                return;
+            }
+        }
+        ctx.close();
     }
 
     /** @return true when the response was stored. */
@@ -402,11 +445,13 @@ class OfflineStore {
                 encoding = ENC_ZSTD;
             }
         }
+        // Hash outside the lock: it is pure CPU over up to 32 MB of markup and
+        // must not stall WebView reads while a crawl worker hashes it.
+        // Files are named by content, so identical payloads share one file.
+        String name = sha1(stored);
         synchronized (this) {
-            // Files are named by content, so identical payloads share one file.
             // The write stays under the lock so an eviction cannot delete the
             // file between the write and the index line that references it.
-            String name = sha1(stored);
             if (!writeFileAtomic(new File(dir, name), stored)) {
                 return false;
             }
@@ -667,9 +712,16 @@ class OfflineStore {
     }
 
     /** Read-only walk over every stored entry (used for per-category sizes). */
-    synchronized void visitEntries(EntryVisitor visitor) {
+    void visitEntries(EntryVisitor visitor) {
         ensureLoaded();
-        for (Map.Entry<String, Entry> item : index.entrySet()) {
+        // Snapshot under the lock, visit outside it: consumers do per-entry
+        // string/URI work that must not stall crawler writes - or the UI
+        // thread waiting on them.
+        List<Map.Entry<String, Entry>> snapshot;
+        synchronized (this) {
+            snapshot = new ArrayList<>(index.entrySet());
+        }
+        for (Map.Entry<String, Entry> item : snapshot) {
             Entry entry = item.getValue();
             visitor.visit(item.getKey(), entry.mime, entry.size);
         }

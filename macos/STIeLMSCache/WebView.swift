@@ -38,6 +38,8 @@ final class WebController: NSObject, ObservableObject {
     /// Last page theme applied to the chrome ("dark"/"light"), so unchanged
     /// pages don't touch the window.
     private var lastPageTheme: String?
+    /// Consecutive WebContent process crashes; reset when a page finishes.
+    private var webProcessTerminations = 0
 
     override init() {
         configuration = WKWebViewConfiguration()
@@ -56,6 +58,10 @@ final class WebController: NSObject, ObservableObject {
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true))
         configuration.userContentController.add(themeHandler, name: WebController.themeHandlerName)
+        // WKWebView ships with the OS (WebKit.framework): there is no engine
+        // to install or update from the app, and creation cannot fail. The
+        // one engine failure that can happen at runtime is the WebContent
+        // process crashing - see webViewWebContentProcessDidTerminate.
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init()
 
@@ -128,6 +134,47 @@ final class WebController: NSObject, ObservableObject {
         if webView.canGoForward {
             webView.goForward()
         }
+    }
+
+    // MARK: - External links
+
+    /// Hands a link to the system opener. When no installed app handles it,
+    /// the user chooses what happens next: copy it, or load it in the
+    /// embedded view.
+    private func openExternally(_ url: URL) {
+        if !NSWorkspace.shared.open(url) {
+            presentOpenFailureAlert(for: url)
+        }
+    }
+
+    /// No installed app can open the link. The embedded fallback only runs
+    /// when the user picks it: an external link is never redirected into the
+    /// app silently.
+    private func presentOpenFailureAlert(for url: URL) {
+        let alert = NSAlert()
+        alert.messageText = "Can't open link"
+        alert.informativeText = "No app is available to open \(url.absoluteString)"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Copy Link")
+        let web = Self.isWebURL(url)
+        if web {
+            alert.addButton(withTitle: "Open in App")
+        }
+        alert.addButton(withTitle: "Cancel")
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(url.absoluteString, forType: .string)
+        } else if web && response == .alertSecondButtonReturn {
+            loadInApp(url)
+        }
+    }
+
+    /// Loads a link in the web view after the user chose the fallback; the
+    /// one-shot allowance lets it past the external-link check.
+    private func loadInApp(_ url: URL) {
+        InAppNavigation.allow(url)
+        webView.load(request(for: url))
     }
 
     // MARK: - Page theme
@@ -463,13 +510,19 @@ extension WebController: WKNavigationDelegate {
             return
         }
         if !Self.isInternal(url) {
+            // The user chose "Open in App" after the system opener failed:
+            // let exactly that navigation through.
+            if navigationAction.targetFrame?.isMainFrame != false, InAppNavigation.consume(url) {
+                decisionHandler(.allow)
+                return
+            }
             decisionHandler(.cancel)
             guard Self.isSafeExternalScheme(url) else {
                 DebugLog.w("ignoring external uri \(url.absoluteString)")
                 return
             }
             Task { @MainActor in
-                NSWorkspace.shared.open(url)
+                self.openExternally(url)
             }
             return
         }
@@ -510,6 +563,7 @@ extension WebController: WKNavigationDelegate {
     nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         Task { @MainActor in
             self.isOffline = false
+            self.webProcessTerminations = 0
             self.currentURL = webView.url
             self.refreshNavigationState(webView)
             self.updatePageTheme(webView)
@@ -545,10 +599,33 @@ extension WebController: WKNavigationDelegate {
         canGoForward = webView.canGoForward
     }
 
+    /// The WebContent process crashed (out of memory, a WebKit bug, ...).
+    /// Reload it; repeated crashes in a row are reported instead of looping
+    /// silently. Nothing is installed or updated automatically.
     nonisolated func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         Task { @MainActor in
+            let run = self.webProcessTerminations + 1
+            self.webProcessTerminations = run
+            DebugLog.w("web content process terminated (run \(run))")
+            if run >= 3 {
+                self.webProcessTerminations = 0
+                self.presentEngineFailureAlert()
+                return
+            }
             webView.reload()
         }
+    }
+
+    /// Repeated WebContent crashes: guidance instead of an endless reload.
+    /// The embedded browser is part of macOS, so there is nothing to
+    /// reinstall.
+    private func presentEngineFailureAlert() {
+        let alert = NSAlert()
+        alert.messageText = "Browser engine stopped"
+        alert.informativeText = "The embedded browser (part of macOS) stopped repeatedly. Restart the app; if it keeps happening, update macOS or free up memory and storage."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
     }
 
     /// Best-effort offline serving: WKWebView cannot intercept https
@@ -613,11 +690,40 @@ extension WebController: WKNavigationDelegate {
             || scheme == "mailto" || scheme == "tel" || scheme == "sms"
     }
 
+    /// Web links the embedded web view can display as a fallback.
+    private nonisolated static func isWebURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        return scheme == "http" || scheme == "https"
+    }
+
     private nonisolated static let internalHostSuffixes = [
         "sti.edu", "neolms.com",
         "microsoftonline.com", "microsoftonline-p.com", "microsoft.com",
         "live.com", "office.com", "msauth.net", "msftauth.net", "windows.net"
     ]
+}
+
+/// One-shot allowance for a URL the user chose to load in the app after the
+/// system opener found no handler. The navigation delegate reads it off the
+/// main actor, so a lock guards it.
+private enum InAppNavigation {
+    private static let lock = NSLock()
+    private static var allowed: URL?
+
+    static func allow(_ url: URL) {
+        lock.lock()
+        defer { lock.unlock() }
+        allowed = url
+    }
+
+    /// True (once) when `url` is the link the user asked to open in the app.
+    static func consume(_ url: URL) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard allowed == url else { return false }
+        allowed = nil
+        return true
+    }
 }
 
 /// Picks download destinations. WebKit creates the file only after the

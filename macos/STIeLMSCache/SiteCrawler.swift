@@ -81,7 +81,7 @@ final class SiteCrawler {
         options: [.caseInsensitive])
     private static let urlIdPattern = try! NSRegularExpression(pattern: "(\\d{5,})")
 
-    private static let session: URLSession = {
+    private static let sessionConfiguration: URLSessionConfiguration = {
         let configuration = URLSessionConfiguration.default
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 30
@@ -91,8 +91,34 @@ final class SiteCrawler {
         // The crawler never reuses HTTP cache entries, so don't write to the
         // shared URLCache either (WKWebView does not use it anyway).
         configuration.urlCache = nil
-        return URLSession(configuration: configuration)
+        return configuration
     }()
+
+    /// Rebuilds the Cookie header on every redirect hop. URLSession follows
+    /// redirects on its own by re-sending the original request headers, which
+    /// would hand the eLMS session cookie to whatever host the server points
+    /// at; the jar scopes cookies per URL instead (the Windows app follows
+    /// redirects by hand for the same reason, C3-09).
+    private final class ScopedCookieRedirect: NSObject, URLSessionTaskDelegate {
+        private let cookieProvider: (String) -> String?
+
+        init(cookieProvider: @escaping (String) -> String?) {
+            self.cookieProvider = cookieProvider
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            var scoped = request
+            scoped.setValue(nil, forHTTPHeaderField: "Cookie")
+            if let url = request.url,
+               let cookie = cookieProvider(url.absoluteString), !cookie.isEmpty {
+                scoped.setValue(cookie, forHTTPHeaderField: "Cookie")
+            }
+            completionHandler(scoped)
+        }
+    }
 
     private struct PendingItem {
         let url: String
@@ -151,6 +177,9 @@ final class SiteCrawler {
     private let startUrl: String
     private let userAgent: String
     private let cookieProvider: (String) -> String?
+    /// One session per crawl so the redirect delegate can be scoped to this
+    /// crawl's cookie jar; invalidated when the crawl finishes.
+    private let session: URLSession
     /// Read live on every network check: turning "Wi-Fi Cache only" off
     /// while a crawl is paused waiting for Wi-Fi must let it continue.
     private let wifiRequired: () -> Bool
@@ -181,6 +210,10 @@ final class SiteCrawler {
         self.userAgent = userAgent
         self.cookieProvider = cookieProvider
         self.wifiRequired = wifiRequired
+        self.session = URLSession(
+            configuration: Self.sessionConfiguration,
+            delegate: ScopedCookieRedirect(cookieProvider: cookieProvider),
+            delegateQueue: nil)
 
         // Weak hardware: fewer parallel downloads, longer pauses, fewer pages.
         let memory = ProcessInfo.processInfo.physicalMemory
@@ -234,6 +267,9 @@ final class SiteCrawler {
             reason = "Page limit reached"
         }
         condition.unlock()
+        // Release the session (and with it the redirect delegate) now that
+        // no worker can start another fetch.
+        session.finishTasksAndInvalidate()
         DebugLog.d("crawl end: \(reason) cached=\(total) queue=\(queueSize) seen=\(seenCount)")
         onFinished?(reason, total)
     }
@@ -280,7 +316,9 @@ final class SiteCrawler {
         defer { condition.unlock() }
         if seen.count >= maxSeen || seen.contains(hash) { return }
         seen.insert(hash)
-        let priority = categoryLocked(url)
+        // `path` is already parsed and lowercased above: don't parse the
+        // same URL a second time just to pick the queue.
+        let priority = categoryLocked(url, path: path)
         queues[priority].append(PendingItem(url: url, priority: priority))
         condition.broadcast()
     }
@@ -302,8 +340,8 @@ final class SiteCrawler {
 
     // MARK: - Categories
 
-    private func categoryLocked(_ url: String) -> Int {
-        let path = Self.pathOf(url)
+    /// `path` is the lowercased path of `url`, parsed once by the caller.
+    private func categoryLocked(_ url: String, path: String) -> Int {
         if path.contains("/inbox") || path.contains("/message") { return Self.catMessages }
         if path.contains("/notification") { return Self.catNotifications }
         if path.contains("to_do") || path.contains("todo") { return Self.catTodo }
@@ -510,7 +548,7 @@ final class SiteCrawler {
         // checks below run. A URLSessionDataDelegate could cancel on the
         // response headers instead of downloading a huge file first; until
         // then only the post-download checks apply.
-        let task = Self.session.dataTask(with: request) { data, response, error in
+        let task = session.dataTask(with: request) { data, response, error in
             box.data = data
             box.response = response
             box.error = error

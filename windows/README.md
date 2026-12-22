@@ -40,8 +40,9 @@ search (HKLM for machine-wide installs, HKCU for per-user ones) and refuses
 to install with a clear message when it is missing - the app is
 framework-dependent (`--self-contained false`), not self-contained. The
 **Microsoft Edge WebView2 Runtime** is also required, but it ships with
-Windows 10/11, so it is only mentioned in the message and the app shows a
-clear error if it is really missing.
+Windows 10/11. If it is really missing, the app shows a guide with a link to
+Microsoft's official download page and a **Retry** button, so installing it
+does not require an app restart. The app itself never runs an installer.
 
 The setup exe itself is a .NET app too, so it needs the same desktop runtime
 to start.
@@ -67,7 +68,10 @@ to start.
   from the offline store (always in cache-first mode, or whenever there is no
   network).
 - External links open in the default browser. Only `http`, `https` and
-  `mailto` links are allowed; anything else is ignored.
+  `mailto` links are allowed; anything else is ignored. When no app can open
+  the link, a dialog shows the URL with **Copy link** and, for web links,
+  **Open inside the app** - the in-app fallback is only used when the user
+  picks it, never automatically.
 - The window is suspended while minimized to save CPU and memory.
 - Settings are stored in `%LOCALAPPDATA%\STI eLMS Cache\settings.conf`
   (same keys as the Android app).

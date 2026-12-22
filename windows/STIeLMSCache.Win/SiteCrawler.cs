@@ -701,6 +701,13 @@ internal sealed class SiteCrawler
         {
             return url;
         }
+        // Most URLs carry no cosmetic parameter at all: skip the split and
+        // URI rebuild (allocations per extracted link) when none is present.
+        if (uri.Query.IndexOf("section_id", StringComparison.OrdinalIgnoreCase) < 0
+            && uri.Query.IndexOf("excalibur-click", StringComparison.OrdinalIgnoreCase) < 0)
+        {
+            return url;
+        }
         var kept = new List<string>();
         foreach (string part in uri.Query.TrimStart('?').Split('&'))
         {

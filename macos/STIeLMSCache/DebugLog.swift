@@ -29,16 +29,19 @@ enum DebugLog {
         }
     }
 
-    static func d(_ message: String) { add("D", message) }
-    static func w(_ message: String) { add("W", message) }
-    static func e(_ message: String) { add("E", message) }
+    // @autoclosure: the message is built only when logging is enabled.
+    // Call sites interpolate URLs and counts, and with logging off (the
+    // default) that work used to happen for nothing on every crawled page.
+    static func d(_ message: @autoclosure () -> String) { add("D", message()) }
+    static func w(_ message: @autoclosure () -> String) { add("W", message()) }
+    static func e(_ message: @autoclosure () -> String) { add("E", message()) }
 
-    private static func add(_ level: String, _ message: String) {
+    private static func add(_ level: String, _ message: @autoclosure () -> String) {
         lock.lock()
         defer { lock.unlock() }
         guard _enabled else { return }
         let stamp = time.string(from: Date())
-        lines.append("\(stamp) \(level) \(message)")
+        lines.append("\(stamp) \(level) \(message())")
         if lines.count > maxLines {
             lines.removeFirst(lines.count - maxLines)
         }

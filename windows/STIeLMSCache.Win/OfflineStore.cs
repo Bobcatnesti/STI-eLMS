@@ -4,7 +4,6 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Security.Cryptography;
-using System.Text;
 using System.Threading;
 using ZstdSharp;
 
@@ -74,9 +73,10 @@ internal sealed class OfflineStore
     /// <summary>Test seam: builds a store rooted at an arbitrary directory.</summary>
     internal OfflineStore(string dir)
     {
-        _dir = dir;
+        // Normalized once so TryResolveFile can build paths by concatenation.
+        _dir = Path.GetFullPath(dir);
         Directory.CreateDirectory(_dir);
-        _dirWithSeparator = Path.GetFullPath(_dir).TrimEnd(Path.DirectorySeparatorChar)
+        _dirWithSeparator = _dir.TrimEnd(Path.DirectorySeparatorChar)
                             + Path.DirectorySeparatorChar;
         _indexPath = Path.Combine(_dir, "index.tsv");
     }
@@ -95,8 +95,10 @@ internal sealed class OfflineStore
     private int MaxInflateBytes => (int)Math.Min(int.MaxValue, MaxPayloadBytes);
 
     /// <summary>
-    /// Resolves an index file name to a full path. Rejects anything that is
-    /// not a plain SHA-1 hex name or that would land outside the cache dir.
+    /// Resolves an index file name to a full path. Only a plain lowercase
+    /// SHA-1 hex name is accepted: it cannot contain a separator, a drive
+    /// letter or "..", so validation alone keeps the path inside the cache
+    /// dir and the hot path skips Path.Combine/GetFullPath.
     /// </summary>
     private bool TryResolveFile(string name, out string path)
     {
@@ -112,12 +114,7 @@ internal sealed class OfflineStore
                 return false;
             }
         }
-        string full = Path.GetFullPath(Path.Combine(_dir, name));
-        if (!full.StartsWith(_dirWithSeparator, StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-        path = full;
+        path = _dirWithSeparator + name;
         return true;
     }
 
@@ -403,10 +400,16 @@ internal sealed class OfflineStore
                 FileAccess.Read, FileShare.Read | FileShare.Delete);
             if (encoding == EncRaw)
             {
-                using var plain = new MemoryStream(
-                    (int)Math.Min(stream.Length, 16 * 1024 * 1024));
-                stream.CopyTo(plain);
-                return plain.ToArray();
+                // One exact allocation and one copy: the file length is the
+                // payload length (content-addressed, never rewritten in place).
+                long length = stream.Length;
+                if (length > MaxPayloadBytes || length > int.MaxValue)
+                {
+                    return null;
+                }
+                byte[] plain = new byte[(int)length];
+                stream.ReadExactly(plain);
+                return plain;
             }
             if (encoding == EncGzip)
             {
@@ -611,17 +614,44 @@ internal sealed class OfflineStore
     /// outlive the entry being evicted. The caller holds _ioLock, so the
     /// index cannot change between the snapshot and the deletes.
     /// </summary>
-    private void DeleteUnreferenced(IEnumerable<string> names)
+    private void DeleteUnreferenced(List<string> names)
     {
-        HashSet<string> referenced;
-        lock (_lock)
+        // A full store evicts roughly one payload per Put: for a few names a
+        // scan of the index values (no allocation) is cheaper than building a
+        // HashSet of every referenced file. Large batches (limit lowered,
+        // cache type cleared) still get the set.
+        HashSet<string>? referenced = null;
+        if (names.Count > 4)
         {
-            referenced = new HashSet<string>(
-                _index.Values.Select(v => v.File), StringComparer.OrdinalIgnoreCase);
+            lock (_lock)
+            {
+                referenced = new HashSet<string>(
+                    _index.Values.Select(v => v.File), StringComparer.OrdinalIgnoreCase);
+            }
         }
-        foreach (string name in names.Distinct(StringComparer.OrdinalIgnoreCase))
+        foreach (string name in names)
         {
-            if (referenced.Contains(name) || !TryResolveFile(name, out string path))
+            bool stillReferenced;
+            if (referenced != null)
+            {
+                stillReferenced = referenced.Contains(name);
+            }
+            else
+            {
+                stillReferenced = false;
+                lock (_lock)
+                {
+                    foreach (OfflineEntry entry in _index.Values)
+                    {
+                        if (string.Equals(entry.File, name, StringComparison.OrdinalIgnoreCase))
+                        {
+                            stillReferenced = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (stillReferenced || !TryResolveFile(name, out string path))
             {
                 continue;
             }
@@ -843,18 +873,25 @@ internal sealed class OfflineStore
             catch (IOException)
             {
             }
+            catch (UnauthorizedAccessException)
+            {
+            }
         }
     }
 
     private static string Sha1(byte[] data)
     {
         byte[] hash = SHA1.HashData(data);
-        var sb = new StringBuilder(hash.Length * 2);
-        foreach (byte b in hash)
+        // Lowercase hex, written straight into one string: the old
+        // b.ToString("x2") per byte allocated 20 strings per Put.
+        const string digits = "0123456789abcdef";
+        Span<char> hex = stackalloc char[hash.Length * 2];
+        for (int i = 0; i < hash.Length; i++)
         {
-            sb.Append(b.ToString("x2"));
+            hex[i * 2] = digits[hash[i] >> 4];
+            hex[i * 2 + 1] = digits[hash[i] & 0xF];
         }
-        return sb.ToString();
+        return new string(hex);
     }
 
     /// <summary>

@@ -194,6 +194,8 @@ class SiteCrawler {
     private final boolean weak;
 
     private volatile BlockingQueue<Task> queueRef;
+    /** True while the queue is drained for a prune: the crawl is not over then. */
+    private volatile boolean pruning;
 
     /** Course ids seen on the user's "Completed" page; such courses are finished. */
     private final Set<String> completedIds = Collections.synchronizedSet(new HashSet<>());
@@ -282,23 +284,34 @@ class SiteCrawler {
     }
 
     /** Drops queued URLs whose type the user just disabled. */
-    void pruneQueue() {
+    synchronized void pruneQueue() {
         BlockingQueue<Task> queue = queueRef;
         if (queue == null) {
             return;
         }
         Config config = config();
-        // Best effort: removeIf reaches every element already in the queue
-        // without draining it, so workers polling concurrently can never be
-        // starved by a prune that empties the queue and re-adds it later.
-        // Iterator loop (API 1) instead of Collection#removeIf (API 24).
-        for (java.util.Iterator<Task> it = queue.iterator(); it.hasNext(); ) {
-            Task task = it.next();
-            if (!shouldCache(task.url, guessMime(task.url), config)) {
-                it.remove();
+        // Drain, filter, refill instead of Iterator.remove: on older Android
+        // releases (OpenJDK-8 based libcore) PriorityBlockingQueue's iterator
+        // remove() only nulls its own snapshot and leaves the queue unchanged.
+        // The pruning flag tells the run loop and idle workers that a
+        // momentarily empty queue is not the end of the crawl.
+        pruning = true;
+        try {
+            java.util.List<Task> tasks = new java.util.ArrayList<>();
+            queue.drainTo(tasks);
+            int before = tasks.size();
+            for (java.util.Iterator<Task> it = tasks.iterator(); it.hasNext(); ) {
+                Task task = it.next();
+                if (!shouldCache(task.url, guessMime(task.url), config)) {
+                    it.remove();
+                }
             }
+            queue.addAll(tasks);
+            DebugLog.d("pruned queue: " + (before - tasks.size()) + " dropped, "
+                    + tasks.size() + " left");
+        } finally {
+            pruning = false;
         }
-        DebugLog.d("pruned queue, " + queue.size() + " left");
     }
 
     boolean isRunning() {
@@ -376,7 +389,9 @@ class SiteCrawler {
             if (stopReason.get() != null) {
                 break;
             }
-            if (queue.isEmpty() && inFlight.get() == 0) {
+            // Queue check last: if it reports empty while a prune is running,
+            // the pruning flag is still set (it clears only after the refill).
+            if (inFlight.get() == 0 && !pruning && queue.isEmpty()) {
                 break;
             }
             sleep(250);
@@ -414,7 +429,10 @@ class SiteCrawler {
                 return;
             }
             if (task == null) {
-                if (inFlight.get() == 0) {
+                // Exit only when nothing is queued or running. Same ordering as
+                // the run loop: read the prune flag before the queue, so a
+                // drain/refill in progress is never mistaken for the end.
+                if (inFlight.get() == 0 && !pruning && queue.isEmpty()) {
                     return; // nothing queued and nothing running
                 }
                 continue;
@@ -920,6 +938,9 @@ class SiteCrawler {
      * counts once (e.g. student_lesson/show/N?lesson_id=X&section_id=Y).
      */
     private static String canonicalize(String url) {
+        if (url.indexOf('?') < 0) {
+            return url; // no query: nothing to strip, skip the URI parse
+        }
         try {
             URI uri = new URI(url);
             String query = uri.getQuery();

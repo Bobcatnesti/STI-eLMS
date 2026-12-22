@@ -4,6 +4,8 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DownloadManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -47,9 +49,12 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.net.URI;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Thin WebView wrapper around https://elms.sti.edu/ that keeps the HTTP cache
@@ -93,11 +98,12 @@ public class MainActivity extends Activity {
     private String chromeTheme;
     /** Set before the WebView is destroyed: the JS bridge may still have queued calls. */
     private boolean webViewDestroyed;
+    /** Sign-in popup WebViews, destroyed with the activity if still open. */
+    private final Set<WebView> authPopups = new HashSet<>();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
         prefs = getSharedPreferences("settings", MODE_PRIVATE);
         DebugLog.setEnabled(prefs.getBoolean("debug_log", false));
         offlineStore = OfflineStore.getInstance(this);
@@ -115,7 +121,22 @@ public class MainActivity extends Activity {
 
         FrameLayout root = new FrameLayout(this);
 
-        webView = new WebView(this);
+        try {
+            webView = new WebView(this);
+        } catch (RuntimeException e) {
+            // The WebView engine ships with the OS but is an updatable app:
+            // it can be missing, disabled or broken. Nothing here works
+            // without it, so show guidance instead of crashing. Never
+            // installs anything: that stays the user's decision in the store.
+            DebugLog.w("WebView unavailable: " + e);
+            root.addView(buildWebViewUnavailableView(), new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            setContentView(root);
+            return;
+        }
+        // After the engine is known to work: this static call also goes
+        // through the WebView provider, so it must not run when it is broken.
+        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
         root.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -424,7 +445,20 @@ public class MainActivity extends Activity {
                 }
                 // Microsoft sometimes opens the auth flow in a popup. Load it in
                 // the main WebView instead so the session lands in one cookie jar.
-                final WebView popup = new WebView(MainActivity.this);
+                final WebView popup;
+                try {
+                    popup = new WebView(MainActivity.this);
+                } catch (RuntimeException e) {
+                    // Same broken-engine case as onCreate, but the app is
+                    // already running: never crash the sign-in flow.
+                    DebugLog.w("WebView popup unavailable: " + e);
+                    Toast.makeText(MainActivity.this,
+                            "Can't open the sign-in window: WebView is unavailable.\n"
+                                    + "Update \"Android System WebView\" or Chrome from the Play Store.",
+                            Toast.LENGTH_LONG).show();
+                    return false;
+                }
+                authPopups.add(popup);
                 WebSettings ps = popup.getSettings();
                 ps.setJavaScriptEnabled(true);
                 ps.setDomStorageEnabled(true);
@@ -445,6 +479,9 @@ public class MainActivity extends Activity {
                         popup.stopLoading();
                         // Destroy after the callback returns: never inside it.
                         popup.post(() -> {
+                            if (!authPopups.remove(popup)) {
+                                return; // already destroyed with the activity
+                            }
                             ViewGroup parent = popup.getParent() instanceof ViewGroup
                                     ? (ViewGroup) popup.getParent() : null;
                             if (parent != null) {
@@ -694,7 +731,8 @@ public class MainActivity extends Activity {
                 if (!Intent.ACTION_VIEW.equals(intent.getAction()) || dataScheme == null
                         || !(dataScheme.equals("http") || dataScheme.equals("https")
                         || dataScheme.equals("mailto"))) {
-                    Toast.makeText(this, "Unsupported link", Toast.LENGTH_SHORT).show();
+                    // Refused for safety, but the user still gets the URL.
+                    showLinkUnavailableDialog(url);
                     return true;
                 }
                 intent.addCategory(Intent.CATEGORY_BROWSABLE);
@@ -702,7 +740,7 @@ public class MainActivity extends Activity {
                 intent.setSelector(null);
                 startActivity(intent);
             } catch (Exception e) {
-                Toast.makeText(this, "No app can open this link", Toast.LENGTH_SHORT).show();
+                showLinkUnavailableDialog(url);
             }
             return true;
         }
@@ -710,8 +748,9 @@ public class MainActivity extends Activity {
             openExternal(uri);
             return true;
         }
-        // Unknown scheme: tell the user instead of swallowing the tap.
-        Toast.makeText(this, "Unsupported link: " + scheme, Toast.LENGTH_SHORT).show();
+        // Unknown scheme: there is no handler, so show the URL and let the
+        // user copy it instead of swallowing the tap.
+        showLinkUnavailableDialog(url);
         return true;
     }
 
@@ -719,8 +758,52 @@ public class MainActivity extends Activity {
         try {
             startActivity(new Intent(Intent.ACTION_VIEW, uri));
         } catch (Exception e) {
-            Toast.makeText(this, "No app can open this link", Toast.LENGTH_SHORT).show();
+            // No app handles it: hand the URL back to the user, don't dead-end.
+            showLinkUnavailableDialog(uri.toString());
         }
+    }
+
+    /**
+     * No app handled the link: show the URL, offer to copy it, and for web
+     * links offer to load it in this WebView. Opening inside is always an
+     * explicit choice - an external link is never silently redirected in.
+     */
+    private void showLinkUnavailableDialog(final String url) {
+        Uri uri = url == null ? null : Uri.parse(url);
+        String scheme = uri == null ? null : uri.getScheme();
+        boolean web = "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle("Can't open link")
+                .setMessage(shortenForDisplay(url))
+                .setNegativeButton("Cancel", null);
+        if (web && webView != null) {
+            builder.setPositiveButton("Open inside the app",
+                    (dialog, which) -> webView.loadUrl(url));
+            builder.setNeutralButton("Copy link", (dialog, which) -> copyLink(url));
+        } else {
+            builder.setPositiveButton("Copy link", (dialog, which) -> copyLink(url));
+        }
+        builder.show();
+    }
+
+    /** Caps a URL shown in a dialog: data: URLs can be megabytes long. */
+    private static String shortenForDisplay(String url) {
+        if (url == null) {
+            return "";
+        }
+        final int max = 300;
+        return url.length() <= max ? url : url.substring(0, max) + "\u2026";
+    }
+
+    private void copyLink(String url) {
+        ClipboardManager clipboard =
+                (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (clipboard == null || url == null) {
+            Toast.makeText(this, "Nothing to copy", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        clipboard.setPrimaryClip(ClipData.newPlainText("Link", url));
+        Toast.makeText(this, "Link copied", Toast.LENGTH_SHORT).show();
     }
 
     private void startDownload(String url, String contentDisposition, String mimetype) {
@@ -805,6 +888,32 @@ public class MainActivity extends Activity {
         return layout;
     }
 
+    /**
+     * Shown instead of the WebView when the system engine is missing or
+     * disabled: guidance only, no install automation.
+     */
+    private View buildWebViewUnavailableView() {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setGravity(Gravity.CENTER);
+        int pad = dp(24);
+        layout.setPadding(pad, pad, pad, pad);
+
+        TextView title = new TextView(this);
+        title.setText("WebView unavailable");
+        title.setTextSize(20);
+        title.setGravity(Gravity.CENTER);
+        layout.addView(title);
+
+        TextView message = new TextView(this);
+        message.setText("This app needs Android's WebView engine, but it is missing or disabled on this device.\n\n"
+                + "Update \"Android System WebView\" and Chrome from the Play Store (or enable the WebView app in system settings), then open this app again.");
+        message.setGravity(Gravity.CENTER);
+        message.setPadding(0, pad / 2, 0, 0);
+        layout.addView(message);
+        return layout;
+    }
+
     private void flushCookiesIfDue() {
         long now = System.currentTimeMillis();
         if (now - lastFlushMs >= 30000) {
@@ -826,10 +935,23 @@ public class MainActivity extends Activity {
     }
 
     private boolean isOnline() {
+        // shouldInterceptRequest asks for every resource: memoize briefly.
+        long now = System.currentTimeMillis();
+        if (now - networkCheckedAt < NETWORK_CHECK_TTL_MS) {
+            return networkOnline;
+        }
         ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
         NetworkInfo info = cm.getActiveNetworkInfo();
-        return info != null && info.isConnected();
+        boolean online = info != null && info.isConnected();
+        networkOnline = online;
+        networkCheckedAt = now;
+        return online;
     }
+
+    /** Last network check, reused for a second (volatile: WebView IO threads share it). */
+    private static final long NETWORK_CHECK_TTL_MS = 1000;
+    private volatile long networkCheckedAt;
+    private volatile boolean networkOnline;
 
     private void showOffline() {
         progress.setVisibility(View.GONE);
@@ -838,6 +960,9 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean onCreateOptionsMenu(Menu menu) {
+        if (webView == null) {
+            return false; // engine unavailable: there is nothing to control
+        }
         MenuItem refresh = menu.add(Menu.NONE, 1, 0, "Refresh");
         refresh.setIcon(android.R.drawable.ic_menu_rotate);
         refresh.setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM);
@@ -875,6 +1000,9 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean onPrepareOptionsMenu(Menu menu) {
+        if (webView == null) {
+            return false; // engine unavailable: there is nothing to control
+        }
         MenuItem cacheFirst = menu.findItem(3);
         if (cacheFirst != null) {
             cacheFirst.setChecked(prefs.getBoolean("cache_first", false));
@@ -1347,6 +1475,11 @@ public class MainActivity extends Activity {
     protected void onPause() {
         super.onPause();
         CrawlService.setAppVisible(false);
+        if (webView == null) {
+            // WebView engine unavailable: CookieManager.getInstance() needs
+            // the provider too, so don't touch it either.
+            return;
+        }
         CookieManager.getInstance().flush();
         if (Build.VERSION.SDK_INT >= 26) {
             // Drop the renderer to low priority while in the background:
@@ -1361,6 +1494,9 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         CrawlService.setAppVisible(true);
+        if (webView == null) {
+            return; // WebView engine unavailable: nothing to resume
+        }
         webView.resumeTimers();
         if (Build.VERSION.SDK_INT >= 26) {
             webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
@@ -1371,10 +1507,16 @@ public class MainActivity extends Activity {
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
+        if (webView == null) {
+            return;
+        }
         if (level >= TRIM_MEMORY_RUNNING_LOW) {
             webView.freeMemory();
         }
-        if (level >= TRIM_MEMORY_RUNNING_CRITICAL) {
+        // "UI hidden" (leaving the app) is not real memory pressure: clearing
+        // the back/forward history on every backgrounding would lose the
+        // user's navigation for nothing.
+        if (level >= TRIM_MEMORY_RUNNING_CRITICAL && level != TRIM_MEMORY_UI_HIDDEN) {
             // Last resort on weak devices: drop the back/forward history.
             webView.clearHistory();
         }
@@ -1383,12 +1525,14 @@ public class MainActivity extends Activity {
     @Override
     public void onLowMemory() {
         super.onLowMemory();
-        webView.freeMemory();
+        if (webView != null) {
+            webView.freeMemory();
+        }
     }
 
     @Override
     public void onBackPressed() {
-        if (webView.canGoBack()) {
+        if (webView != null && webView.canGoBack()) {
             webView.goBack();
         } else {
             super.onBackPressed();
@@ -1398,13 +1542,29 @@ public class MainActivity extends Activity {
     @Override
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
-        webView.saveState(outState);
+        if (webView != null) {
+            webView.saveState(outState);
+        }
     }
 
     @Override
     protected void onDestroy() {
         webViewDestroyed = true;
-        webView.destroy();
+        // Sign-in popups can outlive the activity (opened, never navigated):
+        // destroy them here instead of leaking them and their renderers.
+        // Their own cleanup checks this set first, so nothing is destroyed twice.
+        for (WebView popup : new ArrayList<>(authPopups)) {
+            ViewGroup parent = popup.getParent() instanceof ViewGroup
+                    ? (ViewGroup) popup.getParent() : null;
+            if (parent != null) {
+                parent.removeView(popup);
+            }
+            popup.destroy();
+        }
+        authPopups.clear();
+        if (webView != null) {
+            webView.destroy();
+        }
         super.onDestroy();
     }
 }

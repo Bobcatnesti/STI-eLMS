@@ -38,8 +38,10 @@ sudo make install   # binary, .desktop entry, icon and zstd dictionary (PREFIX=/
 
 - WebView around elms.sti.edu. STI/NeoLMS hosts and the Microsoft Entra ID
   login domains stay inside the app; everything else opens in the default
-  browser. `target="_blank"` / `window.open()` navigations are folded into the
-  same view so the session stays in one cookie jar.
+  browser. If no browser is available, a dialog shows the URL with Copy link
+  and, for web links, Open inside the app. `target="_blank"` /
+  `window.open()` navigations are folded into the same view so the session
+  stays in one cookie jar.
 - Persistent profile: cookies, local storage and the HTTP cache survive
   restarts.
 - Toolbar: Back, Refresh, Menu.
@@ -67,7 +69,8 @@ sudo make install   # binary, .desktop entry, icon and zstd dictionary (PREFIX=/
   **Auto-crawl** in the menu or set `auto_crawl=false` in `settings.conf`). It
   uses a priority queue
   ordered by content category, dedupes via canonical URL hashes, waits 750 ms
-  between requests, backs off 30 s on HTTP 429/503, skips logout/delete URLs,
+  between requests, backs off 30 s on HTTP 429/503 (each URL is retried at
+  most 3 times), skips logout/delete URLs,
   and caps at 20000 pages / 100000 seen URLs. Session expiry is detected with
   a URL heuristic: a fetch whose final URL is a Microsoft login page or
   contains `/log_in` stops the crawl. Responses that end up on a host outside

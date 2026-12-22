@@ -60,6 +60,13 @@ Platform differences:
 | `docs/audit/` | audit reports and findings |
 | `.github/` | CI workflow that builds every platform and publishes releases |
 
+## Documentation
+
+Developer docs live in `docs/`: `OVERVIEW.md` (what this is),
+`ARCHITECTURE.md` (how the wrappers are built), `MAINTENANCE.md` (builds,
+releases, common tasks) and the audit reports in `docs/audit/`. Each platform
+folder has a `DEVELOPMENT.md` code guide next to its README.
+
 ## Build
 
 Each platform folder has its own README with exact commands.

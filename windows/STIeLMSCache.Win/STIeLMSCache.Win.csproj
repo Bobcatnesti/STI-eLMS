@@ -47,4 +47,15 @@
          it must not be compiled into the app. -->
     <Compile Remove="tests\**\*.cs" />
   </ItemGroup>
+
+  <!-- The WebView2 package references its WPF control unconditionally, even
+       for WinForms-only apps. That unused reference pulls WPF's WindowsBase in
+       (MSB3277 version conflict) and bundles a dead assembly into the
+       single-file exe, so drop it before references are resolved. -->
+  <Target Name="DropUnusedWebView2WpfReference" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <_WebView2WpfReference Include="@(Reference->WithMetadataValue('Filename', 'Microsoft.Web.WebView2.Wpf'))" />
+      <Reference Remove="@(_WebView2WpfReference)" />
+    </ItemGroup>
+  </Target>
 </Project>

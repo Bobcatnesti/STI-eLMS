@@ -9,6 +9,7 @@
 
 #define CRAWL_DELAY_MS 750
 #define CRAWL_BACKOFF_MS 30000
+#define CRAWL_MAX_RETRIES 3
 #define CRAWL_PAUSE_POLL_MS 5000
 #define CRAWL_MAX_PAGES 20000
 #define CRAWL_MAX_SEEN 100000
@@ -40,6 +41,7 @@ typedef struct {
     gchar *url;
     gint priority;
     guint64 seq;
+    guint attempts; /* rate-limit retries so far */
 } CrawlTask;
 
 typedef struct {
@@ -238,8 +240,45 @@ static gchar *canonicalize_uri(const gchar *url, GUri *uri) {
     return result;
 }
 
+/* Case-insensitive literal replace (GLib has no g_strreplace). */
+static gchar *replace_ci(const gchar *text, const gchar *needle, const gchar *replacement) {
+    GString *out = g_string_new(NULL);
+    gsize needle_length = strlen(needle);
+    for (const gchar *p = text; *p != '\0';) {
+        if (g_ascii_strncasecmp(p, needle, needle_length) == 0) {
+            g_string_append(out, replacement);
+            p += needle_length;
+        } else {
+            g_string_append_c(out, *p);
+            p++;
+        }
+    }
+    return g_string_free(out, FALSE);
+}
+
+/* Decodes the basic HTML entities found in href/src attribute values, like the
+ * other platforms' crawlers. &amp; is decoded last so &amp;quot; decodes once,
+ * not twice. */
+static gchar *unescape_html(const gchar *value) {
+    if (strchr(value, '&') == NULL) {
+        return g_strdup(value);
+    }
+    static const gchar *const entities[][2] = {
+        {"&#38;", "&"}, {"&#x26;", "&"}, {"&#34;", "\""}, {"&#x22;", "\""},
+        {"&#39;", "'"}, {"&#x27;", "'"}, {"&quot;", "\""}, {"&apos;", "'"},
+        {"&lt;", "<"}, {"&gt;", ">"}, {"&nbsp;", " "}, {"&amp;", "&"},
+    };
+    gchar *text = g_strdup(value);
+    for (guint i = 0; i < G_N_ELEMENTS(entities); i++) {
+        gchar *replaced = replace_ci(text, entities[i][0], entities[i][1]);
+        g_free(text);
+        text = replaced;
+    }
+    return text;
+}
+
 static gchar *resolve_url(const gchar *base, const gchar *reference) {
-    gchar *trimmed = g_strdup(reference);
+    gchar *trimmed = unescape_html(reference);
     g_strstrip(trimmed);
     GError *error = NULL;
     gchar *resolved = g_uri_resolve_relative(base, trimmed, G_URI_FLAGS_PARSE_RELAXED,
@@ -297,16 +336,22 @@ static gboolean is_markup(const gchar *mime) {
     return mime != NULL && (strstr(mime, "html") != NULL || strstr(mime, "xml") != NULL);
 }
 
-static gchar *bytes_to_utf8(GBytes *bytes) {
-    gsize length = 0;
-    const gchar *data = g_bytes_get_data(bytes, &length);
-    if (length == 0 || data == NULL) {
-        return g_strdup("");
+/* Valid UTF-8 view of a payload for the regexes: when the bytes already are
+ * valid UTF-8 the pointer aliases the GBytes data (which must stay alive) and
+ * nothing is copied; only invalid input is repaired into a new string, stored
+ * in *repaired for the caller to free. */
+static const gchar *bytes_utf8_view(GBytes *bytes, gsize *length, gchar **repaired) {
+    *repaired = NULL;
+    const gchar *data = g_bytes_get_data(bytes, length);
+    if (*length == 0 || data == NULL) {
+        *length = 0;
+        return "";
     }
-    if (g_utf8_validate(data, (gssize)length, NULL)) {
-        return g_strndup(data, length);
+    if (g_utf8_validate(data, (gssize)*length, NULL)) {
+        return data;
     }
-    return g_utf8_make_valid(data, (gssize)length);
+    *repaired = g_utf8_make_valid(data, (gssize)*length);
+    return *repaired;
 }
 
 /* ---------------------------------------------------------------- config */
@@ -689,9 +734,9 @@ static void enqueue_locked(SiteCrawler *crawler, const gchar *raw_url) {
 /* ------------------------------------------------------------- extraction */
 
 static void extract_links(SiteCrawler *crawler, GRegex *pattern, const gchar *text,
-                          const gchar *base) {
+                          gsize text_length, const gchar *base) {
     GMatchInfo *info = NULL;
-    g_regex_match(pattern, text, 0, &info);
+    g_regex_match_full(pattern, text, (gssize)text_length, 0, 0, &info, NULL);
     while (g_match_info_matches(info)) {
         gchar *reference = g_match_info_fetch(info, 1);
         if (reference != NULL) {
@@ -711,7 +756,7 @@ static void extract_links(SiteCrawler *crawler, GRegex *pattern, const gchar *te
 
 /* Learns finished-course ids from the user's "Completed" page. */
 static void learn_completed_courses(SiteCrawler *crawler, const gchar *url,
-                                    const gchar *html) {
+                                    const gchar *html, gsize html_length) {
     gchar *path = path_of_url(url);
     gboolean is_completed_page = strstr(path, "/user/completed/") != NULL;
     g_free(path);
@@ -721,7 +766,8 @@ static void learn_completed_courses(SiteCrawler *crawler, const gchar *url,
     /* Match outside the lock: the page can be large. */
     GPtrArray *ids = g_ptr_array_new_with_free_func(g_free);
     GMatchInfo *info = NULL;
-    g_regex_match(crawler->completed_course_id, html, 0, &info);
+    g_regex_match_full(crawler->completed_course_id, html, (gssize)html_length, 0, 0,
+                       &info, NULL);
     while (g_match_info_matches(info)) {
         gchar *id = g_match_info_fetch(info, 1);
         if (id != NULL) {
@@ -988,10 +1034,10 @@ static void finish_task(SiteCrawler *crawler) {
     g_free(next_url);
 }
 
-static void requeue_task(SiteCrawler *crawler, const CrawlTask *task) {
+static void requeue_task(SiteCrawler *crawler, const CrawlTask *task, guint extra_attempts) {
     g_mutex_lock(&crawler->lock);
     CrawlTask copy = {.url = g_strdup(task->url), .priority = task->priority,
-                      .seq = task->seq};
+                      .seq = task->seq, .attempts = task->attempts + extra_attempts};
     task_heap_push(&crawler->queue, copy);
     g_cond_broadcast(&crawler->cond);
     g_mutex_unlock(&crawler->lock);
@@ -1008,15 +1054,17 @@ static void walk_cached(SiteCrawler *crawler, const gchar *url) {
         g_free(mime);
         return;
     }
-    gchar *text = bytes_to_utf8(data);
+    gsize text_length = 0;
+    gchar *repaired = NULL;
+    const gchar *text = bytes_utf8_view(data, &text_length, &repaired);
     if (is_markup(mime)) {
-        learn_completed_courses(crawler, url, text);
-        extract_links(crawler, crawler->link_pattern, text, url);
+        learn_completed_courses(crawler, url, text, text_length);
+        extract_links(crawler, crawler->link_pattern, text, text_length, url);
     }
     if (strstr(mime, "css") != NULL) {
-        extract_links(crawler, crawler->css_url_pattern, text, url);
+        extract_links(crawler, crawler->css_url_pattern, text, text_length, url);
     }
-    g_free(text);
+    g_free(repaired);
     g_bytes_unref(data);
     g_free(mime);
 }
@@ -1042,13 +1090,13 @@ static void process_task(SiteCrawler *crawler, SoupSession *session,
     }
 
     if (crawler->require_wifi && !site_has_wifi_or_wired()) {
-        requeue_task(crawler, task);
+        requeue_task(crawler, task, 0);
         report_progress(crawler, TRUE, "Paused - waiting for Wi-Fi");
         crawler_sleep(crawler, CRAWL_PAUSE_POLL_MS);
         return;
     }
     if (!site_has_internet()) {
-        requeue_task(crawler, task);
+        requeue_task(crawler, task, 0);
         report_progress(crawler, TRUE, "Paused - waiting for connection");
         crawler_sleep(crawler, CRAWL_PAUSE_POLL_MS);
         return;
@@ -1065,9 +1113,19 @@ static void process_task(SiteCrawler *crawler, SoupSession *session,
         g_cond_broadcast(&crawler->cond);
         g_mutex_unlock(&crawler->lock);
     } else if (result.rate_limited) {
-        requeue_task(crawler, task);
-        debug_log_w("backing off 30s after rate limit");
-        crawler_sleep(crawler, CRAWL_BACKOFF_MS);
+        if (task->attempts >= CRAWL_MAX_RETRIES) {
+            debug_log_w("giving up after %u rate-limit retries: %s", task->attempts,
+                        task->url);
+        } else {
+            /* Back off before the task is visible to the other worker again,
+             * or it retries the rate-limited URL immediately. */
+            debug_log_w("backing off %ds after rate limit (%u/%d)", CRAWL_BACKOFF_MS / 1000,
+                        task->attempts + 1, CRAWL_MAX_RETRIES);
+            crawler_sleep(crawler, CRAWL_BACKOFF_MS);
+            if (crawler_running(crawler)) {
+                requeue_task(crawler, task, 1);
+            }
+        }
     } else {
         if (result.data != NULL) {
             /* Store under the final URL (after redirects) and resolve relative
@@ -1078,14 +1136,18 @@ static void process_task(SiteCrawler *crawler, SoupSession *session,
                 g_mutex_lock(&crawler->lock);
                 crawler->cached++;
                 g_mutex_unlock(&crawler->lock);
-                gchar *text = bytes_to_utf8(result.data);
+                gsize text_length = 0;
+                gchar *repaired = NULL;
+                const gchar *text = bytes_utf8_view(result.data, &text_length, &repaired);
                 if (is_markup(result.mime)) {
-                    learn_completed_courses(crawler, store_url, text);
-                    extract_links(crawler, crawler->link_pattern, text, store_url);
+                    learn_completed_courses(crawler, store_url, text, text_length);
+                    extract_links(crawler, crawler->link_pattern, text, text_length,
+                                  store_url);
                 } else if (strstr(result.mime, "css") != NULL) {
-                    extract_links(crawler, crawler->css_url_pattern, text, store_url);
+                    extract_links(crawler, crawler->css_url_pattern, text, text_length,
+                                  store_url);
                 }
-                g_free(text);
+                g_free(repaired);
             }
         }
         crawler_sleep(crawler, CRAWL_DELAY_MS);

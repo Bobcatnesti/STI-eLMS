@@ -1,9 +1,11 @@
 #include "offline_store.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <glib/gstdio.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include <zlib.h>
 #include <zstd.h>
 
@@ -62,7 +64,7 @@ struct OfflineStore {
     gint puts_in_flight; /* payload writes running outside the lock */
     /* Dictionary compression, loaded once at creation (NULL = gzip only).
      * CDict/DDict are immutable after creation and safe to share between
-     * threads; every call still gets its own CCtx/DCtx. */
+     * threads; each call reuses its thread's own CCtx/DCtx. */
     ZSTD_CDict *cdict;
     ZSTD_DDict *ddict;
 };
@@ -257,6 +259,43 @@ static void load_dictionary(OfflineStore *store) {
     g_free(path);
 }
 
+/* zstd contexts are kept per thread and reused: creating one allocates the
+ * match workspace (multi-MB at level 19), which would otherwise be allocated
+ * and freed for every cached page. The dictionary is passed per call, so a
+ * context is not tied to a store; the destructor frees it at thread exit. */
+static void free_cctx(gpointer context) {
+    ZSTD_freeCCtx(context);
+}
+
+static void free_dctx(gpointer context) {
+    ZSTD_freeDCtx(context);
+}
+
+static GPrivate zstd_cctx_key = G_PRIVATE_INIT(free_cctx);
+static GPrivate zstd_dctx_key = G_PRIVATE_INIT(free_dctx);
+
+static ZSTD_CCtx *thread_cctx(void) {
+    ZSTD_CCtx *context = g_private_get(&zstd_cctx_key);
+    if (context == NULL) {
+        context = ZSTD_createCCtx();
+        if (context != NULL) {
+            g_private_set(&zstd_cctx_key, context);
+        }
+    }
+    return context;
+}
+
+static ZSTD_DCtx *thread_dctx(void) {
+    ZSTD_DCtx *context = g_private_get(&zstd_dctx_key);
+    if (context == NULL) {
+        context = ZSTD_createDCtx();
+        if (context != NULL) {
+            g_private_set(&zstd_dctx_key, context);
+        }
+    }
+    return context;
+}
+
 /* zstd with the eLMS dictionary. FALSE when no dictionary is loaded or the
  * payload cannot be compressed in one pass; the caller then stores plain
  * bytes (or falls back to gzip). */
@@ -271,14 +310,13 @@ static gboolean zstd_compress(OfflineStore *store, const gchar *data, gsize leng
     if (bound == 0) {
         return FALSE;
     }
-    ZSTD_CCtx *context = ZSTD_createCCtx();
+    ZSTD_CCtx *context = thread_cctx();
     if (context == NULL) {
         return FALSE;
     }
     gchar *buffer = g_malloc(bound);
     size_t written = ZSTD_compress_usingCDict(context, buffer, bound, data, length,
                                              store->cdict);
-    ZSTD_freeCCtx(context);
     if (ZSTD_isError(written)) {
         g_free(buffer);
         return FALSE;
@@ -303,44 +341,18 @@ static GBytes *zstd_decompress(OfflineStore *store, const gchar *data, gsize len
         || frame_size != max_length) {
         return NULL;
     }
-    ZSTD_DCtx *context = ZSTD_createDCtx();
+    ZSTD_DCtx *context = thread_dctx();
     if (context == NULL) {
         return NULL;
     }
     gchar *buffer = g_malloc(max_length > 0 ? max_length : 1);
     size_t written = ZSTD_decompress_usingDDict(context, buffer, max_length, data,
                                                length, store->ddict);
-    ZSTD_freeDCtx(context);
     if (ZSTD_isError(written) || written != max_length) {
         g_free(buffer);
         return NULL;
     }
     return g_bytes_new_take(buffer, written);
-}
-
-/* Startup sweep: a .tmp-* file older than STALE_TMP_SECONDS is from a crash,
- * never a live write. Runs before the store is shared, without the lock. */
-static void clean_stale_temps(const gchar *dir) {
-    GDir *handle = g_dir_open(dir, 0, NULL);
-    if (handle == NULL) {
-        return;
-    }
-    gint64 now = g_get_real_time();
-    const gchar *name;
-    while ((name = g_dir_read_name(handle)) != NULL) {
-        if (strstr(name, ".tmp-") == NULL) {
-            continue;
-        }
-        gchar *path = g_build_filename(dir, name, NULL);
-        GStatBuf st;
-        if (g_stat(path, &st) == 0
-            && now - (gint64)st.st_mtime * G_TIME_SPAN_SECOND
-                   >= STALE_TMP_SECONDS * G_TIME_SPAN_SECOND) {
-            g_unlink(path);
-        }
-        g_free(path);
-    }
-    g_dir_close(handle);
 }
 
 OfflineStore *offline_store_new(const gchar *base_dir, gint64 limit_bytes) {
@@ -355,7 +367,9 @@ OfflineStore *offline_store_new(const gchar *base_dir, gint64 limit_bytes) {
     store->file_refs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     store->max_bytes = limit_bytes > 0 ? limit_bytes : 500 * 1024 * 1024;
     load_dictionary(store);
-    clean_stale_temps(store->dir);
+    /* Nothing else touches the directory here: the first ensure_loaded_locked
+     * (always before any put is in flight) parses the index and sweeps stale
+     * temp and orphan files, so startup does not scan a large cache. */
     return store;
 }
 
@@ -607,30 +621,73 @@ gchar *offline_store_mime_of(OfflineStore *store, const gchar *url) {
     return mime;
 }
 
+/* Reads a whole open file description. NULL on a read error. */
+static gchar *read_fd(gint fd, gsize *out_length) {
+    gsize size = 0;
+    gsize capacity = 64 * 1024;
+    gchar *buffer = g_malloc(capacity);
+    for (;;) {
+        if (size == capacity) {
+            capacity *= 2;
+            buffer = g_realloc(buffer, capacity);
+        }
+        gssize n = read(fd, buffer + size, capacity - size);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            g_free(buffer);
+            return NULL;
+        }
+        if (n == 0) {
+            break;
+        }
+        size += (gsize)n;
+    }
+    *out_length = size;
+    return buffer;
+}
+
 GBytes *offline_store_read(OfflineStore *store, const gchar *url) {
+    /* The file is opened under the lock but read and decompressed outside it:
+     * a multi-MB page must not stall the UI or the other crawler worker. The
+     * fd keeps the content alive even if an eviction or clear() unlinks the
+     * name meanwhile - payload files are content-addressed and never modified
+     * in place, so what was opened stays valid. */
     g_mutex_lock(&store->lock);
     ensure_loaded_locked(store);
     OfflineEntry *entry = g_hash_table_lookup(store->index, url);
-    GBytes *bytes = NULL;
+    gint fd = -1;
+    gint encoding = ENCODING_RAW;
+    gsize plain_size = 0;
     if (entry != NULL) {
         gchar *path = g_build_filename(store->dir, entry->file, NULL);
-        gchar *contents = NULL;
-        gsize length = 0;
-        if (g_file_get_contents(path, &contents, &length, NULL)) {
-            if (entry->encoding == ENCODING_GZIP) {
-                /* Compressed at rest only: callers always get plain bytes. */
-                bytes = gzip_decompress(contents, length, (gsize)entry->size);
-                g_free(contents);
-            } else if (entry->encoding == ENCODING_ZSTD) {
-                bytes = zstd_decompress(store, contents, length, (gsize)entry->size);
-                g_free(contents);
-            } else {
-                bytes = g_bytes_new_take(contents, length);
-            }
-        }
+        fd = g_open(path, O_RDONLY, 0);
         g_free(path);
+        encoding = entry->encoding;
+        plain_size = (gsize)entry->size;
     }
     g_mutex_unlock(&store->lock);
+    if (fd < 0) {
+        return NULL;
+    }
+    gsize length = 0;
+    gchar *contents = read_fd(fd, &length);
+    close(fd);
+    if (contents == NULL) {
+        return NULL;
+    }
+    GBytes *bytes = NULL;
+    if (encoding == ENCODING_GZIP) {
+        /* Compressed at rest only: callers always get plain bytes. */
+        bytes = gzip_decompress(contents, length, plain_size);
+        g_free(contents);
+    } else if (encoding == ENCODING_ZSTD) {
+        bytes = zstd_decompress(store, contents, length, plain_size);
+        g_free(contents);
+    } else {
+        bytes = g_bytes_new_take(contents, length);
+    }
     return bytes;
 }
 
@@ -795,6 +852,45 @@ static void compact_index_locked(OfflineStore *store) {
     g_string_free(out, TRUE);
 }
 
+/* Caller holds the lock. Indexes an already-stored payload file, taking
+ * ownership of file_name and mime. Returns whether the entry survived its own
+ * eviction pass. */
+static gboolean index_payload_locked(OfflineStore *store, const gchar *url,
+                                     gchar *file_name, gchar *mime, gint64 size,
+                                     gint keep_class, gint encoding) {
+    OfflineEntry *old = g_hash_table_lookup(store->index, url);
+    if (old != NULL) {
+        store->total_size -= old->size;
+    }
+    /* Reference the new file before releasing the old one: re-putting the
+     * same content must not drop the shared file's count to zero. */
+    file_ref_locked(store, file_name);
+    if (old != NULL) {
+        file_unref_locked(store, old->file);
+    }
+    OfflineEntry *entry = g_new0(OfflineEntry, 1);
+    entry->file = file_name; /* ownership moves into the entry */
+    entry->mime = mime;      /* and so does the mime */
+    entry->time = g_get_real_time() / 1000;
+    entry->size = size;
+    entry->keep_class = keep_class;
+    entry->encoding = encoding;
+    g_hash_table_replace(store->index, g_strdup(url), entry);
+    store->total_size += entry->size;
+
+    /* Append while entry is still owned by the index: eviction below may
+     * drop (and free) the entry that was just inserted. */
+    append_index_locked(store, url, entry);
+    store->appends_since_compact++;
+    evict_if_needed_locked(store);
+    if (store->appends_since_compact >= INDEX_COMPACT_APPENDS) {
+        compact_index_locked(store);
+        store->appends_since_compact = 0;
+    }
+    /* The entry can be evicted by its own eviction pass: report that. */
+    return g_hash_table_contains(store->index, url);
+}
+
 gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *mime,
                            GBytes *data, gint keep_class) {
     gsize length = g_bytes_get_size(data);
@@ -840,6 +936,26 @@ gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *m
     gchar *uuid = g_uuid_string_random();
     gchar *temp_path = g_strdup_printf("%s.tmp-%s", path, uuid);
     g_free(uuid);
+    /* Identical content is already stored: reference that file instead of
+     * writing the same bytes again. The check is repeated under the lock
+     * because an eviction may unlink the file meanwhile; the file is
+     * content-addressed, so an existing one always holds exactly these
+     * bytes. */
+    if (g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+        g_mutex_lock(&store->lock);
+        ensure_loaded_locked(store);
+        if (g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+            gboolean kept = index_payload_locked(store, url, name, normalized_mime,
+                                                 (gint64)length, keep_class, encoding);
+            store->puts_in_flight--;
+            g_mutex_unlock(&store->lock);
+            g_free(temp_path);
+            g_free(path);
+            g_free(compressed);
+            return kept;
+        }
+        g_mutex_unlock(&store->lock);
+    }
     GError *error = NULL;
     if (!g_file_set_contents(temp_path, stored, (gssize)stored_length, &error)) {
         g_warning("offline store: could not write %s: %s", temp_path, error->message);
@@ -874,37 +990,8 @@ gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *m
     g_free(temp_path);
     g_free(path);
 
-    OfflineEntry *old = g_hash_table_lookup(store->index, url);
-    if (old != NULL) {
-        store->total_size -= old->size;
-    }
-    /* Reference the new file before releasing the old one: re-putting the
-     * same content must not drop the shared file's count to zero. */
-    file_ref_locked(store, name);
-    if (old != NULL) {
-        file_unref_locked(store, old->file);
-    }
-    OfflineEntry *entry = g_new0(OfflineEntry, 1);
-    entry->file = name;           /* ownership moves into the entry */
-    entry->mime = normalized_mime; /* and so does the mime */
-    entry->time = g_get_real_time() / 1000;
-    entry->size = (gint64)length;
-    entry->keep_class = keep_class;
-    entry->encoding = encoding;
-    g_hash_table_replace(store->index, g_strdup(url), entry);
-    store->total_size += entry->size;
-
-    /* Append while entry is still owned by the index: eviction below may
-     * drop (and free) the entry that was just inserted. */
-    append_index_locked(store, url, entry);
-    store->appends_since_compact++;
-    evict_if_needed_locked(store);
-    if (store->appends_since_compact >= INDEX_COMPACT_APPENDS) {
-        compact_index_locked(store);
-        store->appends_since_compact = 0;
-    }
-    /* The entry can be evicted by its own eviction pass: report that. */
-    gboolean kept = g_hash_table_contains(store->index, url);
+    gboolean kept = index_payload_locked(store, url, name, normalized_mime,
+                                         (gint64)length, keep_class, encoding);
     store->puts_in_flight--;
     g_mutex_unlock(&store->lock);
     return kept;

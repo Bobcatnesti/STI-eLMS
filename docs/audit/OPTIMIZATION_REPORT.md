@@ -28,7 +28,7 @@ offline store 1,555 files / 248 MB consistent with the app's own accounting.
 | OfflineStore file I/O outside the lock | UI thread no longer blocks on crawler writes | code review |
 | Memoized network check (1 s) | `GetIsNetworkAvailable` per intercepted request was costly | code review |
 | Index warm-up on a worker at startup | first intercepted request no longer parses the index on the UI thread | code review |
-| Single-file publish | one payload for the MSI | 1,368,955 B exe |
+| Single-file publish | one payload for the MSI | 1,368,955 B exe (pre-dictionary artifact); current single-file exe 1,983,969 B |
 | Persistent WebView2 profile, 100 MB disk cache, suspend when minimized | session/cache reuse, less battery | code review |
 
 Measured (dynamic audit): crawl throughput 1-2 pages/s against the live LMS;
@@ -113,3 +113,23 @@ keeping gzip readable for legacy entries.
 - Persisting extracted links per page to speed up crawl resumes.
 - Streaming non-text responses directly to disk on all platforms
   (implemented on Android only when the fix agent lands it).
+- Linux: gzip `Accept-Encoding` for crawler transfers (needs a runtime check
+  of libsoup's transparent decoding first), lazy zstd `CDict` creation, and a
+  secondary eviction index (the O(n) min-scan is ~0.2-0.5 ms per put at 10k
+  entries - not a measured bottleneck).
+
+## Loop 4 optimizations (four platform agents)
+
+Measured where the platform can actually be built on this host; Linux and
+Apple are code-review only (no Linux toolchain / no Mac).
+
+| Platform | Change | Why | Evidence |
+| --- | --- | --- | --- |
+| Android | Pooled zstd decompress context (bounded at 2) | the 256 KB dictionary was reloaded per cached page | 0.0447 -> 0.0216 ms/op, 2.1x (desktop-JVM microbench) |
+| Android | SHA-1 outside the store lock; visitor runs outside the lock; memoized online check (1 s); canonicalize fast path when the URL has no query | lock held during up to 32 MB hashing, per-entry URI parsing and a binder call per intercepted resource | code review; storecheck passes |
+| Android | Gradle configuration cache + build cache | faster repeated and CI builds | warm build 3.0 -> 2.5 s |
+| Windows | Dropped the unused WebView2 WPF assembly reference | it was bundled into the single-file exe and caused the MSB3277 conflict | exe 2,069,962 -> 1,983,969 B (-4.2%) |
+| Windows | Eviction scan without a full `HashSet` of referenced files | the set was rebuilt per put at a full store | put-at-limit 3.392 -> 2.313 ms median (-32%) |
+| Windows | Hex-validated store path join; exact-size read; single-string SHA-1 hex; theme probe paused when hidden | per-request/per-put work and allocations | code review; benchmarks within noise except the put numbers |
+| Linux | Per-thread zstd contexts; read/decompress outside the lock; skip identical content-addressed writes; no eager startup scan; no markup copy for regex matching; lazy debug formatting; settings rewritten only on change | context churn, UI stalls, duplicate writes, startup cost | code review (NOT RUN: no toolchain on this host) |
+| Apple | `@autoclosure` debug logging; one URL parse per enqueued link; filename-based orphan sweep; per-crawl `URLSession` invalidated at the end; `limitBytes` clamp | hot-path string work, allocations, session lifetime, overflow trap | code review (NOT RUN: no Mac) |

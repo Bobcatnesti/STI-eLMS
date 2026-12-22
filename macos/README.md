@@ -27,6 +27,8 @@ Then build and run from Xcode (set your signing team first).
   use `URLCache.shared`; the crawler's `URLSession` bypasses the HTTP cache
   (`.reloadIgnoringLocalCacheData`).
 - Entra ID redirects stay in the app; other hosts open in the default browser.
+  If nothing can open the link, an alert shows the URL with Copy Link, and web
+  links can optionally be opened inside the app.
 - `target="_blank"` links are loaded in the same web view so the session stays in
   one cookie jar.
 - Full-window web view with Back / Forward / Home buttons (top left,

@@ -38,6 +38,9 @@ static void debug_add(const gchar *level, const gchar *message) {
 }
 
 static void debug_add_v(const gchar *level, const gchar *format, va_list args) {
+    if (!debug_log_is_enabled()) {
+        return; /* do not even format the message */
+    }
     gchar *message = g_strdup_vprintf(format, args);
     debug_add(level, message);
     g_free(message);

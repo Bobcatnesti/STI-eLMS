@@ -41,6 +41,13 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
   the main view), so the session lands in the WebView cookie jar and persists.
 - Offline fallback screen with Retry when the page is not cached and the
   network is down.
+- A link no app can open is never swallowed: a dialog shows the URL with
+  "Copy link", and http/https links also offer "Open inside the app" (the
+  user must choose it - an external link is never redirected into the app
+  automatically).
+- If Android's WebView engine is missing or disabled, the app shows guidance
+  (update Android System WebView / Chrome from the Play Store) instead of
+  crashing. Nothing is ever installed automatically.
 
 ## Offline crawler
 

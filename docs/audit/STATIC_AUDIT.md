@@ -24,7 +24,7 @@ Nothing was modified by the audit agents.
 | --- | --- | --- | --- |
 | F-01 | High | Account switch demotes but does not delete the previous user's cache; comment claimed a wipe | BY DESIGN (user chose override), comment to be fixed |
 | F-02 | High | Response buffered fully in memory (`Long.MAX_VALUE` limit with Large files on) - OOM risk | Fix in progress (stream to disk) |
-| F-03 | Med | `pruneQueue` drains the queue; workers can conclude "done" and the crawl hangs | Fix in progress |
+| F-03 | Med | `pruneQueue` drains the queue; workers can conclude "done" and the crawl hangs | FIXED (loop 4): pruning flag serializes drain/filter/refill; run loop and workers read the flag before the queue, so a drain is never mistaken for an empty crawl |
 | F-04 | Med | Redirected responses stored/parsed under the original URL (wrong relative-link base) | Fix in progress |
 | F-05 | Med | `allowBackup=true` exposes cache/prefs to Auto Backup | Fix in progress |
 | F-06 | Med | `intent:` URLs can launch arbitrary intents | Fix in progress |
