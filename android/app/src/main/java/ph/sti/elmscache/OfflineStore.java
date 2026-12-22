@@ -10,7 +10,6 @@ import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.io.PrintWriter;
 import java.security.DigestOutputStream;
 import java.security.MessageDigest;
@@ -24,7 +23,12 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.zip.GZIPInputStream;
-import java.util.zip.GZIPOutputStream;
+
+import com.github.luben.zstd.Zstd;
+import com.github.luben.zstd.ZstdCompressCtx;
+import com.github.luben.zstd.ZstdDecompressCtx;
+import com.github.luben.zstd.ZstdInputStreamNoFinalizer;
+import com.github.luben.zstd.ZstdOutputStreamNoFinalizer;
 
 /**
  * Disk store for crawled pages/assets plus a small TSV index.
@@ -35,6 +39,17 @@ class OfflineStore {
 
     static final long DEFAULT_LIMIT_BYTES = 500L * 1024 * 1024;
 
+    /** Index encoding codes for stored payloads. */
+    static final int ENC_RAW = 0;
+    /** Legacy: gzip-compressed entries written before the zstd dictionary. */
+    static final int ENC_GZIP = 1;
+    /** zstd-compressed with the shared eLMS dictionary. */
+    static final int ENC_ZSTD = 2;
+
+    /** Trained dictionary packaged as an asset and shared by every payload. */
+    private static final String DICT_ASSET = "elms-dict.zstd";
+    private static final int ZSTD_LEVEL = 3;
+
     static final class Entry {
         final String file;
         final String mime;
@@ -43,21 +58,23 @@ class OfflineStore {
         final long size;
         /** Higher = kept longer when the store is full. */
         final int keepClass;
-        /** The stored file is gzip-compressed (text-like payloads only). */
-        final boolean gz;
+        /** How the stored file is encoded: {@link #ENC_RAW}, {@link #ENC_GZIP} or {@link #ENC_ZSTD}. */
+        final int encoding;
 
-        Entry(String file, String mime, long time, long size, int keepClass, boolean gz) {
+        Entry(String file, String mime, long time, long size, int keepClass, int encoding) {
             this.file = file;
             this.mime = mime;
             this.time = time;
             this.size = size;
             this.keepClass = keepClass;
-            this.gz = gz;
+            this.encoding = encoding;
         }
     }
 
     private final File dir;
     private final File indexPath;
+    /** Trained zstd dictionary, loaded once; null when the asset is missing. */
+    private final byte[] dict;
     private final Map<String, Entry> index = new ConcurrentHashMap<>();
     // Read outside the lock (bytes(), limitBytes()), written under it.
     private volatile long totalSize;
@@ -79,9 +96,27 @@ class OfflineStore {
         //noinspection ResultOfMethodCallIgnored
         dir.mkdirs();
         indexPath = new File(dir, "index.tsv");
+        dict = loadDictionary(context);
         int limitMb = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
                 .getInt("cache_limit_mb", (int) (DEFAULT_LIMIT_BYTES / (1024 * 1024)));
         maxTotalBytes = limitMb * 1024L * 1024L;
+    }
+
+    /** Reads the shared dictionary from the APK assets; null when unavailable. */
+    private static byte[] loadDictionary(Context context) {
+        try (InputStream in = context.getAssets().open(DICT_ASSET)) {
+            java.io.ByteArrayOutputStream out =
+                    new java.io.ByteArrayOutputStream(112 * 1024);
+            byte[] buffer = new byte[16 * 1024];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                out.write(buffer, 0, read);
+            }
+            return out.toByteArray();
+        } catch (IOException e) {
+            DebugLog.w("zstd dictionary unavailable: " + e);
+            return null;
+        }
     }
 
     /** Parses the index on first use instead of on the main thread at startup. */
@@ -115,10 +150,10 @@ class OfflineStore {
                 if (parts.length >= 5) {
                     try {
                         int keepClass = parts.length >= 6 ? Integer.parseInt(parts[5]) : 0;
-                        // 7th column added later: old index lines mean "plain".
-                        boolean gz = parts.length >= 7 && "1".equals(parts[6]);
+                        // 7th column: 0 raw, 1 gzip (legacy), 2 zstd+dictionary.
+                        int encoding = parseEncoding(parts.length >= 7 ? parts[6] : "0");
                         Entry entry = new Entry(parts[1], parts[2],
-                                Long.parseLong(parts[3]), Long.parseLong(parts[4]), keepClass, gz);
+                                Long.parseLong(parts[3]), Long.parseLong(parts[4]), keepClass, encoding);
                         Entry old = index.put(parts[0], entry);
                         if (old != null) {
                             totalSize -= old.size;
@@ -175,8 +210,8 @@ class OfflineStore {
             return null;
         }
         try {
-            // The WebView always gets plain bytes: a gz entry is decompressed
-            // on read, so no Content-Encoding header is needed.
+            // The WebView always gets plain bytes: compressed entries are
+            // decoded on read, so no Content-Encoding header is needed.
             InputStream in = openStored(entry, file);
             String mime = entry.mime.toLowerCase(Locale.US);
             boolean textual = mime.startsWith("text/") || mime.contains("json")
@@ -187,16 +222,26 @@ class OfflineStore {
         }
     }
 
-    /** Opens a stored payload, decompressing it when it was stored gzipped. */
-    private static InputStream openStored(Entry entry, File file) throws IOException {
+    /** Opens a stored payload, decoding it according to its index encoding. */
+    private InputStream openStored(Entry entry, File file) throws IOException {
         InputStream in = new FileInputStream(file);
-        if (!entry.gz) {
-            return in;
-        }
         try {
-            return new GZIPInputStream(in, 16 * 1024);
+            switch (entry.encoding) {
+                case ENC_GZIP:
+                    // Legacy entries written before the zstd dictionary.
+                    return new GZIPInputStream(in, 16 * 1024);
+                case ENC_ZSTD:
+                    if (dict == null) {
+                        throw new IOException("zstd dictionary missing");
+                    }
+                    ZstdInputStreamNoFinalizer zstd = new ZstdInputStreamNoFinalizer(in);
+                    zstd.setDict(dict);
+                    return zstd;
+                default:
+                    return in;
+            }
         } catch (IOException e) {
-            // Corrupt gzip header: don't leak the file handle.
+            // Corrupt header: don't leak the file handle.
             in.close();
             throw e;
         }
@@ -218,15 +263,63 @@ class OfflineStore {
         if (!file.isFile()) {
             return null;
         }
-        try (InputStream in = openStored(entry, file)) {
-            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        try {
+            if (entry.encoding == ENC_ZSTD) {
+                return zstdDecompress(readFile(file));
+            }
+            try (InputStream in = openStored(entry, file)) {
+                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                byte[] buffer = new byte[16 * 1024];
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    out.write(buffer, 0, read);
+                }
+                return out.toByteArray();
+            }
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static byte[] readFile(File file) throws IOException {
+        try (InputStream in = new FileInputStream(file)) {
+            java.io.ByteArrayOutputStream out =
+                    new java.io.ByteArrayOutputStream((int) Math.min(file.length(), 1 << 20));
             byte[] buffer = new byte[16 * 1024];
             int read;
             while ((read = in.read(buffer)) != -1) {
                 out.write(buffer, 0, read);
             }
             return out.toByteArray();
-        } catch (IOException e) {
+        }
+    }
+
+    /** @return the plain bytes, or null when the payload or dictionary is unusable. */
+    private byte[] zstdDecompress(byte[] stored) {
+        if (stored == null || dict == null) {
+            return null;
+        }
+        try {
+            long size = Zstd.getFrameContentSize(stored);
+            if (size > 0 && size <= Integer.MAX_VALUE) {
+                try (ZstdDecompressCtx ctx = new ZstdDecompressCtx()) {
+                    ctx.loadDict(dict);
+                    return ctx.decompress(stored, (int) size);
+                }
+            }
+            // Streamed entries do not record the content size: decode as a stream.
+            try (ZstdInputStreamNoFinalizer in = new ZstdInputStreamNoFinalizer(
+                    new java.io.ByteArrayInputStream(stored))) {
+                in.setDict(dict);
+                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                byte[] buffer = new byte[16 * 1024];
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    out.write(buffer, 0, read);
+                }
+                return out.toByteArray();
+            }
+        } catch (IOException | RuntimeException e) {
             return null;
         }
     }
@@ -237,12 +330,16 @@ class OfflineStore {
         if (data.length > maxTotalBytes) {
             return false;
         }
-        boolean gz = isTextualMime(mime);
-        byte[] stored = gz ? gzip(data) : data;
-        if (stored == null) {
-            // Out of heap while compressing: keep the page uncompressed.
-            stored = data;
-            gz = false;
+        // Textual payloads go through zstd+dictionary; keep the raw bytes when
+        // compression does not actually shrink them.
+        int encoding = ENC_RAW;
+        byte[] stored = data;
+        if (isTextualMime(mime)) {
+            byte[] compressed = zstdCompress(data);
+            if (compressed != null && compressed.length < data.length) {
+                stored = compressed;
+                encoding = ENC_ZSTD;
+            }
         }
         // Files are named by content, so identical payloads share one file.
         String name = sha1(stored);
@@ -250,7 +347,7 @@ class OfflineStore {
             return false;
         }
         Entry old = index.put(url,
-                new Entry(name, mime, System.currentTimeMillis(), stored.length, keepClass, gz));
+                new Entry(name, mime, System.currentTimeMillis(), stored.length, keepClass, encoding));
         if (old != null) {
             totalSize -= old.size;
             if (!old.file.equals(name)) {
@@ -279,22 +376,20 @@ class OfflineStore {
     boolean putStream(String url, String mime, InputStream in, long maxBytes, int keepClass) {
         ensureLoaded();
         long limit = maxBytes <= 0 ? maxTotalBytes : Math.min(maxBytes, maxTotalBytes);
-        boolean gz = isTextualMime(mime);
-        MessageDigest digest;
+        MessageDigest rawDigest;
         try {
-            digest = MessageDigest.getInstance("SHA-1");
+            rawDigest = MessageDigest.getInstance("SHA-1");
         } catch (Exception e) {
             return false;
         }
-        // Stream to a temp file outside the lock: a big download must not
-        // stall the notification or a concurrent settings change. The digest
-        // sits under the gzip wrapper, so it hashes the stored bytes.
+        // First pass: the raw body to a temp file outside the lock, so a big
+        // download never stalls the notification or a settings change. The
+        // digest hashes the raw bytes in case no compression is kept.
         File temp = new File(dir, "stream." + Thread.currentThread().getId() + ".tmp");
         long written = 0;
         boolean tooBig = false;
         try (FileOutputStream fos = new FileOutputStream(temp)) {
-            DigestOutputStream hashed = new DigestOutputStream(fos, digest);
-            OutputStream out = gz ? new GZIPOutputStream(hashed, 64 * 1024) : hashed;
+            DigestOutputStream hashed = new DigestOutputStream(fos, rawDigest);
             byte[] buffer = new byte[64 * 1024];
             int read;
             while ((read = in.read(buffer)) != -1) {
@@ -303,13 +398,7 @@ class OfflineStore {
                     tooBig = true;
                     break;
                 }
-                out.write(buffer, 0, read);
-            }
-            if (!tooBig) {
-                if (out instanceof GZIPOutputStream) {
-                    ((GZIPOutputStream) out).finish();
-                }
-                out.flush();
+                hashed.write(buffer, 0, read);
             }
         } catch (IOException e) {
             //noinspection ResultOfMethodCallIgnored
@@ -322,14 +411,41 @@ class OfflineStore {
             DebugLog.d("skip oversized stream " + url);
             return false;
         }
-        String name = hex(digest.digest());
-        File file = new File(dir, name);
-        long storedSize = temp.length();
-        boolean fresh = !file.isFile();
-        if (fresh) {
-            if (!temp.renameTo(file)) {
+        // Second pass for text: compress the temp file with the dictionary and
+        // keep whichever representation is smaller, hashing the kept bytes.
+        File storedFile = temp;
+        MessageDigest digest = rawDigest;
+        int encoding = ENC_RAW;
+        if (isTextualMime(mime)) {
+            File compressed =
+                    new File(dir, "stream." + Thread.currentThread().getId() + ".zst.tmp");
+            MessageDigest compressedDigest;
+            try {
+                compressedDigest = MessageDigest.getInstance("SHA-1");
+            } catch (Exception e) {
+                compressedDigest = null;
+            }
+            if (compressedDigest != null
+                    && zstdCompressFile(temp, compressed, compressedDigest)
+                    && compressed.length() < temp.length()) {
                 //noinspection ResultOfMethodCallIgnored
                 temp.delete();
+                storedFile = compressed;
+                digest = compressedDigest;
+                encoding = ENC_ZSTD;
+            } else {
+                //noinspection ResultOfMethodCallIgnored
+                compressed.delete();
+            }
+        }
+        String name = hex(digest.digest());
+        File file = new File(dir, name);
+        long storedSize = storedFile.length();
+        boolean fresh = !file.isFile();
+        if (fresh) {
+            if (!storedFile.renameTo(file)) {
+                //noinspection ResultOfMethodCallIgnored
+                storedFile.delete();
                 if (!file.isFile()) {
                     return false;
                 }
@@ -339,7 +455,7 @@ class OfflineStore {
         } else {
             // Identical content is already stored: keep the existing file.
             //noinspection ResultOfMethodCallIgnored
-            temp.delete();
+            storedFile.delete();
             storedSize = file.length();
         }
         synchronized (this) {
@@ -350,7 +466,7 @@ class OfflineStore {
                 return false;
             }
             Entry old = index.put(url,
-                    new Entry(name, mime, System.currentTimeMillis(), storedSize, keepClass, gz));
+                    new Entry(name, mime, System.currentTimeMillis(), storedSize, keepClass, encoding));
             if (old != null) {
                 totalSize -= old.size;
                 if (!old.file.equals(name)) {
@@ -416,11 +532,22 @@ class OfflineStore {
         }
     }
 
-    /** One TSV line: url, file, mime, time, size, keepClass, gz (old parsers read 6 columns). */
+    /** One TSV line: url, file, mime, time, size, keepClass, encoding (old parsers read 6 columns). */
     private static String indexLine(String url, Entry entry) {
         return url + "\t" + entry.file + "\t" + entry.mime + "\t"
                 + entry.time + "\t" + entry.size + "\t" + entry.keepClass
-                + "\t" + (entry.gz ? 1 : 0);
+                + "\t" + entry.encoding;
+    }
+
+    /** Unknown or missing codes mean raw: old index lines had no 7th column. */
+    private static int parseEncoding(String value) {
+        if ("1".equals(value)) {
+            return ENC_GZIP;
+        }
+        if ("2".equals(value)) {
+            return ENC_ZSTD;
+        }
+        return ENC_RAW;
     }
 
     private synchronized void compactIndex() {
@@ -449,7 +576,8 @@ class OfflineStore {
         ensureLoaded();
         for (Map.Entry<String, Entry> item : index.entrySet()) {
             Entry old = item.getValue();
-            item.setValue(new Entry(old.file, old.mime, old.time, old.size, keepClass, old.gz));
+            item.setValue(new Entry(old.file, old.mime, old.time, old.size, keepClass,
+                    old.encoding));
         }
         compactIndex();
     }
@@ -488,8 +616,8 @@ class OfflineStore {
 
     /**
      * True for text-like payloads (HTML, CSS, JS, JSON, XML, SVG...): they
-     * gzip to a fraction of their size. Images, video, audio, PDF and ZIP are
-     * already compressed and are stored as-is.
+     * compress to a fraction of their size. Images, video, audio, PDF and ZIP
+     * are already compressed and are stored as-is.
      */
     static boolean isTextualMime(String mime) {
         if (mime == null) {
@@ -501,17 +629,40 @@ class OfflineStore {
                 || m.contains("svg");
     }
 
-    /** @return the gzipped bytes, or null when the heap could not hold them. */
-    private static byte[] gzip(byte[] data) {
-        try {
-            java.io.ByteArrayOutputStream out =
-                    new java.io.ByteArrayOutputStream(Math.max(64, data.length / 2));
-            try (GZIPOutputStream gz = new GZIPOutputStream(out)) {
-                gz.write(data);
-            }
-            return out.toByteArray();
-        } catch (IOException | OutOfMemoryError e) {
+    /** @return zstd+dictionary bytes, or null when unavailable or out of heap. */
+    private byte[] zstdCompress(byte[] data) {
+        if (dict == null) {
             return null;
+        }
+        try (ZstdCompressCtx ctx = new ZstdCompressCtx()) {
+            ctx.setLevel(ZSTD_LEVEL);
+            ctx.setContentSize(true);
+            ctx.loadDict(dict);
+            return ctx.compress(data);
+        } catch (RuntimeException | OutOfMemoryError e) {
+            return null;
+        }
+    }
+
+    /** Compresses a file into another with the dictionary, hashing the output. */
+    private boolean zstdCompressFile(File source, File target, MessageDigest digest) {
+        if (dict == null) {
+            return false;
+        }
+        try (FileInputStream in = new FileInputStream(source);
+             DigestOutputStream hashed =
+                     new DigestOutputStream(new FileOutputStream(target), digest);
+             ZstdOutputStreamNoFinalizer out = new ZstdOutputStreamNoFinalizer(hashed)) {
+            out.setLevel(ZSTD_LEVEL);
+            out.setDict(dict);
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                out.write(buffer, 0, read);
+            }
+            return true;
+        } catch (IOException | RuntimeException e) {
+            return false;
         }
     }
 

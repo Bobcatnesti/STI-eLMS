@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-  <!-- Standalone check for OfflineStore (gzip-at-rest, dedupe, index reload).
+  <!-- Standalone check for OfflineStore (zstd-at-rest, dedupe, index reload).
        It links the app's real source file and runs against a temp directory,
        so it never touches the user's cache. Run: dotnet run -c Release -->
   <PropertyGroup>
@@ -14,6 +14,10 @@
 
   <ItemGroup>
     <Compile Include="..\..\OfflineStore.cs" Link="OfflineStore.cs" />
+    <EmbeddedResource Include="..\..\..\..\assets\elms-dict.zstd"
+                      Link="elms-dict.zstd"
+                      LogicalName="elms-dict.zstd" />
+    <PackageReference Include="ZstdSharp.Port" Version="0.9.1" />
   </ItemGroup>
 
 </Project>

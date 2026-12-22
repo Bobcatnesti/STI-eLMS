@@ -6,6 +6,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using ZstdSharp;
 
 namespace STIeLMSCache;
 
@@ -17,8 +18,8 @@ internal sealed class OfflineEntry
     /// <summary>Stored (post-compression) bytes on disk.</summary>
     public long Size;
     public int KeepClass;
-    /// <summary>The stored file is gzip-compressed (text-like payloads only).</summary>
-    public bool Gz;
+    /// <summary>How the stored file is encoded: 0 raw, 1 gzip (legacy), 2 zstd+dictionary.</summary>
+    public int Encoding;
 }
 
 /// <summary>
@@ -27,6 +28,19 @@ internal sealed class OfflineEntry
 /// </summary>
 internal sealed class OfflineStore
 {
+    /// <summary>Index encoding codes for stored payloads.</summary>
+    public const int EncRaw = 0;
+    /// <summary>Legacy: gzip-compressed entries written before the zstd dictionary.</summary>
+    public const int EncGzip = 1;
+    /// <summary>zstd-compressed with the shared eLMS dictionary.</summary>
+    public const int EncZstd = 2;
+
+    /// <summary>Trained dictionary embedded in the assembly and shared by every payload.</summary>
+    private const string DictionaryResource = "elms-dict.zstd";
+    private const int ZstdLevel = 3;
+
+    private static readonly Lazy<byte[]?> LazyDictionary = new(LoadDictionary);
+
     // Lazy<T> in its default mode guarantees thread-safe, exactly-once
     // construction - _instance ??= was a race between the crawler and UI.
     private static readonly Lazy<OfflineStore> LazyInstance = new(() => new OfflineStore());
@@ -131,8 +145,8 @@ internal sealed class OfflineStore
                                 Time = long.Parse(parts[3]),
                                 Size = long.Parse(parts[4]),
                                 KeepClass = parts.Length > 5 ? int.Parse(parts[5]) : 0,
-                                // 7th column added later: old index lines mean "plain".
-                                Gz = parts.Length > 6 && parts[6] == "1"
+                                // 7th column: 0 raw, 1 gzip (legacy), 2 zstd+dictionary.
+                                Encoding = ParseEncoding(parts.Length > 6 ? parts[6] : "0")
                             };
                             loaded[parts[0]] = entry;
                         }
@@ -251,7 +265,7 @@ internal sealed class OfflineStore
         EnsureLoaded();
         string file;
         string mime;
-        bool gz;
+        int encoding;
         lock (_lock)
         {
             if (!_index.TryGetValue(url, out OfflineEntry? entry))
@@ -260,7 +274,7 @@ internal sealed class OfflineStore
             }
             file = entry.File;
             mime = entry.Mime;
-            gz = entry.Gz;
+            encoding = entry.Encoding;
         }
         if (!TryResolveFile(file, out string path))
         {
@@ -274,20 +288,38 @@ internal sealed class OfflineStore
             var stream = new FileStream(path, FileMode.Open,
                 FileAccess.Read, FileShare.Read | FileShare.Delete,
                 64 * 1024, FileOptions.SequentialScan);
-            if (!gz)
+            if (encoding == EncRaw)
             {
                 return (stream, mime);
             }
-            // WebView2 needs an IStream it can query and seek; GZipStream is
-            // neither, so a compressed payload is inflated into memory first.
-            // Only text is compressed, and text responses are small.
+            // WebView2 needs an IStream it can query and seek; the compression
+            // streams are neither, so a compressed payload is inflated into
+            // memory first. Only text is compressed, and text responses are small.
             using (stream)
-            using (var gzip = new GZipStream(stream, CompressionMode.Decompress))
             {
                 var buffer = new MemoryStream();
                 try
                 {
-                    gzip.CopyTo(buffer);
+                    if (encoding == EncGzip)
+                    {
+                        using var gzip = new GZipStream(stream, CompressionMode.Decompress);
+                        gzip.CopyTo(buffer);
+                    }
+                    else if (encoding == EncZstd)
+                    {
+                        byte[]? plain = ZstdDecompress(ReadAll(stream));
+                        if (plain == null)
+                        {
+                            buffer.Dispose();
+                            return null;
+                        }
+                        buffer.Write(plain, 0, plain.Length);
+                    }
+                    else
+                    {
+                        buffer.Dispose();
+                        return null;
+                    }
                 }
                 catch
                 {
@@ -312,7 +344,7 @@ internal sealed class OfflineStore
     {
         EnsureLoaded();
         string file;
-        bool gz;
+        int encoding;
         lock (_lock)
         {
             if (!_index.TryGetValue(url, out OfflineEntry? entry))
@@ -320,7 +352,7 @@ internal sealed class OfflineStore
                 return null;
             }
             file = entry.File;
-            gz = entry.Gz;
+            encoding = entry.Encoding;
         }
         if (!TryResolveFile(file, out string path))
         {
@@ -330,16 +362,24 @@ internal sealed class OfflineStore
         {
             using var stream = new FileStream(path, FileMode.Open,
                 FileAccess.Read, FileShare.Read | FileShare.Delete);
-            if (!gz)
+            if (encoding == EncRaw)
             {
                 using var plain = new MemoryStream();
                 stream.CopyTo(plain);
                 return plain.ToArray();
             }
-            using var gzip = new GZipStream(stream, CompressionMode.Decompress);
-            using var inflated = new MemoryStream();
-            gzip.CopyTo(inflated);
-            return inflated.ToArray();
+            if (encoding == EncGzip)
+            {
+                using var gzip = new GZipStream(stream, CompressionMode.Decompress);
+                using var inflated = new MemoryStream();
+                gzip.CopyTo(inflated);
+                return inflated.ToArray();
+            }
+            if (encoding == EncZstd)
+            {
+                return ZstdDecompress(ReadAll(stream));
+            }
+            return null;
         }
         catch (IOException)
         {
@@ -367,8 +407,19 @@ internal sealed class OfflineStore
         {
             return false;
         }
-        bool gz = IsTextualMime(mime);
-        byte[] stored = gz ? Gzip(data) : data;
+        // Textual payloads go through zstd+dictionary; keep the raw bytes when
+        // compression does not actually shrink them.
+        int encoding = EncRaw;
+        byte[] stored = data;
+        if (IsTextualMime(mime))
+        {
+            byte[]? compressed = ZstdCompress(data);
+            if (compressed != null && compressed.Length < data.Length)
+            {
+                stored = compressed;
+                encoding = EncZstd;
+            }
+        }
         // Files are named by content, so identical payloads share one file.
         string name = Sha1(stored);
         // The payload write, the index update and the index append share
@@ -388,7 +439,7 @@ internal sealed class OfflineStore
                 Time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 Size = stored.Length,
                 KeepClass = keepClass,
-                Gz = gz
+                Encoding = encoding
             };
             List<string> evicted;
             string? replaced;
@@ -496,9 +547,17 @@ internal sealed class OfflineStore
         writer.WriteLine(IndexLine(url, entry));
     }
 
-    /// <summary>One TSV line: url, file, mime, time, size, keepClass, gz (old parsers read 6 columns).</summary>
+    /// <summary>One TSV line: url, file, mime, time, size, keepClass, encoding (old parsers read 6 columns).</summary>
     private static string IndexLine(string url, OfflineEntry entry) =>
-        $"{url}\t{entry.File}\t{entry.Mime}\t{entry.Time}\t{entry.Size}\t{entry.KeepClass}\t{(entry.Gz ? 1 : 0)}";
+        $"{url}\t{entry.File}\t{entry.Mime}\t{entry.Time}\t{entry.Size}\t{entry.KeepClass}\t{entry.Encoding}";
+
+    /// <summary>Unknown or missing codes mean raw: old index lines had no 7th column.</summary>
+    private static int ParseEncoding(string value) => value switch
+    {
+        "1" => EncGzip,
+        "2" => EncZstd,
+        _ => EncRaw
+    };
 
     private void CompactIndex()
     {
@@ -561,7 +620,7 @@ internal sealed class OfflineStore
                     Time = old.Time,
                     Size = old.Size,
                     KeepClass = keepClass,
-                    Gz = old.Gz
+                    Encoding = old.Encoding
                 };
             }
         }
@@ -620,8 +679,8 @@ internal sealed class OfflineStore
 
     /// <summary>
     /// True for text-like payloads (HTML, CSS, JS, JSON, XML, SVG...): they
-    /// gzip to a fraction of their size. Images, video, audio, PDF and ZIP are
-    /// already compressed and are stored as-is.
+    /// compress to a fraction of their size. Images, video, audio, PDF and ZIP
+    /// are already compressed and are stored as-is.
     /// </summary>
     private static bool IsTextualMime(string mime)
     {
@@ -631,14 +690,72 @@ internal sealed class OfflineStore
             || m.Contains("svg");
     }
 
-    private static byte[] Gzip(byte[] data)
+    /// <summary>Reads the shared dictionary once from the embedded resource.</summary>
+    private static byte[]? LoadDictionary()
     {
-        using var output = new MemoryStream();
-        using (var gzip = new GZipStream(output, CompressionLevel.Optimal, leaveOpen: true))
+        try
         {
-            gzip.Write(data, 0, data.Length);
+            using Stream? stream = typeof(OfflineStore).Assembly
+                .GetManifestResourceStream(DictionaryResource);
+            if (stream == null)
+            {
+                return null;
+            }
+            using var buffer = new MemoryStream();
+            stream.CopyTo(buffer);
+            return buffer.ToArray();
         }
-        return output.ToArray();
+        catch (IOException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>@return zstd+dictionary bytes, or null when unavailable.</summary>
+    private static byte[]? ZstdCompress(byte[] data)
+    {
+        byte[]? dict = LazyDictionary.Value;
+        if (dict == null)
+        {
+            return null;
+        }
+        try
+        {
+            using var compressor = new Compressor(ZstdLevel);
+            compressor.LoadDictionary(dict);
+            return compressor.Wrap(data).ToArray();
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>@return the plain bytes, or null when the payload or dictionary is unusable.</summary>
+    private static byte[]? ZstdDecompress(byte[] stored)
+    {
+        byte[]? dict = LazyDictionary.Value;
+        if (dict == null)
+        {
+            return null;
+        }
+        try
+        {
+            using var decompressor = new Decompressor();
+            decompressor.LoadDictionary(dict);
+            return decompressor.Unwrap(stored).ToArray();
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private static byte[] ReadAll(Stream stream)
+    {
+        using var buffer = new MemoryStream();
+        stream.CopyTo(buffer);
+        return buffer.ToArray();
     }
 
     /// <summary>

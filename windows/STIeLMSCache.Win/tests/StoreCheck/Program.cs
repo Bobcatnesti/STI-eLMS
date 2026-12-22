@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Text;
 using STIeLMSCache;
 
@@ -5,9 +6,11 @@ namespace StoreCheck;
 
 /// <summary>
 /// Exercises the real OfflineStore against a temp directory:
-/// - a text page is gzipped at rest, read back identical (also after reload);
+/// - a text page is zstd+dictionary compressed at rest (code 2), read back
+///   identical (also after reload);
+/// - a legacy gzip entry (code 1) still reads;
 /// - two URLs with identical content share one file;
-/// - binary payloads are stored as-is;
+/// - binary payloads are stored raw (code 0);
 /// - a 6-column (old) index still loads and reads;
 /// - eviction never deletes a file another entry still references;
 /// - concurrent writers and readers stay consistent.
@@ -39,7 +42,8 @@ internal static class Program
         Directory.CreateDirectory(Root);
         try
         {
-            GzipRoundTrip();
+            ZstdRoundTrip();
+            LegacyGzipEntry();
             Dedupe();
             BinaryStoredRaw();
             OldIndexFormat();
@@ -62,9 +66,9 @@ internal static class Program
 
     // ------------------------------------------------------------------ tests
 
-    private static void GzipRoundTrip()
+    private static void ZstdRoundTrip()
     {
-        Console.WriteLine("-- gzip round trip, reload from disk");
+        Console.WriteLine("-- zstd+dictionary round trip, reload from disk");
         string dir = NewDir("roundtrip");
         const string url = "https://elms.sti.edu/student_course/123/";
         byte[] page = Encoding.UTF8.GetBytes(HtmlPage(80 * 1024));
@@ -76,10 +80,10 @@ internal static class Program
 
         string file = IndexFileOf(dir, url);
         byte[] raw = File.ReadAllBytes(Path.Combine(dir, file));
-        Check(raw.Length >= 2 && raw[0] == 0x1f && raw[1] == 0x8b, "payload on disk is gzip");
+        Check(IsZstd(raw), "payload on disk is zstd");
         Check(raw.Length < page.Length / 4,
             $"80 KB page stored as {raw.Length} bytes ({Percent(raw.Length, page.Length)})");
-        Check(IndexGzColumn(dir, url) == "1", "index line marks gz=1");
+        Check(IndexEncodingColumn(dir, url) == "2", "index line marks encoding=2");
 
         var reloaded = new OfflineStore(dir);
         Check(reloaded.Count == 1, "index reloaded from disk");
@@ -93,6 +97,37 @@ internal static class Program
             open.Value.Stream.CopyTo(copy);
             open.Value.Stream.Dispose();
             Check(copy.ToArray().SequenceEqual(page), "open stream returns identical bytes");
+        }
+    }
+
+    private static void LegacyGzipEntry()
+    {
+        Console.WriteLine("-- legacy gzip entry (code 1) still reads");
+        string dir = NewDir("legacygzip");
+        const string url = "https://elms.sti.edu/legacy/page";
+        byte[] data = Encoding.UTF8.GetBytes(HtmlPage(32 * 1024));
+        using var buffer = new MemoryStream();
+        using (var gzip = new GZipStream(buffer, CompressionLevel.Optimal, leaveOpen: true))
+        {
+            gzip.Write(data);
+        }
+        byte[] stored = buffer.ToArray();
+        const string name = "fedcba9876543210fedcba9876543210fedcba98";
+        File.WriteAllBytes(Path.Combine(dir, name), stored);
+        File.WriteAllText(Path.Combine(dir, "index.tsv"),
+            url + "\t" + name + "\ttext/html\t123\t" + stored.Length + "\t3\t1\n");
+
+        var store = new OfflineStore(dir);
+        Check(store.Count == 1, "legacy gzip line parsed");
+        Check(store.Read(url)!.SequenceEqual(data), "legacy gzip entry reads identical bytes");
+        var open = store.Open(url);
+        Check(open != null, "legacy gzip entry opens");
+        if (open != null)
+        {
+            using var copy = new MemoryStream();
+            open.Value.Stream.CopyTo(copy);
+            open.Value.Stream.Dispose();
+            Check(copy.ToArray().SequenceEqual(data), "legacy gzip entry opens identical bytes");
         }
     }
 
@@ -132,7 +167,7 @@ internal static class Program
         Check(store.Put(url, "image/png", png, 5), "put png");
         byte[] raw = File.ReadAllBytes(Path.Combine(dir, IndexFileOf(dir, url)));
         Check(raw.SequenceEqual(png), "stored bytes are the original png");
-        Check(IndexGzColumn(dir, url) == "0", "index line marks gz=0");
+        Check(IndexEncodingColumn(dir, url) == "0", "index line marks encoding=0");
         Check(store.Read(url)!.SequenceEqual(png), "read returns identical bytes");
     }
 
@@ -283,7 +318,7 @@ internal static class Program
         throw new InvalidOperationException("no index entry for " + url);
     }
 
-    private static string? IndexGzColumn(string dir, string url)
+    private static string? IndexEncodingColumn(string dir, string url)
     {
         foreach (string line in File.ReadLines(Path.Combine(dir, "index.tsv")))
         {
@@ -295,6 +330,9 @@ internal static class Program
         }
         return null;
     }
+
+    private static bool IsZstd(byte[] data) =>
+        data.Length >= 4 && data[0] == 0x28 && data[1] == 0xb5 && data[2] == 0x2f && data[3] == 0xfd;
 
     private static byte[] RandomBytes(int length, int seed)
     {

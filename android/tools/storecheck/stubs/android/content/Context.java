@@ -1,5 +1,7 @@
 package android.content;
 
+import android.content.res.AssetManager;
+
 import java.io.File;
 
 /** Minimal stand-in so OfflineStore can run on a desktop JVM. */
@@ -19,6 +21,10 @@ public class Context {
 
     public File getFilesDir() {
         return filesDir;
+    }
+
+    public AssetManager getAssets() {
+        return new AssetManager();
     }
 
     public SharedPreferences getSharedPreferences(String name, int mode) {

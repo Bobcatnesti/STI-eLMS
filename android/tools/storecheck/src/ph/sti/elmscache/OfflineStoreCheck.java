@@ -18,9 +18,11 @@ import java.util.Random;
 
 /**
  * Exercises the real OfflineStore on the desktop JVM (Android stubs):
- * - a text page is gzipped at rest, read back identical (also after reload);
+ * - a text page is zstd+dictionary compressed at rest (code 2), read back
+ *   identical (also after reload);
+ * - a legacy gzip entry (code 1) still reads;
  * - two URLs with identical content share one file;
- * - binary payloads are stored as-is;
+ * - binary payloads are stored raw (code 0);
  * - a 6-column (old) index still loads and reads;
  * - streamed text is compressed too, streamed binary is not;
  * - eviction never deletes a file another entry still references;
@@ -37,7 +39,8 @@ public final class OfflineStoreCheck {
     public static void main(String[] args) throws Exception {
         root = Files.createTempDirectory("storecheck").toFile();
         try {
-            gzipRoundTrip();
+            zstdRoundTrip();
+            legacyGzipEntry();
             dedupe();
             binaryStoredRaw();
             oldIndexFormat();
@@ -55,8 +58,8 @@ public final class OfflineStoreCheck {
 
     // ------------------------------------------------------------------ tests
 
-    private static void gzipRoundTrip() throws Exception {
-        System.out.println("-- gzip round trip, reload from disk");
+    private static void zstdRoundTrip() throws Exception {
+        System.out.println("-- zstd+dictionary round trip, reload from disk");
         File files = newFilesDir("roundtrip");
         OfflineStore store = freshStore(files);
         String url = "https://elms.sti.edu/student_course/123/";
@@ -68,11 +71,11 @@ public final class OfflineStoreCheck {
 
         String file = indexFileOf(storeDir(files), url);
         byte[] raw = Files.readAllBytes(new File(storeDir(files), file).toPath());
-        check(raw.length >= 2 && raw[0] == 0x1f && raw[1] == (byte) 0x8b,
-                "payload on disk is gzip");
+        check(isZstd(raw), "payload on disk is zstd");
         check(raw.length < page.length / 4, "80 KB page stored as " + raw.length
                 + " bytes (" + (raw.length * 100 / page.length) + "% of the original)");
-        check("1".equals(indexGzColumn(storeDir(files), url)), "index line marks gz=1");
+        check("2".equals(indexEncodingColumn(storeDir(files), url)),
+                "index line marks encoding=2");
 
         OfflineStore reloaded = freshStore(files);
         check(reloaded.count() == 1, "index reloaded from disk");
@@ -84,6 +87,33 @@ public final class OfflineStoreCheck {
             check(Arrays.equals(page, readAll(response.getData())),
                     "open stream returns identical bytes");
         }
+    }
+
+    private static void legacyGzipEntry() throws Exception {
+        System.out.println("-- legacy gzip entry (code 1) still reads");
+        File files = newFilesDir("legacygzip");
+        File dir = storeDir(files);
+        //noinspection ResultOfMethodCallIgnored
+        dir.mkdirs();
+        String url = "https://elms.sti.edu/legacy/page";
+        byte[] data = htmlPage(32 * 1024).getBytes(StandardCharsets.UTF_8);
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        try (java.util.zip.GZIPOutputStream gz = new java.util.zip.GZIPOutputStream(buffer)) {
+            gz.write(data);
+        }
+        byte[] stored = buffer.toByteArray();
+        String name = "fedcba9876543210fedcba9876543210fedcba98";
+        Files.write(new File(dir, name).toPath(), stored);
+        Files.write(new File(dir, "index.tsv").toPath(),
+                (url + "\t" + name + "\ttext/html\t123\t" + stored.length + "\t3\t1\n")
+                        .getBytes(StandardCharsets.UTF_8));
+
+        OfflineStore store = freshStore(files);
+        check(store.count() == 1, "legacy gzip line parsed");
+        check(Arrays.equals(data, store.read(url)), "legacy gzip entry reads identical bytes");
+        WebResourceResponse response = store.open(url);
+        check(response != null && Arrays.equals(data, readAll(response.getData())),
+                "legacy gzip entry opens identical bytes");
     }
 
     private static void dedupe() throws Exception {
@@ -121,7 +151,8 @@ public final class OfflineStoreCheck {
         byte[] raw = Files.readAllBytes(
                 new File(storeDir(files), indexFileOf(storeDir(files), url)).toPath());
         check(Arrays.equals(png, raw), "stored bytes are the original png");
-        check("0".equals(indexGzColumn(storeDir(files), url)), "index line marks gz=0");
+        check("0".equals(indexEncodingColumn(storeDir(files), url)),
+                "index line marks encoding=0");
         check(Arrays.equals(png, store.read(url)), "read returns identical bytes");
     }
 
@@ -159,8 +190,9 @@ public final class OfflineStoreCheck {
                 "putStream stores text");
         byte[] rawText = Files.readAllBytes(
                 new File(storeDir(files), indexFileOf(storeDir(files), textUrl)).toPath());
-        check(rawText.length >= 2 && rawText[0] == 0x1f && rawText[1] == (byte) 0x8b,
-                "streamed text is gzip on disk");
+        check(isZstd(rawText), "streamed text is zstd on disk");
+        check("2".equals(indexEncodingColumn(storeDir(files), textUrl)),
+                "streamed text marks encoding=2");
         check(Arrays.equals(text, store.read(textUrl)), "streamed text reads identical bytes");
 
         check(store.putStream(binUrl, "application/octet-stream",
@@ -321,7 +353,7 @@ public final class OfflineStoreCheck {
         throw new IllegalStateException("no index entry for " + url);
     }
 
-    private static String indexGzColumn(File dir, String url) throws Exception {
+    private static String indexEncodingColumn(File dir, String url) throws Exception {
         for (String line : Files.readAllLines(new File(dir, "index.tsv").toPath())) {
             String[] parts = line.split("\t");
             if (parts.length >= 2 && parts[0].equals(url)) {
@@ -329,6 +361,11 @@ public final class OfflineStoreCheck {
             }
         }
         return null;
+    }
+
+    private static boolean isZstd(byte[] data) {
+        return data.length >= 4 && data[0] == 0x28 && data[1] == (byte) 0xb5
+                && data[2] == 0x2f && data[3] == (byte) 0xfd;
     }
 
     private static int payloadFiles(File dir) {

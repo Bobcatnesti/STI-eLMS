@@ -72,12 +72,16 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
   streamed straight to disk, so large files never sit in the heap.
 - Cached copies are served back to the WebView when offline or in cache-first
   mode, so previously crawled parts of the site stay browsable.
-- Text-like payloads (HTML, CSS, JS, JSON, XML, SVG) are stored gzipped and
-  decompressed when served; already-compressed types (images, video, audio,
+- Text-like payloads (HTML, CSS, JS, JSON, XML, SVG) are stored zstd-compressed
+  with a trained eLMS dictionary (`assets/elms-dict.zstd`, staged into the APK
+  from the repo root) and decompressed when served; a payload that does not
+  shrink is stored raw, and already-compressed types (images, video, audio,
   PDF, ZIP) are stored as-is. Payload files are named by the SHA-1 of their
   stored bytes, so identical responses from different URLs are stored once and
   a file is deleted only when no index entry references it. The TSV index has
-  a trailing `gz` column; indexes without it (old caches) still load.
+  a trailing encoding column - 0 raw, 1 gzip (legacy), 2 zstd+dictionary -
+  and indexes without it (old caches) still load.
 - A standalone store check lives in `tools/storecheck` (`run.ps1`): it compiles
-  the real `OfflineStore.java` against Android stubs and verifies gzip round
-  trips, dedupe, eviction and concurrent access on the desktop JVM.
+  the real `OfflineStore.java` against Android stubs and verifies zstd round
+  trips, legacy gzip entries, dedupe, eviction and concurrent access on the
+  desktop JVM.

@@ -31,6 +31,15 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
+    <PackageReference Include="ZstdSharp.Port" Version="0.9.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The trained dictionary lives once at the repo root; embed it so the
+         store can load it at runtime without a loose file next to the exe. -->
+    <EmbeddedResource Include="..\..\assets\elms-dict.zstd"
+                      Link="elms-dict.zstd"
+                      LogicalName="elms-dict.zstd" />
   </ItemGroup>
 
   <ItemGroup>
