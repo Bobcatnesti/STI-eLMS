@@ -40,6 +40,20 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug assembleRelease
+      # The release page calls this APK universal: prove every bundled ABI.
+      - name: Verify universal APK contains every bundled ABI
+        working-directory: android
+        run: |
+          apk=app/build/outputs/apk/release/app-release.apk
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            if ! unzip -l "$apk" | grep -q "lib/$abi/"; then
+              echo "::error::$apk is missing lib/$abi"
+              exit 1
+            fi
+          done
+      - name: Offline store check (desktop JVM)
+        shell: pwsh
+        run: ./android/tools/storecheck/run.ps1
       - uses: actions/upload-artifact@v7
         with:
           name: android
@@ -147,6 +161,12 @@ jobs:
         run: make -C linux check
       - name: Build .deb installer
         run: bash packaging/linux/build-deb.sh "1.0.${{ github.run_number }}" linux/sti-elms
+      - name: Verify binary architecture and .deb architecture
+        run: |
+          file linux/sti-elms
+          deb=$(ls sti-elms_*.deb)
+          echo "deb: $deb"
+          test "$(dpkg-deb -f "$deb" Architecture)" = "$(dpkg --print-architecture)"
       # Upload one flat directory: mixing a nested path with a root-level deb
       # makes the binary land in <artifact>/linux/, one level deeper than the
       # release job expects.
@@ -179,6 +199,13 @@ jobs:
             -destination 'generic/platform=iOS Simulator' \
             ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO
+      - name: Verify universal simulator binary
+        run: |
+          cd ios
+          BIN=build/Build/Products/Release-iphonesimulator/STIeLMSCache.app/STIeLMSCache
+          lipo -info "$BIN"
+          lipo -info "$BIN" | grep -q arm64
+          lipo -info "$BIN" | grep -q x86_64
       - name: Zip simulator app bundle
         run: |
           cd ios
@@ -226,6 +253,14 @@ jobs:
             ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+      - name: Verify universal macOS binary
+        run: |
+          cd macos
+          APP=$(find build/Build/Products/Release -maxdepth 1 -name "*.app" | head -n 1)
+          BIN="$APP/Contents/MacOS/STIeLMSCache"
+          lipo -info "$BIN"
+          lipo -info "$BIN" | grep -q arm64
+          lipo -info "$BIN" | grep -q x86_64
       - name: Package DMG
         run: |
           cd macos
@@ -290,6 +325,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         continue-on-error: ${{ inputs.allow_partial_release }}
         with:
@@ -350,11 +388,9 @@ jobs:
             exit 1
           fi
           ls -la dist
-      - uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          name: STI eLMS ${{ env.RELEASE_TAG }}
-          body: |
+      - name: Write release notes
+        run: |
+            cat > release-notes.md <<'EOF'
             Automatic build of `${{ github.sha }}` on `${{ github.ref_name }}`.
 
             | Architecture | Windows | Ubuntu | Flatpak | Android | iOS | macOS |
@@ -372,6 +408,13 @@ jobs:
             - **Flatpak**: x86-64 and ARM64 bundles - `flatpak install STIeLMS-<tag>-<arch>.flatpak`.
             - **iOS**: the `.ipa` is unsigned and ARM64-only - sideload with AltStore/Sideloadly; the simulator zip is universal (arm64 + x86_64) and needs Xcode.
             - **macOS**: universal DMG (arm64 + x86_64), unsigned - right-click → Open the first time.
-          files: dist/*
-          fail_on_unmatched_files: false
-          prerelease: false
+            EOF
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$RELEASE_TAG" dist/* \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "STI eLMS $RELEASE_TAG" \
+            --notes-file release-notes.md
