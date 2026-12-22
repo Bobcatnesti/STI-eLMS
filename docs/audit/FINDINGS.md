@@ -98,6 +98,45 @@ New findings (A2-01..A2-19):
 | A2-19 | Low | No @MainActor annotations (Swift 5.9 warnings now, errors under Swift 6) | Fix delegated |
 | A2-06, A2-09, A2-14, A2-15, A2-16, A2-18 | Low/Info | Heuristic login gate, @State capture, duplicated files, buffering, privacy manifest, #Preview availability | Open / by design / Mac-only |
 
+## Cycle 3 - delta audits of the cycle-2 fixes
+
+### Android + Windows (agent report)
+
+| ID | Sev | Finding | Status |
+| --- | --- | --- | --- |
+| C3-06 | High | MSI prerequisite LaunchCondition can never be satisfied (wrong registry bitness + non-existent value name) - MSI refuses to install | Fix running |
+| C3-09 | Med | Cookie header still forwarded to cross-host redirect targets (proven with a local 302) | Fix running |
+| C3-08 | Low | Index parse outside the lock overlaps index writers (sharing violation drops a page) | Fix running |
+| C3-01 | Med | 32 MB markup cap still peaks at ~2-4x in heap (BAOS + copy + String per worker) | Fix running |
+| C3-10..C3-13 | Low | Stale Finished guard vs _crawlStarting, single-file publish implies self-contained, MSI version bounds/re-runs, setup payload assertions | Fix running |
+| C3-02..C3-05 | Low/Info | Silent over-cap drop, unsynchronized static crawler read, preload lambda capture, formatting | Fix running |
+
+Verified clean in the same report: cap stream semantics, prune thread-safety, preload double-load safety, crawl guard, MSI version flow end-to-end, OperationCanceled panel fix.
+
+### Linux (agent report; agent had no sudo, used user-local tools only)
+
+| ID | Sev | Finding | Status |
+| --- | --- | --- | --- |
+| C3L-01 | Med | Redirect cookie re-scoping silently disabled on libsoup < 3.4 | Fix running |
+| C3L-02 | Low | Cookie also attached to plain http:// requests | Fix running |
+| C3L-03 | Low | Cookie provider returns the whole snapshot for any allowed host | Fix running |
+| C3L-04 | Low | Streaming path still buffers up to 256 MB per worker | Fix running |
+| C3L-05 | Low | Clear cache leaves .tmp/orphan payloads | Fix running |
+| C3L-06 | Low | Crash window between rename and index append can desync metadata | Fix running |
+| C3L-07..C3L-12 | Low/Info | final_url leak, test gaps, tmp collisions, gui_smoke pkill scope, gate/crawler host mismatch, weak post-login check | Fix running |
+| C3L-13 | Info | Store tests not wired into make/CI | Fix running (`make check`; CI by primary) |
+
+Account-switch cache demotion did not exist on Linux or Apple - being added to Linux now and to Apple after its fix agent finishes.
+
+### Apple (agent report)
+
+| ID | Sev | Finding | Status |
+| --- | --- | --- | --- |
+| C3A-01..C3A-08 | Low | auto-crawl restart latch, Set-Cookie split edge cases, domain matching, README claims, MainActor witnesses, off-main cookie store access, preview races, docs | Fix running |
+| C3A-09..C3A-11 | Info | Backoff checked after pop, stale tracker docs, dropped URL stays in seen | Info / docs |
+
+No High or Medium Apple findings; the cycle-2 fixes verified sound by inspection.
+
 ## Cross-platform issue families
 
 | Family | IDs | Status |
