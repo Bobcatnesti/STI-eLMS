@@ -53,7 +53,11 @@ sudo make install   # binary, .desktop entry, icon and zstd dictionary (PREFIX=/
   - **What to cache**: per-type switches - enrolled/finished courses,
     messages, notifications, to-do, calendar, files, other pages, images,
     styles, scripts, documents, PDF, video, audio, large files (over 10 MB).
-    Finished course and Video are off by default.
+    Finished course and Video are off by default. Each label shows what that
+    type already uses, e.g. **Video (312.4 MB)**. Unchecking a type that has
+    cached data asks "Delete the cached ... now?" (Delete/Keep); Delete prunes
+    the entries on a worker thread and reports the freed size in the status
+    line.
   - **Cache limit...**: 100-8000 MB (default 500 MB).
   - **Clear cache**
   - **Debug logging** and **Debug log...** (300-line in-app log, view/save)
@@ -105,9 +109,10 @@ dictionary the store falls back to gzip, and old gzip entries stay readable
 either way.
 
 The offline store is capped (default 500 MB). When it overflows, entries are
-evicted by importance: finished courses first, then other pages, files,
-calendar, to-do, notifications, messages, enrolled courses; oldest first
-within a class.
+evicted by importance: entries older than 30 days first (the TTL only
+reorders eviction - nothing is deleted on a timer), then finished courses,
+other pages, files, calendar, to-do, notifications, messages, enrolled
+courses; oldest first within a class.
 
 When the dashboard reports a different user id than the stored
 `last_user_id`, all entries are demoted (keep class -1) instead of deleted:
@@ -124,7 +129,8 @@ Seeds, ops, rounds and thread count can be overridden (`CHECK_FIRST_SEED`,
 part needs the test tools listed above.
 
 `tests/store_stress.c` is a model-checked stress test of the offline store
-(put/update/evict/reload/clear). It is not part of the default `make` build:
+(put/update/evict/reload/clear plus remove-matching, entry visits and TTL
+eviction ordering). It is not part of the default `make` build:
 
 ```bash
 cd linux

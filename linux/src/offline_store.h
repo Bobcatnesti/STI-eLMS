@@ -19,6 +19,10 @@
 
 typedef struct OfflineStore OfflineStore;
 
+/* Entries older than this are evicted first when space is needed. Nothing is
+ * ever deleted on a timer: the TTL only reorders eviction. */
+#define OFFLINE_STORE_TTL_MS (G_GINT64_CONSTANT(30) * 24 * 60 * 60 * 1000)
+
 OfflineStore *offline_store_new(const gchar *base_dir, gint64 limit_bytes);
 OfflineStore *offline_store_ref(OfflineStore *store);
 /* Drops one reference; the store is destroyed with the last one. */
@@ -37,6 +41,24 @@ gchar *offline_store_mime_of(OfflineStore *store, const gchar *url);
 GBytes *offline_store_read(OfflineStore *store, const gchar *url);
 gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *mime,
                            GBytes *data, gint keep_class);
+
+/* Read-only walk over every stored entry. The callback runs with the store
+ * locked, so it must be quick and must not call back into the store. */
+typedef void (*OfflineStoreVisitFunc)(const gchar *url, const gchar *mime,
+                                     gint64 size, gpointer user_data);
+void offline_store_visit_entries(OfflineStore *store, OfflineStoreVisitFunc visit,
+                                 gpointer user_data);
+
+/* Removes every entry the filter accepts. A payload file is deleted only
+ * when no remaining entry references it (identical content is shared), the
+ * index is compacted and the number of bytes freed is returned. The filter
+ * runs with the store locked: it must not call back into the store. */
+typedef gboolean (*OfflineStoreFilterFunc)(const gchar *url, const gchar *mime,
+                                           gpointer user_data);
+gint64 offline_store_remove_matching(OfflineStore *store,
+                                     OfflineStoreFilterFunc filter,
+                                     gpointer user_data);
+
 /* Lowers every entry's keep class (e.g. -1 after an account switch) so the
  * old user's pages are evicted before anything the new user caches. Only
  * metadata changes: nothing is deleted here. */

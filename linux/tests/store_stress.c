@@ -205,6 +205,22 @@ static void check_read(OfflineStore *store, guint slot, const gchar *where) {
     g_free(url);
 }
 
+/* Callbacks for the visit/remove API tests. */
+static gboolean match_url_contains(const gchar *url, const gchar *mime,
+                                   gpointer user_data) {
+    return strstr(url, (const gchar *)user_data) != NULL;
+}
+
+static gboolean match_mime_prefix(const gchar *url, const gchar *mime,
+                                  gpointer user_data) {
+    return g_str_has_prefix(mime != NULL ? mime : "", (const gchar *)user_data);
+}
+
+static void sum_size_visit(const gchar *url, const gchar *mime, gint64 size,
+                           gpointer user_data) {
+    *(gint64 *)user_data += size;
+}
+
 /* Free + reopen on the same directory: reload must reproduce count/bytes
  * and every surviving entry's content exactly. */
 static OfflineStore *reload_store(OfflineStore *store, const gchar *base_dir,
@@ -381,6 +397,125 @@ static void check_eviction_policy(OfflineStore *store) {
     g_free(payload);
     offline_store_set_limit(store, original);
     check_stats(store, "evict-policy");
+}
+
+/* remove_matching: only matching entries go, a payload file shared by
+ * identical content survives until its last reference, the index is
+ * compacted and the freed byte count is exact. */
+static OfflineStore *check_remove_matching(OfflineStore *store, const gchar *base_dir) {
+    offline_store_clear(store);
+    model_clear_all();
+    gint64 original = offline_store_limit(store);
+    offline_store_set_limit(store, 4 * 1024 * 1024);
+
+    gchar image[2048];
+    for (gsize i = 0; i < sizeof image; i++) {
+        image[i] = (gchar)(i * 31 + 7);
+    }
+    const gchar *html = "<html><body><div class=\"course\">page</div></body></html>";
+    for (guint slot = 0; slot < 3; slot++) {
+        CHECK(do_put(store, slot, "image/png", image, sizeof image, 2),
+              "remove: image put %u failed", slot);
+    }
+    CHECK(do_put(store, 3, "text/html", html, strlen(html), 5),
+          "remove: html put failed");
+
+    gint64 visited = 0;
+    offline_store_visit_entries(store, sum_size_visit, &visited);
+    CHECK(visited == offline_store_bytes(store),
+          "visit: summed %" G_GINT64_FORMAT " != store %" G_GINT64_FORMAT,
+          visited, offline_store_bytes(store));
+
+    gchar *dir_path = g_build_filename(base_dir, "offline-cache", NULL);
+    CHECK(count_payload_files(dir_path) == 2,
+          "remove: expected 2 payload files (shared image + html)");
+
+    gint64 freed = offline_store_remove_matching(store, match_url_contains, "/course/0/");
+    CHECK(freed == (gint64)sizeof image,
+          "remove: freed %" G_GINT64_FORMAT ", expected %" G_GSIZE_FORMAT,
+          freed, sizeof image);
+    CHECK(offline_store_count(store) == 3, "remove: count %d after one removal",
+          offline_store_count(store));
+    CHECK(count_payload_files(dir_path) == 2,
+          "remove: shared file deleted with its first reference");
+    check_read(store, 1, "remove shared survivor");
+    check_read(store, 2, "remove shared survivor");
+
+    freed = offline_store_remove_matching(store, match_url_contains, "/course/1/");
+    CHECK(freed == (gint64)sizeof image, "remove: second shared entry freed wrong");
+    CHECK(count_payload_files(dir_path) == 2,
+          "remove: shared file deleted before its last reference");
+    check_read(store, 2, "remove last shared survivor");
+
+    freed = offline_store_remove_matching(store, match_mime_prefix, "image/");
+    CHECK(freed == (gint64)sizeof image, "remove: last image freed wrong");
+    CHECK(offline_store_count(store) == 1, "remove: count %d after image purge",
+          offline_store_count(store));
+    CHECK(count_payload_files(dir_path) == 1,
+          "remove: last reference did not delete the image file");
+    check_read(store, 3, "remove html survivor");
+
+    freed = offline_store_remove_matching(store, match_mime_prefix, "image/");
+    CHECK(freed == 0, "remove: nothing matched but %" G_GINT64_FORMAT " freed", freed);
+
+    store = reload_store(store, base_dir, offline_store_limit(store));
+    check_read(store, 3, "remove after reload");
+    g_free(dir_path);
+    offline_store_set_limit(store, original);
+    offline_store_clear(store);
+    model_clear_all();
+    return store;
+}
+
+/* TTL: an entry older than 30 days is evicted before fresh entries even when
+ * its keep class is higher. Loading alone never deletes: the TTL only
+ * reorders eviction, there is no timer. */
+static void check_ttl_eviction(const gchar *base_dir) {
+    gchar *dir_path = g_strdup_printf("%s-ttl", base_dir);
+    gchar *cache_dir = g_build_filename(dir_path, "offline-cache", NULL);
+    g_mkdir_with_parents(cache_dir, 0700);
+    gint64 now = g_get_real_time() / 1000;
+    const gchar *urls[] = {
+        "https://elms.sti.edu/ttl/expired",
+        "https://elms.sti.edu/ttl/fresh-old",
+        "https://elms.sti.edu/ttl/fresh-new",
+    };
+    /* The expired entry has the highest keep class, the fresh ones the
+     * lowest: without the TTL the expired one would survive. */
+    gint64 times[] = {now - OFFLINE_STORE_TTL_MS - 1000, now - 2000, now - 1000};
+    gint keep[] = {7, 0, 0};
+    GString *index = g_string_new(NULL);
+    for (guint i = 0; i < G_N_ELEMENTS(urls); i++) {
+        gchar *name = g_compute_checksum_for_string(G_CHECKSUM_SHA1, urls[i], -1);
+        gchar *path = g_build_filename(cache_dir, name, NULL);
+        gchar *payload = g_malloc0(1024);
+        g_file_set_contents(path, payload, 1024, NULL);
+        g_free(payload);
+        g_string_append_printf(index,
+            "%s\t%s\ttext/html\t%" G_GINT64_FORMAT "\t1024\t%d\t0\n",
+            urls[i], name, times[i], keep[i]);
+        g_free(path);
+        g_free(name);
+    }
+    gchar *index_path = g_build_filename(cache_dir, "index.tsv", NULL);
+    g_file_set_contents(index_path, index->str, (gssize)index->len, NULL);
+    g_string_free(index, TRUE);
+
+    OfflineStore *store = offline_store_new(dir_path, 3 * 1024);
+    CHECK(offline_store_count(store) == 3,
+          "ttl: loading without pressure dropped %d entries",
+          3 - offline_store_count(store));
+    offline_store_set_limit(store, 2 * 1024);
+    CHECK(!offline_store_has(store, urls[0]),
+          "ttl: expired high-keep entry survived a fresh low-keep one");
+    CHECK(offline_store_has(store, urls[1]), "ttl: fresh entry evicted");
+    CHECK(offline_store_has(store, urls[2]), "ttl: fresh entry evicted");
+    offline_store_free(store);
+
+    g_free(index_path);
+    g_free(cache_dir);
+    remove_tree(dir_path);
+    g_free(dir_path);
 }
 
 /* Re-putting the same URL appends index lines; periodic compaction must keep
@@ -702,6 +837,8 @@ static void run_round(guint seed, guint round, guint ops) {
     store = check_index_compaction(store, base_dir);
     store = check_demote_all(store, base_dir);
     store = check_compression_dedupe(store, base_dir);
+    check_ttl_eviction(base_dir);
+    store = check_remove_matching(store, base_dir);
 
     for (guint op = 0; op < ops; op++) {
         guint roll = rnd(100);

@@ -608,6 +608,13 @@ static gint compare_entry_ptrs(gconstpointer a, gconstpointer b, gpointer user_d
     const gchar *url_b = *(const gchar *const *)b;
     const OfflineEntry *entry_a = g_hash_table_lookup(store->index, url_a);
     const OfflineEntry *entry_b = g_hash_table_lookup(store->index, url_b);
+    /* Past its TTL goes first, whatever its keep class: it is stale anyway. */
+    gint64 now = g_get_real_time() / 1000;
+    gboolean expired_a = now - entry_a->time > OFFLINE_STORE_TTL_MS;
+    gboolean expired_b = now - entry_b->time > OFFLINE_STORE_TTL_MS;
+    if (expired_a != expired_b) {
+        return expired_a ? -1 : 1;
+    }
     if (entry_a->keep_class != entry_b->keep_class) {
         return entry_a->keep_class < entry_b->keep_class ? -1 : 1;
     }
@@ -619,8 +626,9 @@ static gint compare_entry_ptrs(gconstpointer a, gconstpointer b, gpointer user_d
     return g_strcmp0(url_a, url_b);
 }
 
-/* Importance-weighted eviction: lowest keepClass first, oldest first within
- * a class. Caller holds the lock. Returns TRUE when something was evicted. */
+/* Expired entries are evicted first (see compare_entry_ptrs), then lowest
+ * keepClass, oldest first within a class. Caller holds the lock. Returns TRUE
+ * when something was evicted. */
 static gboolean evict_if_needed_locked(OfflineStore *store) {
     if (store->total_size <= store->max_bytes) {
         return FALSE;
@@ -826,6 +834,50 @@ void offline_store_demote_all(OfflineStore *store, gint keep_class) {
     compact_index_locked(store);
     store->appends_since_compact = 0;
     g_mutex_unlock(&store->lock);
+}
+
+void offline_store_visit_entries(OfflineStore *store, OfflineStoreVisitFunc visit,
+                                 gpointer user_data) {
+    g_mutex_lock(&store->lock);
+    ensure_loaded_locked(store);
+    GHashTableIter iter;
+    gpointer key, value;
+    g_hash_table_iter_init(&iter, store->index);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        OfflineEntry *entry = value;
+        visit((const gchar *)key, entry->mime, entry->size, user_data);
+    }
+    g_mutex_unlock(&store->lock);
+}
+
+gint64 offline_store_remove_matching(OfflineStore *store,
+                                     OfflineStoreFilterFunc filter,
+                                     gpointer user_data) {
+    g_mutex_lock(&store->lock);
+    ensure_loaded_locked(store);
+    gint64 freed = 0;
+    GHashTableIter iter;
+    gpointer key, value;
+    g_hash_table_iter_init(&iter, store->index);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        OfflineEntry *entry = value;
+        if (!filter((const gchar *)key, entry->mime, user_data)) {
+            continue;
+        }
+        gchar *file = g_strdup(entry->file);
+        freed += entry->size;
+        store->total_size -= entry->size;
+        g_hash_table_iter_remove(&iter);
+        /* Files are shared by identical content: the last reference deletes. */
+        file_unref_locked(store, file);
+        g_free(file);
+    }
+    if (freed > 0) {
+        compact_index_locked(store);
+        store->appends_since_compact = 0;
+    }
+    g_mutex_unlock(&store->lock);
+    return freed;
 }
 
 void offline_store_clear(OfflineStore *store) {

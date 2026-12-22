@@ -110,6 +110,21 @@ static gchar *format_mb(gint mb) {
     return g_strdup_printf("%d MB", mb);
 }
 
+/* Human-readable size for menu labels and the status bar: KB under a MB,
+ * one decimal MB above (locale-independent, like the Android app). */
+static gchar *format_size(gint64 bytes) {
+    if (bytes >= 1024 * 1024) {
+        gint64 tenths = (bytes * 10 + (1024 * 1024) / 2) / (1024 * 1024);
+        return g_strdup_printf("%" G_GINT64_FORMAT ".%" G_GINT64_FORMAT " MB",
+                               tenths / 10, tenths % 10);
+    }
+    gint64 kb = bytes / 1024;
+    if (kb < 1) {
+        kb = 1;
+    }
+    return g_strdup_printf("%" G_GINT64_FORMAT " KB", kb);
+}
+
 static gboolean is_internal_uri(const gchar *uri_text) {
     if (uri_text == NULL) {
         return TRUE; /* nothing to hand to an external handler */
@@ -169,6 +184,105 @@ static void apply_web_settings(void) {
 
 /* ----------------------------------------------------------------- menus */
 
+/* Which "What to cache" bucket an entry belongs to, ported from the Android
+ * app's cacheKeyFor: page-like payloads are classified by URL path, assets by
+ * mime type. The returned keys are the CACHE_ITEMS ones (static strings). */
+static const gchar *cache_key_for(const gchar *url, const gchar *mime) {
+    gchar *m = g_ascii_strdown(mime != NULL ? mime : "", -1);
+    const gchar *key;
+    if (strstr(m, "html") != NULL || strstr(m, "xml") != NULL
+        || strstr(m, "json") != NULL) {
+        gchar *path = NULL;
+        GUri *uri = g_uri_parse(url, G_URI_FLAGS_PARSE_RELAXED, NULL);
+        if (uri != NULL) {
+            const gchar *raw_path = g_uri_get_path(uri);
+            if (raw_path != NULL) {
+                path = g_ascii_strdown(raw_path, -1);
+            }
+            g_uri_unref(uri);
+        }
+        if (path == NULL) {
+            path = g_ascii_strdown(url, -1);
+        }
+        if (strstr(path, "/inbox") != NULL || strstr(path, "/message") != NULL) {
+            key = "cache_messages";
+        } else if (strstr(path, "/notification") != NULL) {
+            key = "cache_notifications";
+        } else if (strstr(path, "to_do") != NULL || strstr(path, "todo") != NULL) {
+            key = "cache_todo";
+        } else if (strstr(path, "calendar") != NULL) {
+            key = "cache_calendar";
+        } else if (strstr(path, "/files/") != NULL || strstr(path, "/uploads/") != NULL
+                   || strstr(path, "/download") != NULL
+                   || strstr(path, "/documents/") != NULL) {
+            key = "cache_files";
+        } else if (strstr(path, "/student_") != NULL || strstr(path, "/course") != NULL
+                   || strstr(path, "dashboard") != NULL) {
+            key = "cache_enrolled";
+        } else {
+            key = "cache_other_pages";
+        }
+        g_free(path);
+    } else if (g_str_has_prefix(m, "image/")) {
+        key = "cache_images";
+    } else if (strstr(m, "css") != NULL || strstr(m, "font") != NULL
+               || strstr(m, "woff") != NULL) {
+        key = "cache_styles";
+    } else if (strstr(m, "javascript") != NULL) {
+        key = "cache_scripts";
+    } else if (g_str_has_prefix(m, "video/")) {
+        key = "cache_video";
+    } else if (g_str_has_prefix(m, "audio/")) {
+        key = "cache_audio";
+    } else if (strstr(m, "pdf") != NULL) {
+        key = "cache_pdf";
+    } else {
+        key = "cache_docs";
+    }
+    g_free(m);
+    return key;
+}
+
+/* Accumulates stored sizes per cache key: one pass over the index. */
+static void cache_usage_visit(const gchar *url, const gchar *mime, gint64 size,
+                              gpointer user_data) {
+    GHashTable *usage = user_data;
+    const gchar *key = cache_key_for(url, mime);
+    gint64 *total = g_hash_table_lookup(usage, key);
+    if (total == NULL) {
+        total = g_new0(gint64, 1);
+        g_hash_table_insert(usage, (gpointer)key, total);
+    }
+    *total += size;
+}
+
+static gint64 cache_usage_of(GHashTable *usage, const gchar *key) {
+    gint64 *total = usage != NULL ? g_hash_table_lookup(usage, key) : NULL;
+    return total != NULL ? *total : 0;
+}
+
+typedef struct {
+    const gchar *key;
+    gint64 total;
+} CacheKeySum;
+
+static void cache_key_sum_visit(const gchar *url, const gchar *mime, gint64 size,
+                                gpointer user_data) {
+    CacheKeySum *sum = user_data;
+    if (g_strcmp0(cache_key_for(url, mime), sum->key) == 0) {
+        sum->total += size;
+    }
+}
+
+static gint64 stored_bytes_for_key(const gchar *key) {
+    if (app.store == NULL) {
+        return 0;
+    }
+    CacheKeySum sum = {key, 0};
+    offline_store_visit_entries(app.store, cache_key_sum_visit, &sum);
+    return sum.total;
+}
+
 static void sync_menu_checks(void) {
     app.syncing_menu = TRUE;
     gtk_check_menu_item_set_active(app.check_cache_first,
@@ -179,10 +293,30 @@ static void sync_menu_checks(void) {
                                    settings_get_bool("wifi_only", TRUE));
     gtk_check_menu_item_set_active(app.check_debug,
                                    settings_get_bool("debug_log", FALSE));
+    GHashTable *usage = app.store != NULL
+        ? g_hash_table_new_full(g_str_hash, g_str_equal, NULL, g_free) : NULL;
+    if (usage != NULL) {
+        offline_store_visit_entries(app.store, cache_usage_visit, usage);
+    }
     for (guint i = 0; i < CACHE_ITEM_COUNT; i++) {
         const gchar *key = CACHE_ITEMS[i].key;
         gtk_check_menu_item_set_active(app.check_cache_items[i],
             settings_get_bool(key, site_crawler_default_for(key)));
+        /* Append what this type already uses: "Video (312.4 MB)". */
+        gint64 stored = cache_usage_of(usage, key);
+        gchar *label;
+        if (stored > 0) {
+            gchar *size = format_size(stored);
+            label = g_strdup_printf("%s (%s)", CACHE_ITEMS[i].label, size);
+            g_free(size);
+        } else {
+            label = g_strdup(CACHE_ITEMS[i].label);
+        }
+        gtk_menu_item_set_label(GTK_MENU_ITEM(app.check_cache_items[i]), label);
+        g_free(label);
+    }
+    if (usage != NULL) {
+        g_hash_table_destroy(usage);
     }
     if (app.stop_item != NULL) {
         gtk_widget_set_sensitive(app.stop_item, site_crawler_is_running(app.crawler));
@@ -598,6 +732,53 @@ static void on_menu_wifi_only(GtkCheckMenuItem *item, gpointer data) {
     set_status(value ? "Caching only on Wi-Fi" : "Caching on any connection");
 }
 
+typedef struct {
+    OfflineStore *store;
+    gchar *key;
+} DeleteJob;
+
+typedef struct {
+    gint64 freed;
+} DeleteResult;
+
+static gboolean match_cache_key(const gchar *url, const gchar *mime, gpointer user_data) {
+    return g_strcmp0(cache_key_for(url, mime), (const gchar *)user_data) == 0;
+}
+
+static gboolean report_delete_result(gpointer data) {
+    DeleteResult *result = data;
+    gchar *size = format_size(result->freed);
+    set_status("Freed %s", size);
+    g_free(size);
+    g_free(result);
+    return G_SOURCE_REMOVE;
+}
+
+/* Runs off the main thread: scanning the index and unlinking payloads must
+ * not freeze the UI. */
+static gpointer delete_matching_worker(gpointer data) {
+    DeleteJob *job = data;
+    gint64 freed = offline_store_remove_matching(job->store, match_cache_key, job->key);
+    DeleteResult *result = g_new0(DeleteResult, 1);
+    result->freed = freed;
+    g_idle_add(report_delete_result, result);
+    offline_store_free(job->store);
+    g_free(job->key);
+    g_free(job);
+    return NULL;
+}
+
+static void delete_cached_key(const gchar *key) {
+    if (app.store == NULL) {
+        return;
+    }
+    /* The worker holds its own store reference: the window may close first. */
+    DeleteJob *job = g_new0(DeleteJob, 1);
+    job->store = offline_store_ref(app.store);
+    job->key = g_strdup(key);
+    g_thread_unref(g_thread_new("cache-delete", delete_matching_worker, job));
+}
+
 static void on_menu_cache_item(GtkCheckMenuItem *item, gpointer data) {
     if (app.syncing_menu) {
         return;
@@ -607,6 +788,26 @@ static void on_menu_cache_item(GtkCheckMenuItem *item, gpointer data) {
     settings_set_bool(cache_item->key, value);
     if (app.crawler != NULL) {
         site_crawler_prune_queue(app.crawler); /* drop queued URLs of a disabled type */
+    }
+    if (!value) {
+        gint64 stored = stored_bytes_for_key(cache_item->key);
+        if (stored > 0) {
+            gchar *size = format_size(stored);
+            GtkWidget *dialog = gtk_message_dialog_new(GTK_WINDOW(app.window),
+                GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+                GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE,
+                "Delete the cached %s (%s) now?", cache_item->label, size);
+            gtk_window_set_title(GTK_WINDOW(dialog), cache_item->label);
+            gtk_dialog_add_button(GTK_DIALOG(dialog), "_Keep", GTK_RESPONSE_CANCEL);
+            gtk_dialog_add_button(GTK_DIALOG(dialog), "_Delete", GTK_RESPONSE_ACCEPT);
+            gint response = gtk_dialog_run(GTK_DIALOG(dialog));
+            gtk_widget_destroy(dialog);
+            g_free(size);
+            if (response == GTK_RESPONSE_ACCEPT) {
+                delete_cached_key(cache_item->key);
+                return; /* the worker reports the freed size */
+            }
+        }
     }
     set_status("%s: %s", cache_item->label, value ? "cached" : "skipped");
 }
