@@ -33,6 +33,9 @@ final class WebController: NSObject, ObservableObject {
     private var isCompilingRule = false
     private var lastRequestedURL: URL?
     private var lastRemoteURL: URL?
+    /// Last page theme applied to the chrome ("dark"/"light"), so unchanged
+    /// pages don't touch the window.
+    private var lastPageTheme: String?
 
     override init() {
         configuration = WKWebViewConfiguration()
@@ -86,6 +89,36 @@ final class WebController: NSObject, ObservableObject {
         } else {
             webView.load(request(for: Self.homeURL))
         }
+    }
+
+    // MARK: - Page theme
+
+    /// Background luminance of the loaded page: "dark" or "light". The app
+    /// chrome follows it so the status bar and overlays match the eLMS page.
+    static let pageThemeScript =
+        "(function(){var el=document.body||document.documentElement;var c=getComputedStyle(el).backgroundColor;var m=c.match(/\\d+/g);if(!m)return 'light';var lum=(0.299*m[0]+0.587*m[1]+0.114*m[2])/255;return lum<0.5?'dark':'light';})()"
+
+    /// Re-evaluates the page theme after a finished main-frame navigation.
+    private func updatePageTheme(_ webView: WKWebView) {
+        webView.evaluateJavaScript(Self.pageThemeScript) { [weak self] value, error in
+            guard error == nil, let theme = value as? String else { return }
+            // The completion runs on the main thread but is not main-actor
+            // isolated: hop back before touching the window.
+            Task { @MainActor in
+                self?.applyPageTheme(theme)
+            }
+        }
+    }
+
+    /// Sets the window and view controller style; the status bar follows the
+    /// window's effective style while preferredStatusBarStyle stays default.
+    private func applyPageTheme(_ theme: String) {
+        guard let window = webView.window, theme != lastPageTheme else { return }
+        lastPageTheme = theme
+        let style: UIUserInterfaceStyle = theme == "dark" ? .dark : .light
+        window.overrideUserInterfaceStyle = style
+        window.rootViewController?.overrideUserInterfaceStyle = style
+        window.rootViewController?.setNeedsStatusBarAppearanceUpdate()
     }
 
     // MARK: - Settings
@@ -369,6 +402,7 @@ extension WebController: WKNavigationDelegate {
         Task { @MainActor in
             self.isOffline = false
             self.currentURL = webView.url
+            self.updatePageTheme(webView)
             if let url = webView.url, Self.isSTIURL(url) {
                 self.lastRemoteURL = url
                 // Only the dashboard carries the signed-in user's id.
