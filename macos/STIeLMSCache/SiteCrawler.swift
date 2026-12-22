@@ -80,9 +80,6 @@ final class SiteCrawler {
         pattern: "href=\"[^\"]*(?:course|classes|lesson)[^\"]*?(\\d{5,})\"",
         options: [.caseInsensitive])
     private static let urlIdPattern = try! NSRegularExpression(pattern: "(\\d{5,})")
-    /// A comma that starts a new `Set-Cookie` field (followed by `name=`).
-    private static let setCookieSeparator = try! NSRegularExpression(
-        pattern: ",(?=\\s*[!#$%&'*+\\-.^_`|~0-9A-Za-z]+=)")
 
     private static let session: URLSession = {
         let configuration = URLSessionConfiguration.default
@@ -589,10 +586,11 @@ final class SiteCrawler {
             for field in Self.splitSetCookie(header) {
                 for cookie in HTTPCookie.cookies(
                     withResponseHeaderFields: ["Set-Cookie": field], for: url) {
-                    // Only the host that answered may set the cookie, so a
-                    // redirect to another domain cannot pollute the shared
-                    // WKHTTPCookieStore (A2-02).
-                    guard CookieJar.domainMatches(cookie.domain, host: host) else {
+                    // Only the host that answered may set the cookie, and only
+                    // for a real multi-label domain (never "com" or an IP), so
+                    // a redirect cannot pollute the shared
+                    // WKHTTPCookieStore (A2-02, C3A-03).
+                    guard CookieJar.canLearn(cookie.domain, host: host) else {
                         DebugLog.w("cookie rejected \(cookie.name) domain=\(cookie.domain) host=\(host)")
                         continue
                     }
@@ -606,23 +604,85 @@ final class SiteCrawler {
         onCookiesReceived?(cookies)
     }
 
-    /// Splits a possibly comma-joined Set-Cookie value: only a comma followed
-    /// by `name=` starts a new cookie, so the comma inside an Expires date
-    /// ("Wed, 21 Oct ...") stays part of the date.
+    /// Splits a possibly comma-joined Set-Cookie value. A comma only starts a
+    /// new cookie when it is outside a double-quoted value, followed by a
+    /// token and `=` (a cookie name), and not inside a Path attribute value:
+    /// Expires dates, quoted values and Paths may all contain commas.
     private static func splitSetCookie(_ header: String) -> [String] {
-        let ns = header as NSString
-        let range = NSRange(location: 0, length: ns.length)
-        var fields: [String] = []
-        var start = 0
-        for match in setCookieSeparator.matches(in: header, range: range) {
-            fields.append(ns.substring(
-                with: NSRange(location: start, length: match.range.location - start)))
-            start = match.range.location + match.range.length
+        let chars = Array(header)
+        var fields: [[Character]] = []
+        var current: [Character] = []
+        var inQuotes = false
+        var escaped = false
+        // Index in `current` just after the last ';' (the attribute start).
+        var attributeStart = 0
+        var index = 0
+        while index < chars.count {
+            let char = chars[index]
+            if escaped {
+                current.append(char)
+                escaped = false
+            } else if char == "\"" {
+                inQuotes.toggle()
+                current.append(char)
+            } else if char == "\\" && inQuotes {
+                current.append(char)
+                escaped = true
+            } else if char == ";" {
+                current.append(char)
+                attributeStart = current.count
+            } else if char == "," && !inQuotes
+                && startsNewCookie(chars, at: index + 1)
+                && !keepsPathComma(current, from: attributeStart, chars, comma: index) {
+                fields.append(current)
+                current = []
+                attributeStart = 0
+            } else {
+                current.append(char)
+            }
+            index += 1
         }
-        fields.append(ns.substring(from: start))
+        fields.append(current)
         return fields
-            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
+    }
+
+    /// True when the text at `start` begins a new cookie field: optional
+    /// whitespace, then a cookie name (RFC 6265 token), then '='.
+    private static func startsNewCookie(_ chars: [Character], at start: Int) -> Bool {
+        var index = start
+        while index < chars.count, chars[index] == " " || chars[index] == "\t" {
+            index += 1
+        }
+        let nameStart = index
+        while index < chars.count, isCookieNameChar(chars[index]) {
+            index += 1
+        }
+        return index > nameStart && index < chars.count && chars[index] == "="
+    }
+
+    /// RFC 6265 token characters, as used in a cookie name.
+    private static func isCookieNameChar(_ char: Character) -> Bool {
+        if char.isASCII && (char.isLetter || char.isNumber) { return true }
+        return "!#$%&'*+-.^_`|~".contains(char)
+    }
+
+    /// True when the comma belongs to the current Path attribute value:
+    /// Paths may contain commas (`Path=/a,b=c`). A comma followed by
+    /// whitespace is treated as a field separator instead, because coalesced
+    /// Set-Cookie headers are joined with ", " and `Path=/` is often the last
+    /// attribute of a cookie.
+    private static func keepsPathComma(_ field: [Character], from start: Int,
+                                       _ chars: [Character], comma: Int) -> Bool {
+        guard comma + 1 < chars.count,
+              chars[comma + 1] != " ", chars[comma + 1] != "\t",
+              start < field.count else { return false }
+        let attribute = String(field[start...]).trimmingCharacters(in: .whitespaces)
+        guard let equals = attribute.firstIndex(of: "=") else { return false }
+        return String(attribute[..<equals])
+            .trimmingCharacters(in: .whitespaces)
+            .lowercased() == "path"
     }
 
     private func shouldCache(_ url: String, _ mime: String) -> Bool {
@@ -816,15 +876,37 @@ final class CookieJar {
         "\(cookie.name)|\(cookie.domain.lowercased())|\(cookie.path)"
     }
 
-    /// RFC 6265 domain-match, the same rule WebView uses for the initial
-    /// Cookie header.
+    /// RFC 6265 domain-match. A Domain cookie (leading dot) may also match
+    /// subdomains; a host-only cookie (no leading dot) only matches its exact
+    /// host. Single-label and IP-address domains never match as Domain
+    /// cookies.
     static func domainMatches(_ cookieDomain: String, host: String) -> Bool {
         let domain = cookieDomain.lowercased()
-        if domain.hasPrefix(".") {
-            let base = String(domain.dropFirst())
-            return host == base || host.hasSuffix("." + base)
+        let host = host.lowercased()
+        guard domain.hasPrefix(".") else { return host == domain }
+        let base = String(domain.dropFirst())
+        guard base.contains("."), !isIPAddress(base) else { return false }
+        return host == base || host.hasSuffix("." + base)
+    }
+
+    /// Whether a cookie learned from Set-Cookie may be stored at all: only for
+    /// a real multi-label DNS name (no single labels like "com" or
+    /// "localhost", no IP addresses) that matches the responding host.
+    static func canLearn(_ cookieDomain: String, host: String) -> Bool {
+        let domain = cookieDomain.lowercased()
+        let base = domain.hasPrefix(".") ? String(domain.dropFirst()) : domain
+        guard base.contains("."), !isIPAddress(base) else { return false }
+        return domainMatches(cookieDomain, host: host)
+    }
+
+    private static func isIPAddress(_ value: String) -> Bool {
+        if value.contains(":") { return true } // IPv6 literal
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        return parts.allSatisfy { part in
+            guard let number = Int(part), number >= 0, number <= 255 else { return false }
+            return String(part) == String(number)
         }
-        return host == domain || host.hasSuffix("." + domain)
     }
 
     /// RFC 6265 path-match: prefix, at a "/" boundary.

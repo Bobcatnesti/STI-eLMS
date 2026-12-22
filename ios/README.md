@@ -40,7 +40,7 @@ Then run on a simulator or device from Xcode (set your signing team first).
 ## Offline cache
 
 The crawler (`SiteCrawler.swift`) walks the site with the logged-in cookies,
-starting at the current page (or the last real http(s) page when an offline
+starting at the current page (or the last real STI page when an offline
 preview is showing), and stores pages/assets in
 `Application Support/STIeLMSCache/offline-cache` with a TSV index
 (`url \t file \t mime \t time \t size \t keepClass`) and SHA1 file names - the
@@ -49,7 +49,7 @@ entries with the lowest keep class (finished courses first, then other pages,
 files, calendar, to-do, notifications, messages, enrolled courses) are evicted.
 
 Two workers run normally, one on low-memory iOS devices
-(`ProcessInfo.physicalMemory` <= 3 GB), with a ~750 ms politeness delay per
+(`ProcessInfo.physicalMemory` <= 3 GiB), with a ~750 ms politeness delay per
 worker, a shared 30 s back-off on HTTP 429/503 (both workers wait; each URL is
 retried at most 3 times and then dropped with a log entry), same-site
 filtering, FNV-1a URL dedupe and completed-course learning from
@@ -99,11 +99,13 @@ Everything is enabled by default except "Finished course", matching Windows.
   path becomes known).
 - The crawler runs while the app is in the foreground; iOS suspends it when the
   app goes to the background.
-- Cookies are snapshotted from `WKHTTPCookieStore` when a crawl starts; the
-  crawler's jar keeps each cookie's domain, path, expiry and secure flag and
-  only sends it to matching URLs. `Set-Cookie` responses (parsed against the
-  final response URL, and only accepted for the responding host) update both
-  the jar and `WKHTTPCookieStore`.
+- Cookies are snapshotted from `WKHTTPCookieStore` when a crawl starts. The
+  snapshot carries only plain `name=value` pairs, so the crawler's jar
+  rebuilds them as host-scoped cookies (path `/`, no expiry); cookies learned
+  from `Set-Cookie` keep their domain, path, expiry and secure flag, and only
+  cookies matching the request URL are sent. `Set-Cookie` responses (parsed
+  against the final response URL, and only accepted for a real multi-label
+  domain of the responding host) update both the jar and `WKHTTPCookieStore`.
 - Offline preview files live in a temp directory, are replaced per URL and are
   capped at 32 files.
 - Saved debug logs go to the app's Documents folder, which is visible in the

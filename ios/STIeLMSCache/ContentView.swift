@@ -10,6 +10,9 @@ struct ContentView: View {
     @State private var crawling = false
     @State private var crawlPending = false
     @State private var autoCrawlStarted = false
+    /// Set when the user stops a crawl: auto-crawl stays off until the
+    /// dashboard is left (C3A-01).
+    @State private var autoCrawlStopped = false
     @State private var status = ""
     @State private var showCacheLimit = false
     @State private var showDebugLog = false
@@ -36,7 +39,10 @@ struct ContentView: View {
                     model: model,
                     crawling: crawling,
                     onCacheSite: startCrawl,
-                    onStopCaching: { crawler?.stop() },
+                    onStopCaching: {
+                        autoCrawlStopped = true
+                        crawler?.stop()
+                    },
                     onClearCache: clearCache,
                     onCacheLimit: { showCacheLimit = true },
                     onDebugLog: { showDebugLog = true }
@@ -124,7 +130,8 @@ struct ContentView: View {
                     status = "\(reason) - \(cached) pages cached"
                     crawling = false
                     crawlPending = false
-                    autoCrawlStarted = false
+                    // Keep the auto-crawl latch: a network change while the
+                    // dashboard is still showing must not restart it (C3A-01).
                     self.crawler = nil
                 }
                 self.crawler = crawler
@@ -141,9 +148,16 @@ struct ContentView: View {
         // Logged out by the user: the session is gone, so caching makes no sense.
         if absolute.contains("/log_in") || absolute.contains("login.microsoftonline") {
             crawler?.stop()
-            autoCrawlStarted = false
         }
-        if !autoCrawlStarted && absolute.contains("user_dashboard") && Settings.autoCrawl {
+        guard absolute.contains("user_dashboard") else {
+            // Leaving the dashboard re-arms auto-crawl for the next visit; a
+            // finished or user-stopped crawl must not restart on a network
+            // change while the dashboard is still showing (C3A-01).
+            autoCrawlStarted = false
+            autoCrawlStopped = false
+            return
+        }
+        if !autoCrawlStarted && !autoCrawlStopped && Settings.autoCrawl {
             autoCrawlStarted = true
             startCrawl()
         }
@@ -153,7 +167,7 @@ struct ContentView: View {
     /// auto-crawl was requested before the state was known, start it now
     /// instead of silently losing it (A2-03).
     private func retryAutoCrawl() {
-        guard Settings.autoCrawl, !autoCrawlStarted, network.isOnline,
+        guard Settings.autoCrawl, !autoCrawlStarted, !autoCrawlStopped, network.isOnline,
               let absolute = web.currentURL?.absoluteString,
               absolute.contains("user_dashboard") else { return }
         autoCrawlStarted = true

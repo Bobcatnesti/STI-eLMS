@@ -114,20 +114,25 @@ final class OfflineStore {
         if let hash = url.firstIndex(of: "#") {
             candidates.append(String(url[..<hash]))
         }
-        let previewDir = Self.previewDirectory
-        try? FileManager.default.createDirectory(at: previewDir, withIntermediateDirectories: true)
         for candidate in candidates {
             guard let mime = mimeOf(candidate), let data = read(candidate) else { continue }
             let ext = Self.extensionFor(mime: mime, url: candidate)
             let name = Self.sha1(candidate)
-            Self.removePreviewFiles(in: previewDir, named: name)
-            let file = previewDir.appendingPathComponent(name).appendingPathExtension(ext)
-            do {
-                try data.write(to: file, options: .atomic)
-                Self.prunePreviewFiles(in: previewDir)
-                return file
-            } catch {
-                return nil
+            // File maintenance is serialized with clearPreviewFiles() and
+            // other previews (C3A-07); the store lock is not held here.
+            return Self.previewQueue.sync {
+                let previewDir = Self.previewDirectory
+                try? FileManager.default.createDirectory(
+                    at: previewDir, withIntermediateDirectories: true)
+                Self.removePreviewFiles(in: previewDir, named: name)
+                let file = previewDir.appendingPathComponent(name).appendingPathExtension(ext)
+                do {
+                    try data.write(to: file, options: .atomic)
+                    Self.prunePreviewFiles(in: previewDir)
+                    return file
+                } catch {
+                    return nil
+                }
             }
         }
         return nil
@@ -241,8 +246,14 @@ final class OfflineStore {
     /// Deletes the temporary files written for offline previews. Called when
     /// the cache is cleared and once at launch, so they never pile up.
     func clearPreviewFiles() {
-        try? FileManager.default.removeItem(at: Self.previewDirectory)
+        Self.previewQueue.sync {
+            try? FileManager.default.removeItem(at: Self.previewDirectory)
+        }
     }
+
+    /// Serializes preview file maintenance (remove/write/prune) with clear()
+    /// and with other previews running on the utility queue (C3A-07).
+    private static let previewQueue = DispatchQueue(label: "STIeLMSCache.preview")
 
     /// At most this many preview files are kept (A2-12).
     private static let maxPreviewFiles = 32

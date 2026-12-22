@@ -194,15 +194,9 @@ final class WebController: NSObject, ObservableObject {
         let isSecure = url.scheme?.lowercased() == "https"
         let now = Date()
         let applicable = cookies.filter { cookie in
-            let domain = cookie.domain.lowercased()
-            let domainMatches: Bool
-            if domain.hasPrefix(".") {
-                let base = String(domain.dropFirst())
-                domainMatches = host == base || host.hasSuffix("." + base)
-            } else {
-                domainMatches = host == domain || host.hasSuffix("." + domain)
-            }
-            guard domainMatches else { return false }
+            // Host-only cookies match only their exact host; a Domain cookie
+            // (leading dot) may match subdomains (C3A-03).
+            guard CookieJar.domainMatches(cookie.domain, host: host) else { return false }
 
             // RFC 6265 path-match: prefix, at a "/" boundary.
             let cookiePath = cookie.path.isEmpty ? "/" : cookie.path
@@ -223,8 +217,10 @@ final class WebController: NSObject, ObservableObject {
     /// the web view sees refreshed sessions too. Nonisolated so the crawler's
     /// background workers can call it; the store is touched on main.
     nonisolated static func storeCookies(_ cookies: [HTTPCookie]) {
-        let store = WKWebsiteDataStore.default().httpCookieStore
         DispatchQueue.main.async {
+            // The data store (and its cookie store) may only be touched on
+            // the main thread, so look it up here, not in the caller (C3A-06).
+            let store = WKWebsiteDataStore.default().httpCookieStore
             for cookie in cookies {
                 store.setCookie(cookie, completionHandler: nil)
             }
@@ -250,19 +246,24 @@ final class WebController: NSObject, ObservableObject {
 }
 
 extension WebController: WKNavigationDelegate {
-    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+    // WebKit delivers these callbacks on the main thread, but the protocol
+    // requirements are nonisolated: the witnesses stay nonisolated and hop
+    // back to the main actor for controller state (C3A-05).
+    nonisolated func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        if navigationAction.targetFrame?.isMainFrame != false, let url = navigationAction.request.url {
-            lastRequestedURL = url
-            // Only remember real LMS pages: a login page (Entra, /log_in) is
-            // not a useful crawl seed (A2-07).
-            if Self.isSTIURL(url) {
-                lastRemoteURL = url
-            }
-        }
         guard let url = navigationAction.request.url else {
             decisionHandler(.allow)
             return
+        }
+        if navigationAction.targetFrame?.isMainFrame != false {
+            Task { @MainActor in
+                self.lastRequestedURL = url
+                // Only remember real LMS pages: a login page (Entra, /log_in)
+                // is not a useful crawl seed (A2-07).
+                if Self.isSTIURL(url) {
+                    self.lastRemoteURL = url
+                }
+            }
         }
         // Locally previewed offline pages.
         if url.isFileURL {
@@ -270,35 +271,45 @@ extension WebController: WKNavigationDelegate {
             return
         }
         if !Self.isInternal(url) {
-            NSWorkspace.shared.open(url)
             decisionHandler(.cancel)
+            Task { @MainActor in
+                NSWorkspace.shared.open(url)
+            }
             return
         }
         decisionHandler(.allow)
     }
 
-    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        refreshNavigationState(webView)
-    }
-
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        isOffline = false
-        currentURL = webView.url
-        refreshNavigationState(webView)
-        if let url = webView.url, Self.isSTIURL(url) {
-            lastRemoteURL = url
+    nonisolated func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        Task { @MainActor in
+            self.refreshNavigationState(webView)
         }
     }
 
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        refreshNavigationState(webView)
-        handleFailure(error)
+    nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        Task { @MainActor in
+            self.isOffline = false
+            self.currentURL = webView.url
+            self.refreshNavigationState(webView)
+            if let url = webView.url, Self.isSTIURL(url) {
+                self.lastRemoteURL = url
+            }
+        }
     }
 
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+    nonisolated func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        Task { @MainActor in
+            self.refreshNavigationState(webView)
+            self.handleFailure(error)
+        }
+    }
+
+    nonisolated func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
                  withError error: Error) {
-        refreshNavigationState(webView)
-        handleFailure(error)
+        Task { @MainActor in
+            self.refreshNavigationState(webView)
+            self.handleFailure(error)
+        }
     }
 
     /// Back/Forward must follow every navigation state change, not only a
@@ -308,8 +319,10 @@ extension WebController: WKNavigationDelegate {
         canGoForward = webView.canGoForward
     }
 
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        webView.reload()
+    nonisolated func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        Task { @MainActor in
+            webView.reload()
+        }
     }
 
     /// Best-effort offline serving: WKWebView cannot intercept https
@@ -336,12 +349,13 @@ extension WebController: WKNavigationDelegate {
         let target = url.absoluteString
         DispatchQueue.global(qos: .utility).async {
             let preview = OfflineStore.shared.previewFileURL(for: target)
-            DispatchQueue.main.async {
+            // Annotated: the UI hop below touches main-actor state.
+            Task { @MainActor in
                 if let preview = preview {
                     DebugLog.d("offline fallback: \(target)")
                     webView.loadFileURL(preview, allowingReadAccessTo: preview.deletingLastPathComponent())
                 } else {
-                    isOffline = true
+                    self.isOffline = true
                 }
             }
         }
@@ -374,11 +388,13 @@ extension WebController: WKNavigationDelegate {
 extension WebController: WKUIDelegate {
     // target="_blank" links (e.g. parts of the Microsoft login) load in the
     // same web view so the session stays in one cookie jar.
-    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+    nonisolated func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction,
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
         if let url = navigationAction.request.url {
-            webView.load(URLRequest(url: url))
+            Task { @MainActor in
+                webView.load(URLRequest(url: url))
+            }
         }
         return nil
     }
