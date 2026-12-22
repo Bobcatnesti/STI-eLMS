@@ -82,6 +82,25 @@ actually lowers system requirements or improves compatibility.
   Windows fixes).
 - Linux: payload writes moved outside the store lock (L2-06).
 
+## Dictionary compression evaluation (measured, cycle 3)
+
+Samples: 400 real eLMS HTML pages taken from the reference index
+(`offlineElms`, decompressed to plain HTML), 33.4 MB total. Dictionary
+trained with `zstd --train --maxdict=110000`, shipped as
+`assets/elms-dict.zstd` (110 KB).
+
+| Corpus | gzip -9 | zstd -19 | zstd -19 + dictionary |
+| --- | --- | --- | --- |
+| Same 400 pages (training set, optimistic) | 6,048,048 B | 5,652,035 B | 605,113 B |
+| Holdout: trained on 300, measured on 100 unseen (8.4 MB raw) | 1,516,497 B | 1,416,690 B | **145,396 B** |
+
+Holdout gain vs gzip: **90.4%** (vs plain zstd: 89.7%). The dictionary
+captures eLMS's shared boilerplate (navigation, inline CSS/JS), so it
+generalizes to unseen pages of the same site.
+
+Decision: implement zstd+dictionary for textual payloads on all platforms,
+keeping gzip readable for legacy entries.
+
 ## Opportunities evaluated but not implemented
 
 - HTTP/2 for the crawler via OkHttp (adds a dependency for marginal gain).
