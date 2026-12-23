@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO.Compression;
 using System.Text;
 using STIeLMSCache;
@@ -8,11 +9,14 @@ namespace StoreCheck;
 /// Exercises the real OfflineStore against a temp directory:
 /// - a text page is zstd+dictionary compressed at rest (code 2), read back
 ///   identical (also after reload);
-/// - a legacy gzip entry (code 1) still reads;
+/// - legacy gzip, zlib and raw-deflate entries (code 1) still read;
+/// - CRLF index lines parse;
+/// - byte totals track the stored payloads, not the index's plain sizes;
 /// - two URLs with identical content share one file;
 /// - binary payloads are stored raw (code 0);
 /// - a 6-column (old) index still loads and reads;
 /// - eviction never deletes a file another entry still references;
+/// - clear wipes entries, payload files and the index, and the store stays usable;
 /// - concurrent writers and readers stay consistent.
 /// </summary>
 internal static class Program
@@ -42,8 +46,14 @@ internal static class Program
         Directory.CreateDirectory(Root);
         try
         {
+            AppSettingsDefaults();
+            DebugLogClearsWhenDisabled();
             ZstdRoundTrip();
             LegacyGzipEntry();
+            LegacyZlibEntry();
+            LegacyRawDeflateEntry();
+            CrlfIndexLoads();
+            BytesTracksStoredLength();
             Dedupe();
             BinaryStoredRaw();
             OldIndexFormat();
@@ -53,6 +63,7 @@ internal static class Program
             MissingPayloadLineIsDropped();
             CorruptCompressedPayloadIsRefused();
             RemoveMatchingPrunesSharedFiles();
+            ClearWipesEverything();
             DemoteAllRewritesKeepClass();
             ApplyLimitEvictsByPriority();
             TtlEvictsExpiredFirst();
@@ -74,6 +85,37 @@ internal static class Program
 
     // ------------------------------------------------------------------ tests
 
+    private static void AppSettingsDefaults()
+    {
+        Console.WriteLine("-- settings defaults");
+        // Fresh settings: nothing stored, so the fallback decides. Auto-crawl
+        // must be off until the user turns it on.
+        Check(!AppSettings.AutoCrawl, "fresh AppSettings has Auto-crawl off");
+        // An explicit choice wins over the fallback and is not overwritten.
+        AppSettings.AutoCrawl = true;
+        Check(AppSettings.AutoCrawl, "explicit Auto-crawl=true is kept");
+        AppSettings.AutoCrawl = false;
+    }
+
+    private static void DebugLogClearsWhenDisabled()
+    {
+        Console.WriteLine("-- debug log clears when disabled");
+        DebugLog.Enabled = true;
+        DebugLog.D("kept line");
+        Check(DebugLog.Dump().Contains("kept line"), "enabled log collects lines");
+        DebugLog.Enabled = true;
+        Check(DebugLog.Dump().Contains("kept line"), "enabling again keeps the lines");
+        DebugLog.Enabled = false;
+        Check(DebugLog.Dump().Length == 0, "disabling clears the log");
+        DebugLog.D("dropped line");
+        Check(DebugLog.Dump().Length == 0, "disabled log drops new lines");
+        DebugLog.Enabled = true;
+        Check(DebugLog.Dump().Length == 0, "re-enabling does not bring old lines back");
+        DebugLog.D("after re-enable");
+        Check(DebugLog.Dump().Contains("after re-enable"), "re-enabled log collects again");
+        DebugLog.Enabled = false; // leave it off, like the app default
+    }
+
     private static void ZstdRoundTrip()
     {
         Console.WriteLine("-- zstd+dictionary round trip, reload from disk");
@@ -91,10 +133,15 @@ internal static class Program
         Check(IsZstd(raw), "payload on disk is zstd");
         Check(raw.Length < page.Length / 4,
             $"80 KB page stored as {raw.Length} bytes ({Percent(raw.Length, page.Length)})");
+        Check(IndexSizeColumn(dir, url) == page.Length.ToString(CultureInfo.InvariantCulture),
+            "index line carries the plain size");
+        Check(store.Bytes == raw.Length,
+            $"byte total is the stored payload length ({store.Bytes} vs {raw.Length})");
         Check(IndexEncodingColumn(dir, url) == "2", "index line marks encoding=2");
 
         var reloaded = new OfflineStore(dir);
         Check(reloaded.Count == 1, "index reloaded from disk");
+        Check(reloaded.Bytes == raw.Length, "reload: byte total matches the payload file");
         Check(reloaded.Read(url)!.SequenceEqual(page), "reload: read returns identical bytes");
         var open = reloaded.Open(url);
         Check(open != null, "reload: open works");
@@ -111,31 +158,132 @@ internal static class Program
     private static void LegacyGzipEntry()
     {
         Console.WriteLine("-- legacy gzip entry (code 1) still reads");
-        string dir = NewDir("legacygzip");
+        LegacyCompressedEntry(CompressGzip);
+    }
+
+    private static void LegacyZlibEntry()
+    {
+        Console.WriteLine("-- legacy zlib entry (code 1) still reads");
+        LegacyCompressedEntry(CompressZlib);
+    }
+
+    private static void LegacyRawDeflateEntry()
+    {
+        Console.WriteLine("-- legacy raw-deflate entry (code 1) still reads");
+        LegacyCompressedEntry(CompressRawDeflate);
+    }
+
+    /// <summary>
+    /// A code-1 entry in any legacy wrapper: the index records the plain size,
+    /// the payload file holds the compressed bytes.
+    /// </summary>
+    private static void LegacyCompressedEntry(Func<byte[], byte[]> compress)
+    {
+        string dir = NewDir("legacy" + Guid.NewGuid().ToString("N"));
         const string url = "https://elms.sti.edu/legacy/page";
         byte[] data = Encoding.UTF8.GetBytes(HtmlPage(32 * 1024));
-        using var buffer = new MemoryStream();
-        using (var gzip = new GZipStream(buffer, CompressionLevel.Optimal, leaveOpen: true))
-        {
-            gzip.Write(data);
-        }
-        byte[] stored = buffer.ToArray();
+        byte[] stored = compress(data);
         const string name = "fedcba9876543210fedcba9876543210fedcba98";
         File.WriteAllBytes(Path.Combine(dir, name), stored);
         File.WriteAllText(Path.Combine(dir, "index.tsv"),
-            url + "\t" + name + "\ttext/html\t123\t" + stored.Length + "\t3\t1\n");
+            url + "\t" + name + "\ttext/html\t123\t" + data.Length + "\t3\t1\n");
 
         var store = new OfflineStore(dir);
-        Check(store.Count == 1, "legacy gzip line parsed");
-        Check(store.Read(url)!.SequenceEqual(data), "legacy gzip entry reads identical bytes");
+        Check(store.Count == 1, "legacy line parsed");
+        Check(store.Read(url)!.SequenceEqual(data), "legacy entry reads identical bytes");
+        Check(store.Bytes == stored.Length, "byte total counts the stored payload");
         var open = store.Open(url);
-        Check(open != null, "legacy gzip entry opens");
+        Check(open != null, "legacy entry opens");
         if (open != null)
         {
             using var copy = new MemoryStream();
             open.Value.Stream.CopyTo(copy);
             open.Value.Stream.Dispose();
-            Check(copy.ToArray().SequenceEqual(data), "legacy gzip entry opens identical bytes");
+            Check(copy.ToArray().SequenceEqual(data), "legacy entry opens identical bytes");
+        }
+    }
+
+    private static byte[] CompressGzip(byte[] data)
+    {
+        using var buffer = new MemoryStream();
+        using (var stream = new GZipStream(buffer, CompressionLevel.Optimal, leaveOpen: true))
+        {
+            stream.Write(data);
+        }
+        return buffer.ToArray();
+    }
+
+    private static byte[] CompressZlib(byte[] data)
+    {
+        using var buffer = new MemoryStream();
+        using (var stream = new ZLibStream(buffer, CompressionLevel.Optimal, leaveOpen: true))
+        {
+            stream.Write(data);
+        }
+        return buffer.ToArray();
+    }
+
+    private static byte[] CompressRawDeflate(byte[] data)
+    {
+        using var buffer = new MemoryStream();
+        using (var stream = new DeflateStream(buffer, CompressionLevel.Optimal, leaveOpen: true))
+        {
+            stream.Write(data);
+        }
+        return buffer.ToArray();
+    }
+
+    private static void CrlfIndexLoads()
+    {
+        Console.WriteLine("-- CRLF index line keeps the encoding column");
+        string dir = NewDir("crlf");
+        const string url = "https://elms.sti.edu/crlf/page";
+        byte[] data = Encoding.UTF8.GetBytes(HtmlPage(8 * 1024));
+        byte[] stored = CompressGzip(data);
+        const string name = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        File.WriteAllBytes(Path.Combine(dir, name), stored);
+        // Encoding 1 with a CRLF ending: if the parser keeps the \r it falls
+        // back to raw and serves the gzip bytes instead of the page.
+        File.WriteAllText(Path.Combine(dir, "index.tsv"),
+            url + "\t" + name + "\ttext/html\t123\t" + data.Length + "\t3\t1\r\n");
+
+        var store = new OfflineStore(dir);
+        Check(store.Count == 1, "CRLF line parsed");
+        Check(store.Read(url)!.SequenceEqual(data), "CRLF line: encoding column read, payload inflates");
+    }
+
+    private static void BytesTracksStoredLength()
+    {
+        Console.WriteLine("-- byte total tracks stored payloads, not plain sizes");
+        AppSettings.CacheLimitMb = 1; // 1 MB
+        try
+        {
+            string dir = NewDir("storedbytes");
+            var store = new OfflineStore(dir);
+            long storedTotal = 0;
+            for (int i = 0; i < 3; i++)
+            {
+                // 400 KB plain each: 1.2 MB plain in total, far less stored.
+                byte[] page = Encoding.UTF8.GetBytes(HtmlPage(400 * 1024) + "<!-- " + i + " -->");
+                string url = "https://elms.sti.edu/size/" + i;
+                Check(store.Put(url, "text/html", page, 7), $"put compressed page {i}");
+                storedTotal += new FileInfo(Path.Combine(dir, IndexFileOf(dir, url))).Length;
+                Check(IndexSizeColumn(dir, url) == page.Length.ToString(CultureInfo.InvariantCulture),
+                    $"index line for page {i} carries the plain size");
+            }
+            Check(store.Count == 3, "plain sizes exceed the limit but stored bytes do not");
+            Check(store.Bytes == storedTotal,
+                $"byte total is the stored payload length ({store.Bytes} vs {storedTotal})");
+            long visited = 0;
+            store.VisitEntries((url, mime, size) => visited += size);
+            Check(visited == storedTotal,
+                $"VisitEntries reports stored bytes for the UI ({visited} vs {storedTotal})");
+            var reloaded = new OfflineStore(dir);
+            Check(reloaded.Bytes == storedTotal, "reload: byte total matches the payload files");
+        }
+        finally
+        {
+            AppSettings.CacheLimitMb = 500;
         }
     }
 
@@ -152,7 +300,7 @@ internal static class Program
         Check(store.Put(urlB, "text/html", page, 7), "put B");
         Check(store.Count == 2, "two index entries");
         Check(IndexFileOf(dir, urlA) == IndexFileOf(dir, urlB), "identical content -> same file");
-        int payloads = Directory.GetFiles(dir).Count(f => !f.EndsWith("index.tsv"));
+        int payloads = Directory.GetFiles(dir).Count(f => !f.EndsWith("index.tsv", StringComparison.Ordinal));
         Check(payloads == 1, $"one payload file on disk (found {payloads})");
         Check(store.Read(urlA)!.SequenceEqual(page) && store.Read(urlB)!.SequenceEqual(page),
             "both URLs read identical bytes");
@@ -374,6 +522,32 @@ internal static class Program
         Check(store.Bytes == other.Length, "byte total matches the remaining entry");
     }
 
+    private static void ClearWipesEverything()
+    {
+        Console.WriteLine("-- clear removes entries and payloads");
+        string dir = NewDir("clear");
+        var store = new OfflineStore(dir);
+        byte[] page = Encoding.UTF8.GetBytes(HtmlPage(8 * 1024));
+        const string urlA = "https://elms.sti.edu/clear/a";
+        const string urlB = "https://elms.sti.edu/clear/b";
+        store.Put(urlA, "text/html", page, 7);
+        store.Put(urlB, "image/png", RandomBytes(1024, seed: 5), 3);
+        Check(store.Count == 2, "entries stored before clear");
+
+        store.Clear();
+        Check(store.Count == 0, "clear drops every entry");
+        Check(store.Bytes == 0, "clear resets the byte total");
+        Check(!store.Has(urlA), "cleared entry is not served");
+        Check(Directory.GetFiles(dir).Length == 1, "only the index file remains");
+        Check(File.ReadAllText(Path.Combine(dir, "index.tsv")).Length == 0, "index is truncated");
+
+        var reloaded = new OfflineStore(dir);
+        Check(reloaded.Count == 0 && reloaded.Bytes == 0, "reload of a cleared store is empty");
+
+        Check(store.Put("https://elms.sti.edu/clear/c", "text/html", page, 7), "put after clear");
+        Check(store.Has("https://elms.sti.edu/clear/c"), "entry after clear is served");
+    }
+
     private static void DemoteAllRewritesKeepClass()
     {
         Console.WriteLine("-- demote all entries");
@@ -556,6 +730,19 @@ internal static class Program
             }
         }
         throw new InvalidOperationException("no index entry for " + url);
+    }
+
+    private static string? IndexSizeColumn(string dir, string url)
+    {
+        foreach (string line in File.ReadLines(Path.Combine(dir, "index.tsv")))
+        {
+            string[] parts = line.Split('\t');
+            if (parts.Length >= 5 && parts[0] == url)
+            {
+                return parts[4];
+            }
+        }
+        return null;
     }
 
     private static string? IndexEncodingColumn(string dir, string url)

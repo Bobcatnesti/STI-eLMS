@@ -31,14 +31,14 @@ Then build and run from Xcode (set your signing team first).
   links can optionally be opened inside the app.
 - `target="_blank"` links are loaded in the same web view so the session stays in
   one cookie jar.
-- Full-window web view with Back / Forward / Home buttons (top left,
-  Command-[, Command-], Shift-Command-H) and a floating menu (top right):
+- Full-window web view with Back / Forward / Home / Refresh buttons (top left,
+  Command-[, Command-], Shift-Command-H, Command-R) and a floating menu (top right):
   - Cache site / Stop caching
   - Cache-first, Data saver, Wi-Fi Cache only, Auto-crawl dashboard
   - What to cache (16 toggles)
   - Cache limit slider (100 MB .. 8 GB)
   - Clear cache
-  - Debug logging + Debug log sheet (Share / Save)
+  - Debug logging + Debug log sheet (Share / Save; turning logging off clears the log)
 
 ## Offline cache
 
@@ -48,12 +48,16 @@ preview is showing), and stores pages/assets in
 `Application Support/STIeLMSCache/offline-cache` with a TSV index
 (`url \t file \t mime \t time \t size \t keepClass [\t encoding]`) and
 content-addressed SHA1 file names: identical payloads are stored once and
-shared, and text pages are compressed at rest (encoding 1 via the Compression
-framework; 0 is raw and the column is absent on old index lines) - the same
-format as the Android, Windows and Linux apps. The Linux, Android and Windows
-apps also write encoding 2 (zstd + a trained eLMS dictionary); Apple's
-Compression framework has no dictionary API, so the Apple apps keep encoding 1
-(zlib) and cannot read encoding 2 (TODO when a system API exists).
+shared, and text pages are compressed at rest (encoding 1 - legacy compressed -
+via the Compression framework; 0 is raw and the column is absent on old index
+lines; the size column is the plain byte count and CRLF indexes are tolerated)
+- the same format as the Android, Windows and Linux apps. Code 1 may hold gzip,
+zlib-wrapped deflate or raw deflate depending on the writer: the Apple apps
+write zlib, Linux writes gzip when it has no dictionary, and the Android and
+Windows apps only write 0 or 2. The Linux, Android and Windows apps also write
+encoding 2 (zstd + a trained eLMS dictionary); Apple's Compression framework
+has no dictionary API, so the Apple apps keep writing encoding 1 (zlib) and
+cannot read encoding 2 (TODO when a system API exists).
 When the cache exceeds the limit,
 entries with the lowest keep class (finished courses first, then other pages,
 files, calendar, to-do, notifications, messages, enrolled courses) are evicted.
@@ -98,7 +102,8 @@ full offline browser.
 `cache_images`, `cache_styles`, `cache_scripts`, `cache_docs`, `cache_pdf`,
 `cache_video`, `cache_audio`, `cache_large_files`).
 
-Everything is enabled by default except "Finished course", matching Windows.
+All cache types are enabled by default except "Finished course", matching
+Windows. Auto-crawl is off by default.
 
 ## Notes
 
@@ -129,7 +134,7 @@ machine (CI builds it unsigned on macOS runners). On a Mac:
 1. `xcodegen generate`, then build in Xcode and fix anything the compiler flags.
 2. Log in through Entra ID and confirm the session persists across launches.
 3. Run a crawl and check the offline store grows (Debug log shows entries/bytes).
-4. Turn on Cache-first / Data saver / Wi-Fi Cache only and confirm they take effect; check Back / Forward / Home.
+4. Turn on Cache-first / Data saver / Wi-Fi Cache only and confirm they take effect; check Back / Forward / Home / Refresh.
 5. Go offline, open a crawled page and confirm the `loadFileURL` fallback shows.
 6. Check the cache limit slider evicts entries and "Clear cache" empties the store.
 7. Debug log sheet: Share (NSSharingServicePicker) and Save (NSSavePanel) work.

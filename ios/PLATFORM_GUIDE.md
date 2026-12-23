@@ -32,12 +32,13 @@ Then run on a simulator or device from Xcode (set your signing team first).
 - `target="_blank"` links are loaded in the same web view so the session stays in
   one cookie jar.
 - Full-screen web view with a floating menu (top right):
+  - Refresh
   - Cache site / Stop caching
   - Cache-first, Data saver, Wi-Fi Cache only, Auto-crawl dashboard
   - What to cache (16 toggles)
   - Cache limit slider (100 MB .. 8 GB)
   - Clear cache
-  - Debug logging + Debug log sheet (Share / Save)
+  - Debug logging + Debug log sheet (Share / Save; turning logging off clears the log)
 
 ## Offline cache
 
@@ -47,12 +48,16 @@ preview is showing), and stores pages/assets in
 `Application Support/STIeLMSCache/offline-cache` with a TSV index
 (`url \t file \t mime \t time \t size \t keepClass [\t encoding]`) and
 content-addressed SHA1 file names: identical payloads are stored once and
-shared, and text pages are compressed at rest (encoding 1 via the Compression
-framework; 0 is raw and the column is absent on old index lines) - the same
-format as the Android, Windows and Linux apps. The Linux, Android and Windows
-apps also write encoding 2 (zstd + a trained eLMS dictionary); Apple's
-Compression framework has no dictionary API, so the Apple apps keep encoding 1
-(zlib) and cannot read encoding 2 (TODO when a system API exists).
+shared, and text pages are compressed at rest (encoding 1 - legacy compressed -
+via the Compression framework; 0 is raw and the column is absent on old index
+lines; the size column is the plain byte count and CRLF indexes are tolerated)
+- the same format as the Android, Windows and Linux apps. Code 1 may hold gzip,
+zlib-wrapped deflate or raw deflate depending on the writer: the Apple apps
+write zlib, Linux writes gzip when it has no dictionary, and the Android and
+Windows apps only write 0 or 2. The Linux, Android and Windows apps also write
+encoding 2 (zstd + a trained eLMS dictionary); Apple's Compression framework
+has no dictionary API, so the Apple apps keep writing encoding 1 (zlib) and
+cannot read encoding 2 (TODO when a system API exists).
 When the cache exceeds the limit,
 entries with the lowest keep class (finished courses first, then other pages,
 files, calendar, to-do, notifications, messages, enrolled courses) are evicted.
@@ -97,7 +102,8 @@ offline browser.
 `cache_images`, `cache_styles`, `cache_scripts`, `cache_docs`, `cache_pdf`,
 `cache_video`, `cache_audio`, `cache_large_files`).
 
-Everything is enabled by default except "Finished course", matching Windows.
+All cache types are enabled by default except "Finished course", matching
+Windows. Auto-crawl is off by default.
 
 ## Notes
 

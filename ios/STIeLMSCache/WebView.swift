@@ -96,7 +96,13 @@ final class WebController: NSObject, ObservableObject {
     // MARK: - Navigation
 
     func request(for url: URL) -> URLRequest {
-        var request = URLRequest(url: url)
+        request(for: URLRequest(url: url))
+    }
+
+    /// Same cache policy for a request that is loaded as-is: a popup keeps
+    /// its method, headers and body (a form popup may be a POST).
+    func request(for request: URLRequest) -> URLRequest {
+        var request = request
         request.cachePolicy = cacheFirst ? .returnCacheDataElseLoad : .useProtocolCachePolicy
         return request
     }
@@ -198,11 +204,26 @@ final class WebController: NSObject, ObservableObject {
         + "if(s.textContent!==css)s.textContent=css;"
         + "}else if(s){s.parentNode.removeChild(s);}"
 
+    /// Effective background luminance of `el`, as `lumOf(el)` in the scripts
+    /// below: every ancestor background is composited over its parent,
+    /// starting from the white page canvas. A transparent body therefore
+    /// reads as light instead of black, and does not force dark chrome.
+    private nonisolated static let backgroundLuminanceScript =
+        "function lumOf(el){var r=255,g=255,b=255,layers=[];"
+        + "for(var n=el;n;n=n.parentElement){"
+        + "var m=getComputedStyle(n).backgroundColor.match(/[\\d.]+/g);if(!m)continue;"
+        + "var a=m.length>3?+m[3]:1;if(a<=0)continue;"
+        + "layers.push([+m[0],+m[1],+m[2],a]);if(a>=1)break;}"
+        + "while(layers.length){var l=layers.pop();"
+        + "r=l[0]*l[3]+r*(1-l[3]);g=l[1]*l[3]+g*(1-l[3]);b=l[2]*l[3]+b*(1-l[3]);}"
+        + "return (0.299*r+0.587*g+0.114*b)/255;}"
+
     /// Background luminance of the loaded page: "dark" or "light". The app
     /// chrome follows it so the status bar and overlays match the eLMS page.
     /// Also keeps the scrollbars themed (the didFinish fallback probe).
     nonisolated static let pageThemeScript =
-        "(function(){var el=document.body||document.documentElement;var c=getComputedStyle(el).backgroundColor;var m=c.match(/\\d+/g);var theme='light';if(m){var lum=(0.299*m[0]+0.587*m[1]+0.114*m[2])/255;theme=lum<0.5?'dark':'light';}"
+        "(function(){\(backgroundLuminanceScript)"
+        + "var el=document.body||document.documentElement;var theme=lumOf(el)<0.5?'dark':'light';"
         + scrollbarScript
         + "return theme;})()"
 
@@ -214,11 +235,10 @@ final class WebController: NSObject, ObservableObject {
     nonisolated static let themeWatcherScript =
         "(function(){if(window.__stielmsThemeWatch)return;window.__stielmsThemeWatch=true;"
         + "var last=null,pending=false;"
+        + backgroundLuminanceScript
         + "function check(){pending=false;"
         + "var el=document.body||document.documentElement;if(!el)return;"
-        + "var m=getComputedStyle(el).backgroundColor.match(/\\d+/g);"
-        + "var theme='light';"
-        + "if(m){var lum=(0.299*m[0]+0.587*m[1]+0.114*m[2])/255;theme=lum<0.5?'dark':'light';}"
+        + "var theme=lumOf(el)<0.5?'dark':'light';"
         + scrollbarScript
         + "if(theme!==last){last=theme;"
         + "try{window.webkit.messageHandlers.\(themeHandlerName).postMessage(theme);}catch(e){}}}"
@@ -341,6 +361,11 @@ final class WebController: NSObject, ObservableObject {
             DispatchQueue.global(qos: .utility).async {
                 OfflineStore.shared.demoteAll(keepClass: -1)
                 DispatchQueue.main.async {
+                    // WebKit's HTTP cache can still serve the old account's
+                    // pages (cache-first especially): drop it like the
+                    // Windows app's disk-cache clear. No reload - the
+                    // dashboard already shows the new account.
+                    self.clearBrowserCache(reload: false)
                     Settings.lastUserId = id
                 }
             }
@@ -381,19 +406,18 @@ final class WebController: NSObject, ObservableObject {
             // (leading dot) may match subdomains (C3A-03).
             guard CookieJar.domainMatches(cookie.domain, host: host) else { return false }
 
-            // RFC 6265 path-match: prefix, at a "/" boundary.
-            let cookiePath = cookie.path.isEmpty ? "/" : cookie.path
-            let pathMatches = requestPath == cookiePath
-                || (requestPath.hasPrefix(cookiePath)
-                    && (cookiePath.hasSuffix("/")
-                        || requestPath.dropFirst(cookiePath.count).hasPrefix("/")))
-            guard pathMatches else { return false }
+            // RFC 6265 path-match, shared with the crawler's CookieJar.
+            guard CookieJar.pathMatches(cookie.path, requestPath: requestPath) else { return false }
 
             if cookie.isSecure && !isSecure { return false }
             if let expires = cookie.expiresDate, expires <= now { return false }
             return true
         }
-        return applicable.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        // Longest path first, like CookieJar.header (RFC 6265 section 5.4).
+        return applicable
+            .sorted { $0.path.count > $1.path.count }
+            .map { "\($0.name)=\($0.value)" }
+            .joined(separator: "; ")
     }
 
     /// Writes cookies harvested by the crawler back into WKHTTPCookieStore so
@@ -414,13 +438,16 @@ final class WebController: NSObject, ObservableObject {
 
     /// WKWebView keeps its HTTP cache in WKWebsiteDataStore, not in
     /// URLCache.shared, so only the WebKit data types are removed here.
-    func clearBrowserCache() {
+    /// `reload` is off for callers that only need the cached responses gone
+    /// (an account switch), not a page refresh.
+    func clearBrowserCache(reload: Bool = true) {
         let types: Set<String> = [
             WKWebsiteDataTypeDiskCache,
             WKWebsiteDataTypeMemoryCache,
             WKWebsiteDataTypeOfflineWebApplicationCache
         ]
         WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: .distantPast) { [weak self] in
+            guard reload else { return }
             DispatchQueue.main.async {
                 self?.webView.reload()
             }
@@ -787,11 +814,12 @@ extension WebController: WKUIDelegate {
     nonisolated func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction,
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = navigationAction.request.url {
-            Task { @MainActor in
-                // Same cache policy as every other in-app load.
-                webView.load(self.request(for: url))
-            }
+        // Load the original request, not just its URL: a form popup may be a
+        // POST whose body would otherwise be dropped. The cache policy is
+        // the same as every other in-app load.
+        guard navigationAction.request.url != nil else { return nil }
+        Task { @MainActor in
+            webView.load(self.request(for: navigationAction.request))
         }
         return nil
     }

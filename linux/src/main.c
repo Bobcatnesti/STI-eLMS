@@ -412,6 +412,12 @@ static gint64 stored_bytes_for_key(const gchar *key) {
     return sum.total;
 }
 
+/* Auto-crawl is opt-in: its default lives in site_crawler_default_for so the
+ * menu, the debug dump and the dashboard auto-start all agree. */
+static gboolean auto_crawl_enabled(void) {
+    return settings_get_bool("auto_crawl", site_crawler_default_for("auto_crawl"));
+}
+
 static void sync_menu_checks(void) {
     app.syncing_menu = TRUE;
     gtk_check_menu_item_set_active(app.check_cache_first,
@@ -419,7 +425,7 @@ static void sync_menu_checks(void) {
     gtk_check_menu_item_set_active(app.check_data_saver,
                                    settings_get_bool("block_images", FALSE));
     gtk_check_menu_item_set_active(app.check_auto_crawl,
-                                   settings_get_bool("auto_crawl", TRUE));
+                                   auto_crawl_enabled());
     gtk_check_menu_item_set_active(app.check_wifi_only,
                                    settings_get_bool("wifi_only", TRUE));
     gtk_check_menu_item_set_active(app.check_debug,
@@ -819,7 +825,7 @@ static void start_crawl_now(gboolean require_wifi) {
                 settings_get_bool("cache_first", FALSE),
                 settings_get_bool("block_images", FALSE),
                 settings_get_bool("wifi_only", TRUE),
-                settings_get_bool("auto_crawl", TRUE),
+                auto_crawl_enabled(),
                 settings_get_int("cache_limit_mb", 500));
     debug_log_d("store before crawl: %d entries, %" G_GINT64_FORMAT " MB",
                 offline_store_count(app.store),
@@ -1102,7 +1108,7 @@ static gchar *build_debug_text(void) {
     g_string_append_printf(out, "wifi only: %s\n",
                            settings_get_bool("wifi_only", TRUE) ? "true" : "false");
     g_string_append_printf(out, "auto-crawl: %s\n",
-                           settings_get_bool("auto_crawl", TRUE) ? "true" : "false");
+                           auto_crawl_enabled() ? "true" : "false");
     g_string_append_printf(out, "cache limit: %d MB\n",
                            settings_get_int("cache_limit_mb", 500));
     for (guint i = 0; i < CACHE_ITEM_COUNT; i++) {
@@ -1215,7 +1221,7 @@ static void build_menu(void) {
         "Data saver", settings_get_bool("block_images", FALSE),
         G_CALLBACK(on_menu_data_saver), NULL));
     app.check_auto_crawl = GTK_CHECK_MENU_ITEM(add_check_item(app.menu,
-        "Auto-crawl", settings_get_bool("auto_crawl", TRUE),
+        "Auto-crawl", auto_crawl_enabled(),
         G_CALLBACK(on_menu_auto_crawl), NULL));
     app.check_wifi_only = GTK_CHECK_MENU_ITEM(add_check_item(app.menu,
         "Wi-Fi Cache only", settings_get_bool("wifi_only", TRUE),
@@ -1645,7 +1651,7 @@ static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event,
         check_account_switch();
     }
     if (!app.auto_crawl_started && uri != NULL && strstr(uri, "user_dashboard") != NULL
-        && settings_get_bool("auto_crawl", TRUE)) {
+        && auto_crawl_enabled()) {
         app.auto_crawl_started = TRUE;
         request_cookies_then_start_crawl(settings_get_bool("wifi_only", TRUE));
     }

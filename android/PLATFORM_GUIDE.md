@@ -28,7 +28,8 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 ## Behavior
 
 - Floating, draggable menu button (snaps to the nearest side, fades when idle,
-  can be hidden and brought back with the side handle). The menu has:
+  can be hidden and brought back with the side handle). Tapping it opens the
+  menu in a popup anchored to the button. The menu has:
   Refresh, Cache site, Stop caching, Cache-first mode, Data saver (block
   images), Auto-crawl, Wi-Fi Cache only, "What to cache" (Enrolled course,
   Finished course, Messages, Notifications, To-do, Calendar, Files and
@@ -70,15 +71,22 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
   transport), and metered Wi-Fi is not distinguished - the check is transport
   based. If the network drops it pauses and waits. A manual "Cache site" start
   ignores the Wi-Fi-only setting (explicit user consent).
-- Starts automatically after the dashboard loads (toggleable) when the battery
-  is charging or at least 15%, or from the menu. Incremental: URLs already
-  cached are not downloaded again, but their links are still walked.
+- Starts automatically after the dashboard loads when Auto-crawl is on (off
+  by default) and the battery is charging or at least 15%, or from the menu.
+  Incremental: URLs already cached are not downloaded again, but their links
+  are still walked.
 - Crawl limits: normal devices 20000 pages / 100000 seen URLs / 750 ms
   politeness delay / 2 workers; weak hardware (low-RAM device or memory class
   <= 192 MB) 4000 / 15000 / 1500 ms / 1 worker. The delay triples while the app
   is in the background.
 - Memory-pressure aware: the crawl pauses when Android reports low memory and
   resumes when it clears, or automatically after at most 60 s.
+- The crawl runs in a foreground service with an ongoing notification
+  (progress, ETA, storage and a Stop action). On Android 16 (API 36) and newer
+  the system can show it as a Live Updates chip with the comma-grouped cached
+  count (or "Paused"); older releases show a plain progress bar. On
+  OPPO/ColorOS firmware, the per-app "Show Live Updates on Live Alerts" setting
+  must be enabled for the chip to render.
 - Markup and CSS stay in memory (they are small and needed for link
   extraction); everything else - images, PDFs, video, audio, files - is
   streamed straight to disk, so large files never sit in the heap.
@@ -91,12 +99,14 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
   PDF, ZIP) are stored as-is. Payload files are named by the SHA-1 of their
   stored bytes, so identical responses from different URLs are stored once and
   a file is deleted only when no index entry references it. The TSV index has
-  a trailing encoding column - 0 raw, 1 gzip (legacy), 2 zstd+dictionary -
-  and indexes without it (old caches) still load.
-- A standalone store check lives in `tools/storecheck` (`run.ps1`): it compiles
-  the real `OfflineStore.java` against Android stubs and verifies zstd round
-  trips, legacy gzip entries, dedupe, eviction and concurrent access on the
-  desktop JVM.
+  a trailing encoding column - 0 raw, 1 legacy compressed (gzip, zlib or raw
+  deflate), 2 zstd+dictionary - and indexes without it (old caches) still load.
+- Standalone checks live in `tools/storecheck` (`run.ps1`): it compiles the
+  real `OfflineStore.java` against Android stubs and verifies zstd round
+  trips, legacy code-1 entries, dedupe, eviction and concurrent access on the
+  desktop JVM, then compiles the real `DebugLog.java` against a tiny
+  `android.util.Log` stub and checks that disabling clears the log, disabled
+  writes stay out, and only the newest 300 lines are kept.
 
 ## Audit notes
 

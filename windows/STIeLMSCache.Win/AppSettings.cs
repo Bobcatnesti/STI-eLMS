@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 
 namespace STIeLMSCache;
@@ -102,7 +103,10 @@ internal static class AppSettings
     {
         lock (Lock)
         {
-            return Values.TryGetValue(key, out string? v) && int.TryParse(v, out int n) ? n : fallback;
+            return Values.TryGetValue(key, out string? v)
+                && int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n)
+                ? n
+                : fallback;
         }
     }
 
@@ -127,7 +131,9 @@ internal static class AppSettings
     {
         lock (Lock)
         {
-            Values[key] = value.ToString();
+            // Invariant: the file is read back with the same format, and a
+            // locale-specific negative sign would not survive a copy.
+            Values[key] = value.ToString(CultureInfo.InvariantCulture);
         }
         Save();
     }
@@ -135,7 +141,7 @@ internal static class AppSettings
     public static bool CacheFirst { get => GetBool("cache_first", false); set => SetBool("cache_first", value); }
     public static bool DataSaver { get => GetBool("block_images", false); set => SetBool("block_images", value); }
     public static bool WifiOnly { get => GetBool("wifi_only", true); set => SetBool("wifi_only", value); }
-    public static bool AutoCrawl { get => GetBool("auto_crawl", true); set => SetBool("auto_crawl", value); }
+    public static bool AutoCrawl { get => GetBool("auto_crawl", false); set => SetBool("auto_crawl", value); }
     public static bool DebugEnabled { get => GetBool("debug_log", false); set => SetBool("debug_log", value); }
     public static int CacheLimitMb { get => GetInt("cache_limit_mb", 500); set => SetInt("cache_limit_mb", value); }
 }

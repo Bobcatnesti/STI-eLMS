@@ -82,7 +82,9 @@ gint settings_get_int(const gchar *key, gint fallback) {
         gchar *end = NULL;
         gint64 parsed = g_ascii_strtoll(value, &end, 10);
         if (end != value && *end == '\0') {
-            result = (gint)parsed;
+            /* A hand-edited out-of-range value must not wrap into a negative
+             * int (that would turn cache_limit_mb into a 1 MB limit). */
+            result = (gint)CLAMP(parsed, G_MININT, G_MAXINT);
         }
     }
     g_mutex_unlock(&settings_lock);

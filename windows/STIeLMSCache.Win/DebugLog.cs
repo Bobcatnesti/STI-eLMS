@@ -16,7 +16,22 @@ internal static class DebugLog
     // volatile: set from the UI thread, read from crawler and worker threads.
     private static volatile bool _enabled;
 
-    public static bool Enabled { get => _enabled; set => _enabled = value; }
+    public static bool Enabled
+    {
+        get => _enabled;
+        set
+        {
+            _enabled = value;
+            if (!value)
+            {
+                // Off means off: drop what was collected so the dialog is empty.
+                lock (Lock)
+                {
+                    Lines.Clear();
+                }
+            }
+        }
+    }
 
     public static void D(string message) => Add("D", message);
     public static void W(string message) => Add("W", message);
@@ -44,14 +59,6 @@ internal static class DebugLog
         lock (Lock)
         {
             return string.Join(Environment.NewLine, Lines);
-        }
-    }
-
-    public static void Clear()
-    {
-        lock (Lock)
-        {
-            Lines.Clear();
         }
     }
 }

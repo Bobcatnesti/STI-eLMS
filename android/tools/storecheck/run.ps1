@@ -40,6 +40,19 @@ try {
     & $javac -encoding UTF-8 -cp $classpath -d $out $sources
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & $java "-Delms.assets.dir=$(Join-Path $root 'assets')" -cp $classpath ph.sti.elmscache.OfflineStoreCheck
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    # The store check compiles against a DebugLog stub; check the real DebugLog
+    # separately against the tiny android.util.Log stub.
+    $debugOut = Join-Path $out "debuglog"
+    New-Item -ItemType Directory -Path $debugOut | Out-Null
+    $debugSources = @(
+        (Join-Path $here "../../app/src/main/java/ph/sti/elmscache/DebugLog.java"),
+        (Join-Path $here "stubs/android/util/Log.java"),
+        (Join-Path $here "src/ph/sti/elmscache/DebugLogCheck.java")
+    )
+    & $javac -encoding UTF-8 -d $debugOut $debugSources
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & $java -cp $debugOut ph.sti.elmscache.DebugLogCheck
     exit $LASTEXITCODE
 } finally {
     Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue

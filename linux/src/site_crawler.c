@@ -2,6 +2,7 @@
 
 #include <gio/gio.h>
 #include <libsoup/soup.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "debug_log.h"
@@ -355,12 +356,18 @@ static const gchar *bytes_utf8_view(GBytes *bytes, gsize *length, gchar **repair
         return data;
     }
     *repaired = g_utf8_make_valid(data, (gssize)*length);
+    /* The replacement characters change the byte count: the regexes must be
+     * given the repaired string's own length, not the original one. */
+    *length = strlen(*repaired);
     return *repaired;
 }
 
 /* ---------------------------------------------------------------- config */
 
 gboolean site_crawler_default_for(const gchar *key) {
+    if (g_strcmp0(key, "auto_crawl") == 0) {
+        return FALSE; /* opt-in: a fresh install must not start caching by itself */
+    }
     return !(g_strcmp0(key, "cache_finished") == 0 || g_strcmp0(key, "cache_video") == 0);
 }
 

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -149,16 +150,8 @@ internal sealed class SiteCrawler
         _weak = Environment.ProcessorCount <= 2;
     }
 
-    public bool IsRunning
-    {
-        get
-        {
-            lock (_queueLock)
-            {
-                return _running;
-            }
-        }
-    }
+    // _running is volatile: a plain read already sees the latest value.
+    public bool IsRunning => _running;
 
     public void Stop()
     {
@@ -180,7 +173,7 @@ internal sealed class SiteCrawler
 
     private async Task RunAsync()
     {
-        Enqueue(StripFragment(_startUrl));
+        Enqueue(_startUrl);
         int workers = _weak ? 1 : 2;
         DebugLog.D($"crawl start seed={_startUrl} workers={workers}");
         Task[] tasks = Enumerable.Range(0, workers).Select(_ => Task.Run(WorkerAsync)).ToArray();
@@ -520,15 +513,24 @@ internal sealed class SiteCrawler
         int capacity = contentLength is long length && length > 0 && length <= cap
             && length <= int.MaxValue ? (int)length : 0;
         using var buffer = new MemoryStream(capacity);
-        byte[] chunk = new byte[81920];
-        int read;
-        while ((read = await stream.ReadAsync(chunk, token)) > 0)
+        // Rented: one 80 KB array per fetch would otherwise be gen0 garbage
+        // on every page of a long crawl.
+        byte[] chunk = ArrayPool<byte>.Shared.Rent(81920);
+        try
         {
-            if (buffer.Length + read > cap)
+            int read;
+            while ((read = await stream.ReadAsync(chunk, token)) > 0)
             {
-                return null;
+                if (buffer.Length + read > cap)
+                {
+                    return null;
+                }
+                buffer.Write(chunk, 0, read);
             }
-            buffer.Write(chunk, 0, read);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk);
         }
         return buffer.ToArray();
     }
@@ -653,11 +655,13 @@ internal sealed class SiteCrawler
     private void Enqueue(string url)
     {
         url = StripFragment(url);
-        if (!url.StartsWith("http://") && !url.StartsWith("https://"))
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri))
         {
             return;
         }
-        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri))
+        // Uri normalizes the scheme to lowercase, so this also accepts
+        // "HTTPS://" links that a page may contain.
+        if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
         {
             return;
         }
@@ -681,7 +685,7 @@ internal sealed class SiteCrawler
         {
             return;
         }
-        ulong hash = Hash64(Canonicalize(url));
+        ulong hash = Hash64(Canonicalize(url, uri));
         int priority = CategoryOf(url, path);
         lock (_queueLock)
         {
@@ -700,9 +704,9 @@ internal sealed class SiteCrawler
     }
 
     /// <summary>Dedup key ignoring cosmetic / per-section query variants.</summary>
-    private static string Canonicalize(string url)
+    private static string Canonicalize(string url, Uri uri)
     {
-        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) || string.IsNullOrEmpty(uri.Query))
+        if (string.IsNullOrEmpty(uri.Query))
         {
             return url;
         }
@@ -716,7 +720,9 @@ internal sealed class SiteCrawler
         var kept = new List<string>();
         foreach (string part in uri.Query.TrimStart('?').Split('&'))
         {
-            string name = part.Split('=')[0].ToLowerInvariant();
+            // Name only: IndexOf avoids the per-part Split('=') array.
+            int eq = part.IndexOf('=');
+            string name = (eq < 0 ? part : part[..eq]).ToLowerInvariant();
             if (name is "section_id" or "excalibur-click")
             {
                 continue;

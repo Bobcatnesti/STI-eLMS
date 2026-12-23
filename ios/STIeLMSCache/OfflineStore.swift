@@ -9,8 +9,8 @@ struct OfflineEntry {
     var keepClass: Int
     /// Stored encoding of the payload file: 0 = raw, 1 = legacy compressed
     /// (gzip on Linux, Compression/zlib here - still what this app writes),
-    /// 2 = zstd + eLMS dictionary (written by the Linux app; not readable
-    /// here). read(_:) returns plain bytes.
+    /// 2 = zstd + eLMS dictionary (written by the Linux, Android and Windows
+    /// apps; not readable here). read(_:) returns plain bytes.
     var encoding: Int = 0
 }
 
@@ -76,8 +76,17 @@ final class OfflineStore {
     private func ensureLoaded() {
         if loaded { return }
         loaded = true
-        guard let text = try? String(contentsOf: indexPath, encoding: .utf8) else { return }
-        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+        // Lossy decode: a line truncated by a crash (possibly mid-UTF-8) must
+        // not discard the whole index - String(contentsOf:encoding:) throws on
+        // the first invalid byte and every entry would look gone.
+        guard let data = try? Data(contentsOf: indexPath) else { return }
+        let text = String(decoding: data, as: UTF8.self)
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            // A Windows-written index ends its lines with CRLF. The stray \r
+            // would cling to the last field, so Int() would fail and
+            // keepClass/encoding would silently fall back to 0: strip it
+            // before splitting the fields.
+            let line = rawLine.last == "\r" ? rawLine.dropLast() : rawLine
             let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map { String($0) }
             guard parts.count >= 5,
                   Self.isPayloadName(parts[1]),
@@ -85,7 +94,7 @@ final class OfflineStore {
                   let size = Int64(parts[4]) else { continue }
             let keepClass = parts.count > 5 ? (Int(parts[5]) ?? 0) : 0
             // Old index lines have no encoding column: they stored plain
-            // bytes. 1 is legacy gzip, 2 is zstd (written by the Linux app).
+            // bytes. 1 is legacy gzip, 2 is zstd (Linux, Android, Windows).
             let encoding = parts.count > 6 ? (Int(parts[6]) ?? 0) : 0
             let entry = OfflineEntry(file: parts[1], mime: parts[2], time: time,
                                      size: size, keepClass: keepClass,
@@ -119,12 +128,17 @@ final class OfflineStore {
         }
     }
 
+    /// Hex digits of a payload name, plus their complement. Hoisted: building
+    /// both sets for every parsed index line was pure allocation.
+    private static let payloadNameHex =
+        CharacterSet(charactersIn: "0123456789abcdefABCDEF")
+    private static let payloadNameNonHex = payloadNameHex.inverted
+
     /// Payload files are named by the SHA1 of their stored bytes. A corrupt
     /// or hostile index line must never make the store read or delete a file
     /// outside its directory (the Windows store applies the same rule).
     private static func isPayloadName(_ name: String) -> Bool {
-        let hex = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
-        return name.count == 40 && name.rangeOfCharacter(from: hex.inverted) == nil
+        name.count == 40 && name.rangeOfCharacter(from: payloadNameNonHex) == nil
     }
 
     /// Drops one reference to a stored file. Content-addressed files are
@@ -162,17 +176,6 @@ final class OfflineStore {
         withLock { index[url]?.mime }
     }
 
-    /// Raw stored file, only for entries that are not compressed. A
-    /// compressed entry has no plain file on disk: use read(_:) or
-    /// previewFileURL(for:).
-    func fileURL(for url: String) -> URL? {
-        withLock {
-            guard let entry = index[url], entry.encoding == 0 else { return nil }
-            let file = dir.appendingPathComponent(entry.file)
-            return FileManager.default.fileExists(atPath: file.path) ? file : nil
-        }
-    }
-
     func read(_ url: String) -> Data? {
         // Only the index lookup is guarded: reading and decompressing a
         // payload can be slow for a large page and must not block the UI or
@@ -186,7 +189,15 @@ final class OfflineStore {
             return data
         case 1:
             // Compressed at rest only: callers always get plain bytes.
-            guard let plain = try? (data as NSData).decompressed(using: .zlib) else {
+            // Code 1 is "legacy compressed": this app writes zlib-wrapped
+            // deflate, but other writers may have stored gzip (RFC 1952) or
+            // raw deflate. Try the payload as-is, then unwrap a gzip member
+            // and retry its deflate body.
+            if let plain = try? (data as NSData).decompressed(using: .zlib) {
+                return plain as Data
+            }
+            guard let body = Self.gzipDeflateBody(data),
+                  let plain = try? (body as NSData).decompressed(using: .zlib) else {
                 return nil
             }
             return plain as Data
@@ -495,6 +506,45 @@ final class OfflineStore {
     }
 
     // MARK: - Helpers
+
+    /// Returns the deflate body of a gzip member (RFC 1952), or nil when the
+    /// data is not a complete gzip member. Every length is bounds-checked:
+    /// a truncated or corrupt payload must never crash the reader.
+    private static func gzipDeflateBody(_ data: Data) -> Data? {
+        let start = data.startIndex
+        let end = data.endIndex
+        // Fixed header: ID1 ID2 CM FLG MTIME(4) XFL OS.
+        guard data.count >= 10,
+              data[start] == 0x1f, data[start + 1] == 0x8b, data[start + 2] == 8 else {
+            return nil
+        }
+        let flags = data[start + 3]
+        var offset = 10
+        if flags & 0x04 != 0 { // FEXTRA: 2-byte little-endian length + payload
+            guard data.count >= offset + 2 else { return nil }
+            let length = Int(data[start + offset]) | Int(data[start + offset + 1]) << 8
+            offset += 2 + length
+            guard offset <= data.count else { return nil }
+        }
+        if flags & 0x08 != 0 { // FNAME: zero-terminated file name
+            while offset < data.count && data[start + offset] != 0 { offset += 1 }
+            guard offset < data.count else { return nil }
+            offset += 1
+        }
+        if flags & 0x10 != 0 { // FCOMMENT: zero-terminated comment
+            while offset < data.count && data[start + offset] != 0 { offset += 1 }
+            guard offset < data.count else { return nil }
+            offset += 1
+        }
+        if flags & 0x02 != 0 { // FHCRC: 2-byte header CRC
+            guard data.count >= offset + 2 else { return nil }
+            offset += 2
+        }
+        // The deflate body sits between the header and the 8-byte trailer
+        // (CRC32 + ISIZE).
+        guard data.count >= offset + 8 else { return nil }
+        return data[(start + offset)..<(end - 8)]
+    }
 
     private static var previewDirectory: URL {
         FileManager.default.temporaryDirectory

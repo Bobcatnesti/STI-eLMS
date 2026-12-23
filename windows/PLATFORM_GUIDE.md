@@ -54,9 +54,14 @@ to start.
 ## Behavior
 
 - There is no toolbar. All controls live in the window's **system menu**
-  (`Alt+Space`): cache the site, stop caching, cache-first mode, data saver,
-  Wi-Fi only, "what to cache" per content type, cache limit, clear cache and
-  the debug log. Check marks show the current state.
+  (`Alt+Space`): Refresh, cache the site, stop caching, cache-first mode,
+  data saver, Auto-crawl, Wi-Fi only, "what to cache" per content type, cache
+  limit, clear cache and the debug log. Check marks show the current state.
+- Closing the window while a crawl is running hides it to a **tray icon**
+  instead of quitting; the tray menu mirrors the system-menu commands plus
+  Show window and Exit, and double-clicking the icon restores the window.
+  When the crawl finishes while hidden, the app exits. Without a running
+  crawl, closing quits.
 - Status ("Caching: 12 cached, 40 queued", "Paused - waiting for Wi-Fi", ...)
   is shown in the **title bar**, not in a status bar.
 - Cache + cookies live in `%LOCALAPPDATA%\STI eLMS Cache\WebView2` and survive
@@ -80,7 +85,7 @@ to start.
 - Settings are stored in `%LOCALAPPDATA%\STI eLMS Cache\settings.conf`
   (same keys as the Android app).
 - Debug logging is off by default; enable it from the system menu and view or
-  save the log there.
+  save the log there. Turning it off clears the log.
 
 ## Known limitations
 

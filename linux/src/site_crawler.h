@@ -24,8 +24,8 @@ typedef gchar *(*SiteCookieProvider)(const gchar *url, gpointer user_data);
 
 typedef struct SiteCrawler SiteCrawler;
 
-/* Default for a "What to cache" key: everything on except Finished course
- * and Video. */
+/* Default for a crawler setting key: "What to cache" types are all on except
+ * Finished course and Video; Auto-crawl is off until the user enables it. */
 gboolean site_crawler_default_for(const gchar *key);
 
 SiteCrawler *site_crawler_new(OfflineStore *store,

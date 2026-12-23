@@ -10,6 +10,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.net.ConnectivityManager;
 import android.net.NetworkInfo;
@@ -39,6 +40,7 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.PopupMenu;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
@@ -64,6 +66,9 @@ public class MainActivity extends Activity {
 
     private static final String HOME_URL = "https://elms.sti.edu/";
     private static final int REQ_WRITE = 42;
+    /** Offline store default limit, shared with the store and the limit dialog. */
+    private static final int DEFAULT_LIMIT_MB =
+            (int) (OfflineStore.DEFAULT_LIMIT_BYTES / (1024 * 1024));
 
     /** Hosts that stay inside the app (login redirects included). */
     private static final String[] INTERNAL_HOST_SUFFIXES = {
@@ -106,18 +111,6 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences("settings", MODE_PRIVATE);
         DebugLog.setEnabled(prefs.getBoolean("debug_log", false));
-        offlineStore = OfflineStore.getInstance(this);
-        // Parse the offline index off the main thread so the first request never janks.
-        // Capture the store in a local (not the activity) and swallow failures:
-        // this is a warm-up, and an uncaught exception would kill the process.
-        final OfflineStore store = offlineStore;
-        new Thread(() -> {
-            try {
-                store.count();
-            } catch (Exception e) {
-                DebugLog.w("store preload failed: " + e);
-            }
-        }, "store-preload").start();
 
         FrameLayout root = new FrameLayout(this);
 
@@ -139,6 +132,22 @@ public class MainActivity extends Activity {
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
         root.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Only after the engine is known to work: the store loads the zstd
+        // dictionary from the APK, which is wasted work when the WebView is
+        // missing. Parse the index off the main thread so the first request
+        // never janks. Capture the store in a local (not the activity) and
+        // swallow failures: this is a warm-up, and an uncaught exception
+        // would kill the process.
+        offlineStore = OfflineStore.getInstance(this);
+        final OfflineStore store = offlineStore;
+        new Thread(() -> {
+            try {
+                store.count();
+            } catch (Exception e) {
+                DebugLog.w("store preload failed: " + e);
+            }
+        }, "store-preload").start();
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setMax(100);
@@ -171,7 +180,7 @@ public class MainActivity extends Activity {
         int menuY = prefs.getInt("menu_y", screenH - buttonSize - dp(80));
         menuLp.leftMargin = Math.max(0, Math.min(menuX, screenW - buttonSize));
         menuLp.topMargin = Math.max(0, Math.min(menuY, screenH - buttonSize));
-        menuButton.setOnClickListener(v -> openOptionsMenu());
+        menuButton.setOnClickListener(v -> showOptionsMenu());
         menuButton.setOnTouchListener(new View.OnTouchListener() {
             float downX;
             float downY;
@@ -246,6 +255,7 @@ public class MainActivity extends Activity {
             menuButton.setVisibility(View.VISIBLE);
             menuButton.setAlpha(1f);
             prefs.edit().putBoolean("menu_hidden", false).apply();
+            scheduleMenuFade(menuButton);
         });
         root.addView(edgeHandle, edgeLp);
         if (prefs.getBoolean("menu_hidden", false)) {
@@ -397,7 +407,7 @@ public class MainActivity extends Activity {
                     }
                 }
                 if (!autoCrawlStarted && url != null && url.contains("user_dashboard")
-                        && prefs.getBoolean("auto_crawl", true)
+                        && prefs.getBoolean("auto_crawl", false)
                         && SiteCrawler.isBatteryOk(MainActivity.this)) {
                     autoCrawlStarted = true;
                     startCrawl(false);
@@ -964,6 +974,65 @@ public class MainActivity extends Activity {
         offlineView.setVisibility(View.VISIBLE);
     }
 
+    /**
+     * Shows the options menu as a PopupMenu anchored to the floating button.
+     *
+     * openOptionsMenu() cannot be used here: this activity has no action bar,
+     * so the framework shows the menu in a panel window, and dismissing that
+     * panel drops its content view (PhoneWindow.closePanel). A later
+     * openOptionsMenu() prepares the menu again but skips recreating the
+     * content, so nothing is shown until the process restarts - the reported
+     * "menu only opens once". A PopupMenu has no such long-lived panel state:
+     * every tap builds a fresh menu with the same items, ids and checked
+     * states through the callbacks below.
+     */
+    private void showOptionsMenu() {
+        PopupMenu popup = new PopupMenu(this, menuButton);
+        Menu menu = popup.getMenu();
+        if (!onCreateOptionsMenu(menu) || !onPrepareOptionsMenu(menu)) {
+            return;
+        }
+        popup.setOnMenuItemClickListener(this::onOptionsItemSelected);
+        popup.show();
+        loadCacheUsage(menu);
+    }
+
+    /**
+     * Fills the "What to cache" titles with the stored size per category. The
+     * scan stats every payload file and parses every URL, so it runs off the UI
+     * thread: the popup opens immediately and the titles update when it ends (a
+     * dismissed popup's menu is simply updated unseen).
+     */
+    private void loadCacheUsage(Menu menu) {
+        new Thread(() -> {
+            Map<String, Long> usage = new HashMap<>();
+            // Plain get/put (API 1) instead of Map#merge/Long::sum (API 24, minSdk is 21).
+            offlineStore.visitEntries((url, mime, size) -> {
+                String key = cacheKeyFor(url, mime);
+                Long old = usage.get(key);
+                usage.put(key, old == null ? size : old + size);
+            });
+            runOnUiThread(() -> applyCacheUsage(menu, usage));
+        }, "cache-usage").start();
+    }
+
+    private void applyCacheUsage(Menu menu, Map<String, Long> usage) {
+        for (int id : CACHE_IDS) {
+            MenuItem item = menu.findItem(id);
+            if (item == null) {
+                continue;
+            }
+            String label = cacheLabels.get(id);
+            if (label == null) {
+                label = String.valueOf(id);
+            }
+            Long bytes = usage.get(cacheKey(id));
+            item.setTitle(bytes == null || bytes == 0
+                    ? label
+                    : label + " (" + formatSize(bytes) + ")");
+        }
+    }
+
     @Override
     public boolean onCreateOptionsMenu(Menu menu) {
         if (webView == null) {
@@ -1019,28 +1088,17 @@ public class MainActivity extends Activity {
         }
         MenuItem autoCrawl = menu.findItem(10);
         if (autoCrawl != null) {
-            autoCrawl.setChecked(prefs.getBoolean("auto_crawl", true));
+            autoCrawl.setChecked(prefs.getBoolean("auto_crawl", false));
         }
-        Map<String, Long> usage = new HashMap<>();
-        // Plain get/put (API 1) instead of Map#merge/Long::sum (API 24, minSdk is 21).
-        offlineStore.visitEntries((url, mime, size) -> {
-            String key = cacheKeyFor(url, mime);
-            Long old = usage.get(key);
-            usage.put(key, old == null ? size : old + size);
-        });
+        // Sizes are filled in later by loadCacheUsage: the scan must not block
+        // the menu from opening.
         for (int id : CACHE_IDS) {
             MenuItem item = menu.findItem(id);
             if (item != null) {
                 String key = cacheKey(id);
                 item.setChecked(prefs.getBoolean(key, SiteCrawler.defaultFor(key)));
-                Long bytes = usage.get(key);
                 String label = cacheLabels.get(id);
-                if (label == null) {
-                    label = String.valueOf(id);
-                }
-                item.setTitle(bytes == null || bytes == 0
-                        ? label
-                        : label + " (" + formatSize(bytes) + ")");
+                item.setTitle(label == null ? String.valueOf(id) : label);
             }
         }
         MenuItem stopCaching = menu.findItem(8);
@@ -1095,7 +1153,7 @@ public class MainActivity extends Activity {
                 CrawlService.stop();
                 return true;
             case 10: {
-                boolean value = !prefs.getBoolean("auto_crawl", true);
+                boolean value = !prefs.getBoolean("auto_crawl", false);
                 prefs.edit().putBoolean("auto_crawl", value).apply();
                 item.setChecked(value);
                 Toast.makeText(this, value ? "Auto-crawl enabled" : "Auto-crawl disabled", Toast.LENGTH_SHORT).show();
@@ -1140,23 +1198,7 @@ public class MainActivity extends Activity {
                     label = key;
                 }
                 if (!value) {
-                    long stored = storedBytes(key);
-                    if (stored > 0) {
-                        new AlertDialog.Builder(this)
-                                .setTitle(label)
-                                .setMessage("Delete the cached " + label + " ("
-                                        + formatSize(stored) + ") now?")
-                                .setPositiveButton("Delete", (dialog, which) ->
-                                        new Thread(() -> {
-                                            long freed = offlineStore.removeMatching(
-                                                    (u, m) -> key.equals(cacheKeyFor(u, m)));
-                                            runOnUiThread(() -> Toast.makeText(MainActivity.this,
-                                                    "Freed " + formatSize(freed),
-                                                    Toast.LENGTH_SHORT).show());
-                                        }, "cache-delete").start())
-                                .setNegativeButton("Keep", null)
-                                .show();
-                    }
+                    offerDeleteForDisabledCategory(key, label);
                 }
                 Toast.makeText(this, label + (value ? ": cached" : ": skipped"),
                         Toast.LENGTH_SHORT).show();
@@ -1211,8 +1253,8 @@ public class MainActivity extends Activity {
                     DebugLog.d("settings: cache-first=" + prefs.getBoolean("cache_first", false)
                             + " data-saver=" + prefs.getBoolean("block_images", false)
                             + " wifi-only=" + prefs.getBoolean("wifi_only", true)
-                            + " auto-crawl=" + prefs.getBoolean("auto_crawl", true)
-                            + " limit=" + prefs.getInt("cache_limit_mb", 500) + "MB");
+                            + " auto-crawl=" + prefs.getBoolean("auto_crawl", false)
+                            + " limit=" + prefs.getInt("cache_limit_mb", DEFAULT_LIMIT_MB) + "MB");
                     if (DebugLog.isEnabled()) {
                         // Reading the store can parse the index: only when logging.
                         DebugLog.d("store before crawl: " + offlineStore.count() + " entries, "
@@ -1294,7 +1336,46 @@ public class MainActivity extends Activity {
         return total[0];
     }
 
+    /**
+     * A "What to cache" item was turned off: scan its stored size off the UI
+     * thread (the scan walks the whole index), then offer to delete it.
+     */
+    private void offerDeleteForDisabledCategory(String key, String label) {
+        new Thread(() -> {
+            long stored = storedBytes(key);
+            if (stored > 0) {
+                runOnUiThread(() -> showDeleteCachedDialog(key, label, stored));
+            }
+        }, "cache-size").start();
+    }
+
+    private void showDeleteCachedDialog(String key, String label, long stored) {
+        if (isFinishing() || isDestroyed()) {
+            return; // the scan outlived the activity: no dialog
+        }
+        if (prefs.getBoolean(key, SiteCrawler.defaultFor(key))) {
+            return; // re-enabled while the scan ran: nothing to delete
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(label)
+                .setMessage("Delete the cached " + label + " ("
+                        + formatSize(stored) + ") now?")
+                .setPositiveButton("Delete", (dialog, which) ->
+                        new Thread(() -> {
+                            long freed = offlineStore.removeMatching(
+                                    (u, m) -> key.equals(cacheKeyFor(u, m)));
+                            runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                                    "Freed " + formatSize(freed),
+                                    Toast.LENGTH_SHORT).show());
+                        }, "cache-delete").start())
+                .setNegativeButton("Keep", null)
+                .show();
+    }
+
     private static String formatSize(long bytes) {
+        if (bytes <= 0) {
+            return "0 KB";
+        }
         if (bytes >= 1024L * 1024L) {
             return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
         }
@@ -1338,7 +1419,7 @@ public class MainActivity extends Activity {
     }
 
     private void showCacheLimitDialog() {
-        int currentMb = prefs.getInt("cache_limit_mb", 500);
+        int currentMb = prefs.getInt("cache_limit_mb", DEFAULT_LIMIT_MB);
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(20);
@@ -1412,8 +1493,8 @@ public class MainActivity extends Activity {
                 .append("cache-first: ").append(prefs.getBoolean("cache_first", false)).append('\n')
                 .append("data saver: ").append(prefs.getBoolean("block_images", false)).append('\n')
                 .append("wifi only: ").append(prefs.getBoolean("wifi_only", true)).append('\n')
-                .append("auto-crawl: ").append(prefs.getBoolean("auto_crawl", true)).append('\n')
-                .append("cache limit: ").append(prefs.getInt("cache_limit_mb", 500)).append(" MB\n")
+                .append("auto-crawl: ").append(prefs.getBoolean("auto_crawl", false)).append('\n')
+                .append("cache limit: ").append(prefs.getInt("cache_limit_mb", DEFAULT_LIMIT_MB)).append(" MB\n")
                 .append("what to cache: ");
         for (int id : CACHE_IDS) {
             String key = cacheKey(id);
@@ -1424,6 +1505,9 @@ public class MainActivity extends Activity {
     }
 
     private void showDebugDialogUi(String text) {
+        if (isFinishing() || isDestroyed()) {
+            return; // the log was gathered after the activity went away
+        }
         TextView view = new TextView(this);
         view.setText(text);
         view.setTextSize(10);
@@ -1478,6 +1562,26 @@ public class MainActivity extends Activity {
                         "Save failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
             }
         }, "save-debug-log").start();
+    }
+
+    /**
+     * Rotation and screen-size changes are handled in place (the manifest's
+     * configChanges keeps the WebView alive), so the floating button's saved
+     * pixel position is not re-clamped by onCreate: do it here, or it can end
+     * up off-screen after a rotation.
+     */
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (menuButton == null) {
+            return;
+        }
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) menuButton.getLayoutParams();
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        lp.leftMargin = Math.max(0, Math.min(lp.leftMargin, screenW - lp.width));
+        lp.topMargin = Math.max(0, Math.min(lp.topMargin, screenH - lp.height));
+        menuButton.setLayoutParams(lp);
     }
 
     @Override

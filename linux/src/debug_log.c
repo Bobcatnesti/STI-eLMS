@@ -9,7 +9,13 @@ static GQueue *debug_lines; /* gchar* */
 static gint debug_enabled;  /* atomic */
 
 void debug_log_set_enabled(gboolean enabled) {
+    gboolean was_enabled = debug_log_is_enabled();
     g_atomic_int_set(&debug_enabled, enabled ? 1 : 0);
+    /* Disabling drops the old lines so the debug dialog does not keep
+     * showing entries from a previous session. Re-enabling keeps them. */
+    if (was_enabled && !enabled) {
+        debug_log_clear();
+    }
 }
 
 gboolean debug_log_is_enabled(void) {

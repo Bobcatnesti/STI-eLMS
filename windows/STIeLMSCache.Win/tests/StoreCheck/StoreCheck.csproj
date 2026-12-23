@@ -1,8 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-  <!-- Standalone check for OfflineStore (zstd-at-rest, dedupe, index reload).
-       It links the app's real source file and runs against a temp directory,
-       so it never touches the user's cache. Run: dotnet run -c Release -->
+  <!-- Standalone check for OfflineStore (zstd-at-rest, dedupe, index reload)
+       and the settings defaults. It links the app's real source files and runs
+       against a temp directory, so it never touches the user's cache or
+       settings. Run: dotnet run -c Release -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net8.0</TargetFramework>
@@ -14,6 +15,8 @@
 
   <ItemGroup>
     <Compile Include="..\..\OfflineStore.cs" Link="OfflineStore.cs" />
+    <Compile Include="..\..\AppSettings.cs" Link="AppSettings.cs" />
+    <Compile Include="..\..\DebugLog.cs" Link="DebugLog.cs" />
     <EmbeddedResource Include="..\..\..\..\assets\elms-dict.zstd"
                       Link="elms-dict.zstd"
                       LogicalName="elms-dict.zstd" />

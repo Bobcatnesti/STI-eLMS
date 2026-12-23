@@ -48,12 +48,11 @@ Facts from `project.yml`:
 
 ## 3. Entry point and lifecycle
 
-`STIeLMSCacheApp` is the `@main` SwiftUI `App`. Its `init()` does four things before any UI exists:
+`STIeLMSCacheApp` is the `@main` SwiftUI `App`. Its `init()` does three things before any UI exists:
 
-1. `OfflineStore.shared.clearPreviewFiles()` - drops preview temp files left by a previous run.
-2. `_ = NetworkMonitor.shared` - starts `NWPathMonitor` early, because its first path update is asynchronous and a crawl started before it arrives would be treated as offline (A2-03).
-3. Dispatches `OfflineStore.shared.preload()` on a global utility queue - parses `index.tsv` off the main thread, since the menu reads the store for its size labels.
-4. `DebugLog.enabled = Settings.debugEnabled`.
+1. `_ = NetworkMonitor.shared` - starts `NWPathMonitor` early, because its first path update is asynchronous and a crawl started before it arrives would be treated as offline (A2-03).
+2. Dispatches to a global utility queue: `OfflineStore.shared.clearPreviewFiles()` (drops preview temp files left by a previous run) and then `OfflineStore.shared.preload()` - parses `index.tsv` off the main thread, since the menu reads the store for its size labels.
+3. `DebugLog.enabled = Settings.debugEnabled`.
 
 `body` is a single `WindowGroup { ContentView() }`. `ContentView` owns the long-lived objects as `@StateObject`s: `AppModel` (the observable settings mirror) and `WebController` (which owns the WKWebView). It observes `NetworkMonitor.shared` and keeps the active `SiteCrawler` plus crawl latches in `@State`.
 
@@ -71,9 +70,9 @@ There is no background-task handling: the crawler runs while the app is in the f
 | `PrivacyInfo.xcprivacy` | iOS-specific | Privacy manifest: no tracking or collected data; declares the UserDefaults and file-timestamp API reasons. |
 | `Settings.swift` | shared | `CacheItem`, `Settings` (UserDefaults keys), `AppModel` (observable mirror + usage scan). |
 | `NetworkMonitor.swift` | shared | `NWPathMonitor` wrapper with main-thread published flags and a locked snapshot for worker threads. |
-| `DebugLog.swift` | shared | Thread-safe 300-line ring buffer and the state/settings report. |
+| `DebugLog.swift` | shared | Thread-safe 300-line ring buffer (cleared when disabled) and the state/settings report. |
 | `OfflineStore.swift` | shared | `OfflineEntry` and the disk store: index parsing, put/read/evict/remove/demote, preview files. |
-| `SiteCrawler.swift` | shared | `SiteCrawler` (priority queues, workers, fetch, link extraction) and `CookieJar`. |
+| `SiteCrawler.swift` | shared | `SiteCrawler` (priority queues, workers, fetch, link extraction) and `CookieJar` (its static `pathMatches` is shared with the WebView cookie-header builder). |
 
 The five shared files are kept byte-for-byte identical between `ios/STIeLMSCache/` and `macos/STIeLMSCache/`. The other files (`STIeLMSCacheApp`, `ContentView`, `WebView`, `DebugLogView`, `Info.plist`, `PrivacyInfo.xcprivacy`) are platform-specific. Any change to a shared file must be applied to both copies; any iOS-only behavior belongs in the platform-specific files.
 
@@ -86,9 +85,9 @@ The five shared files are kept byte-for-byte identical between `ios/STIeLMSCache
 - The crawler's User-Agent comes from the web view: `navigator.userAgent` is evaluated at startup; `WebController.fallbackUserAgent` is used until that returns.
 - Login goes through Entra ID inside the web view. `WebController.isInternal(_:)` keeps navigation in-app for hosts under `sti.edu`, `neolms.com`, `microsoftonline.com`, `microsoftonline-p.com`, `microsoft.com`, `live.com`, `office.com`, `msauth.net`, `msftauth.net` and `windows.net` (host equal to the suffix or a subdomain).
 - Anything else is cancelled in the web view and handed to the system opener (`UIApplication.shared.open`). If no app handles it, a `UIAlertController` offers Copy Link, optionally "Open in App" for http(s) links, and Cancel. "Open in App" goes through `InAppNavigation`, a lock-guarded one-shot allowance that the navigation delegate consumes.
-- `target="_blank"` navigations are loaded in the same web view by `WKUIDelegate.createWebViewWith` (with the same cache policy as other in-app loads), which returns `nil`; one cookie jar is kept for the whole session.
+- `target="_blank"` navigations are loaded in the same web view by `WKUIDelegate.createWebViewWith`, which returns `nil`; one cookie jar is kept for the whole session. It loads the original request (not just its URL), so a form popup keeps its method and POST body, with the same cache policy as other in-app loads.
 - The session check used before crawling evaluates `loginCheckScript`: if `a[href="/log_in/form"]` exists the portal is anonymous and the result is "loggedout"; otherwise "loggedin". Evaluation errors count as logged in, and the crawler stops itself if the session turns out to be expired.
-- Account detection: after a dashboard page finishes loading, `userIdScript` extracts a numeric id from `/user/(show|information|enrolled|completed)/<id>` markup. If `Settings.lastUserId` is non-empty and different, `accountNotice` is set, `OfflineStore.demoteAll(keepClass: -1)` runs on a utility queue, and only then is `lastUserId` updated. Old entries stay readable but are evicted first.
+- Account detection: after a dashboard page finishes loading, `userIdScript` extracts a numeric id from `/user/(show|information|enrolled|completed)/<id>` markup. If `Settings.lastUserId` is non-empty and different, `accountNotice` is set, `OfflineStore.demoteAll(keepClass: -1)` runs on a utility queue, the WebKit HTTP cache is cleared (`clearBrowserCache(reload: false)` - it could still serve the old account's pages, especially in cache-first mode), and only then is `lastUserId` updated. Old entries stay readable but are evicted first.
 
 ### 5.2 Browsing
 
@@ -106,7 +105,7 @@ Response policy: a main-frame response whose MIME type the web view cannot displ
 
 On `didFinish`: clears the offline flag, resets the WebContent crash counter, publishes `currentURL`, re-evaluates the page theme, updates `lastRemoteURL`, and runs the account check on the dashboard. On `webViewWebContentProcessDidTerminate` it reloads; after 3 consecutive crashes it shows a "Browser engine stopped" alert instead of looping (the engine ships with iOS, so there is nothing to reinstall).
 
-Page theme: the injected watcher observes the DOM with a `MutationObserver`, debounced by 150 ms, computes background luminance (`0.299 R + 0.587 G + 0.114 B`, dark below 0.5) and posts only on change; `didFinish` also runs a one-shot probe. `applyPageTheme` overrides the window and root view controller `userInterfaceStyle` so the status bar and overlays follow the eLMS theme, and injects dark scrollbar CSS.
+Page theme: the injected watcher observes the DOM with a `MutationObserver`, debounced by 150 ms, computes the effective background luminance (each ancestor background composited over the next, alpha included, starting from the white page canvas; `0.299 R + 0.587 G + 0.114 B`, dark below 0.5) and posts only on change; `didFinish` also runs a one-shot probe. `applyPageTheme` only overrides the window and root view controller `userInterfaceStyle` so the status bar and overlays follow the eLMS theme, and refreshes the status bar appearance; the dark scrollbar CSS is injected by the page-side theme scripts in `WebView.swift`.
 
 ### 5.3 Crawling
 
@@ -130,9 +129,9 @@ Orchestration lives in `ContentView.startCrawl()`:
 - `URLSession` is configured to bypass the HTTP cache (`.reloadIgnoringLocalCacheData`, no `urlCache`), with 30 s request / 120 s resource timeouts, no automatic cookie handling. A `ScopedCookieRedirect` delegate rewrites the Cookie header on every redirect hop so the session cookie is not forwarded to another host.
 - Fetch waits on a semaphore for at most 60 s, then cancels the task. Only HTTP 200 bodies are stored. `Set-Cookie` headers are parsed on the final response URL, split safely (Expires dates contain commas), and accepted only for a real multi-label domain of the responding host; accepted cookies update the jar and the WebKit cookie store.
 - Stored responses go through `OfflineStore.put` with a keep class derived from the category: enrolled 7, messages 6, notifications 5, to-do 4, calendar 3, files 2, finished 0, other 1. Markup (HTML/XML) is parsed for links and completed courses; CSS is parsed for `url(...)`; other MIME types are stored without parsing.
-- A crawl can end as "Finished", "Stopped", "Page limit reached", "Session expired - log in again", or after a user stop. `stop()` clears `running` and broadcasts the condition; `finish()` reports the reason and count.
+- A crawl can end as "Finished", "Stopped", "Page limit reached", "Session expired - log in again", or after a user stop. `stop()` clears `running`, cancels the in-flight `URLSession` tasks (so a stop does not wait out the 60 s fetch timeout) and broadcasts the condition; `finish()` reports the reason and count.
 
-Auto-crawl: when `Settings.autoCrawl` is on (default), arriving at a URL containing `user_dashboard` starts a crawl once. Latches (`autoCrawlStarted`, `autoCrawlStopped`) prevent a restart while the dashboard is still showing after a finished or user-stopped crawl; leaving the dashboard re-arms them, and pressing "Stop caching" sets the stopped latch. If a network change arrives before the path state was known, `retryAutoCrawl()` starts the pending crawl. Navigating to `/log_in` or `login.microsoftonline` stops any crawl.
+Auto-crawl: when `Settings.autoCrawl` is on (off by default), arriving at a URL containing `user_dashboard` starts a crawl once. Latches (`autoCrawlStarted`, `autoCrawlStopped`) prevent a restart while the dashboard is still showing after a finished or user-stopped crawl; leaving the dashboard re-arms them, and pressing "Stop caching" sets the stopped latch. If a network change arrives before the path state was known, `retryAutoCrawl()` starts the pending crawl. Navigating to `/log_in` or `login.microsoftonline` stops any crawl.
 
 ### 5.4 Serving from cache / offline fallback
 
@@ -142,7 +141,7 @@ WKWebView exposes no request-interception hook for https content, so the crawler
 - Data saver compiles a `WKContentRuleList` that blocks `resource-type: image` and attaches it to the user content controller; toggling reloads the page. This is the only public image-blocking API.
 - On navigation failure (`NSURLErrorDomain`, not cancelled), `handleFailure` keeps the failed http(s) URL, then checks: if cache-first is on, or the monitor says offline, or the error is one of not-connected / connection-lost / cannot-find-host / cannot-connect / timed-out, it tries `OfflineStore.previewFileURL(for:)` on a utility queue and loads the file with `loadFileURL` (read access limited to its directory). If no cached copy exists, it sets `isOffline`, which shows ContentView's "You're offline" panel with a Retry button. Otherwise (online, not cache-first, other error) it also sets `isOffline`.
 - `reload()` from the offline panel targets the URL that failed (`lastRequestedURL`) rather than the page still displayed behind the panel; Refresh reloads what is shown, and a `file://` preview falls back to the last real request or the home page.
-- `clearBrowserCache()` removes only WebKit's disk cache, memory cache and offline web application cache from `WKWebsiteDataStore.default()`, then reloads - WKWebView does not use `URLCache.shared`.
+- `clearBrowserCache(reload:)` removes only WebKit's disk cache, memory cache and offline web application cache from `WKWebsiteDataStore.default()`, then reloads when `reload` is true (the default) - WKWebView does not use `URLCache.shared`. The account switch passes `reload: false`, since it only needs the cached responses gone.
 
 The disk preview is a single HTML file: relative styles, scripts and images are not served from the store, so it can render unstyled or with missing assets, and navigation inside it leaves the app's normal web context. Treat it as an emergency view. Clearing the cache removes the offline store (and preview files) plus the WebKit cache.
 
@@ -150,18 +149,18 @@ The disk preview is a single HTML file: relative styles, scripts and images are 
 
 `OfflineStore` is a singleton, thread-safe (`NSLock`) disk store at `Application Support/STIeLMSCache/offline-cache`, with the index at `index.tsv`.
 
-Index format: one line per URL, tab-separated `url \t file \t mime \t time \t size \t keepClass [\t encoding]`. Lines written by this app always include the trailing encoding column; old lines without it are read as encoding 0. `time` is milliseconds since the epoch, `size` is the plain (uncompressed) byte count.
+Index format: one line per URL, tab-separated `url \t file \t mime \t time \t size \t keepClass [\t encoding]`. Lines written by this app always include the trailing encoding column; old lines without it are read as encoding 0, and a trailing `\r` (CRLF index) is stripped. `time` is milliseconds since the epoch, `size` is the plain (uncompressed) byte count. Decoding is lossy on purpose: the index is read as UTF-8 with invalid bytes replaced (a crash-truncated line must not discard the whole index) and each malformed line is skipped individually.
 
 - Payload files are named by the SHA-1 of their stored bytes (40 hex characters, validated by `isPayloadName`), so identical payloads are stored once and shared; `fileRefs` counts references and a file is deleted only when the last reference is released.
-- `encoding`: 0 = raw, 1 = zlib via the Compression framework (written by this app for textual MIME types when the result is smaller), 2 = zstd with the trained eLMS dictionary (written by the Linux, Android and Windows apps). `read(_:)` returns plain bytes for 0 and 1 and `nil` for 2, because Apple's Compression framework exposes no dictionary API.
+- `encoding`: 0 = raw, 1 = legacy compressed, 2 = zstd with the trained eLMS dictionary (written by the Linux, Android and Windows apps). This app writes code 1 with the Compression framework's zlib codec for textual MIME types when the result is smaller; the reader also accepts gzip payloads written by other apps. `read(_:)` returns plain bytes for 0 and 1 and `nil` for 2, because Apple's Compression framework exposes no dictionary API.
 - `limitBytes` is `cache_limit_mb` clamped to 1...1 000 000, multiplied by 1 MiB. Default is 500 MB; the slider writes 100...8000 MB.
 - `put` rejects a response larger than the whole limit (checked against the uncompressed size), compresses and hashes outside the lock, writes the payload file outside the lock (atomic write), then under the lock updates references, replaces any old entry, tracks `totalSize`, evicts if needed, appends the index line, and compacts the index when an eviction happened.
 - Eviction: entries older than the 30-day TTL sort first (nothing is deleted on a timer; the TTL only reorders), then lower `keepClass`, then older `time`. A put-driven eviction targets `limit - min(limit / 20, 32 MiB)` (slack so it does not re-sort on every put); `applyLimit()` (cache-limit change) evicts to the exact limit.
 - On first access the index is parsed and any payload file not referenced by the index is deleted as an orphan (for example after a crash between writing a file and its index line). Parsing is preloaded at launch on a utility queue.
-- `has`, `count`, `bytes`, `mimeOf`, `fileURL` (only for encoding 0), `read`, `visitEntries` (visitor runs under the lock and must not call back into the store), `removeMatching` (compacts the index; returns freed bytes), `demoteAll` (rewrites every keep class, used on account change), `clear`, `applyLimit`.
+- `has`, `count`, `bytes`, `mimeOf`, `read`, `visitEntries` (visitor runs under the lock and must not call back into the store), `removeMatching` (compacts the index; returns freed bytes), `demoteAll` (rewrites every keep class, used on account change), `clear`, `applyLimit`.
 - Offline previews: `previewFileURL(for:)` tries the exact URL then the fragment-stripped one, writes the plain bytes to a temp file with a MIME-derived extension, replaces older previews of the same URL and prunes the directory to at most 32 files. Preview maintenance is serialized on a private queue; all preview files are deleted at launch and when the cache is cleared.
 
-The index and payload layout match the Android, Windows and Linux apps. The compressed encodings are not fully interchangeable: encoding 2 (zstd + dictionary) is written by the Linux, Android and Windows apps, and the encoding 1 written here (Compression framework zlib) is not gzip, so the gzip decoders in the Android and Windows apps do not accept it.
+The index and payload layout match the Android, Windows and Linux apps. Encoding 1 is a shared legacy format: this app writes Compression-framework zlib, Linux writes gzip when it has no dictionary, and the Android and Windows apps only write 0 or 2. This reader decodes its own Compression-framework payloads and gzip; the other platforms accept gzip, zlib-wrapped deflate and raw deflate. Encoding 2 (zstd + dictionary) is written by the Linux, Android and Windows apps and cannot be read here.
 
 ## 7. Settings and menu surface
 
@@ -172,7 +171,7 @@ All settings are `UserDefaults.standard` keys shared with the other platforms (`
 | `cache_first` | false | Prefer WebKit's HTTP cache |
 | `block_images` | false | "Data saver" (image blocking rule) |
 | `wifi_only` | true | Crawl only on Wi-Fi or wired Ethernet |
-| `auto_crawl` | true | Start a crawl on the dashboard |
+| `auto_crawl` | false | Start a crawl on the dashboard |
 | `debug_log` | false | Debug logging |
 | `cache_limit_mb` | 500 | Offline store limit in MB |
 | `last_user_id` | "" | Last eLMS account id seen on the dashboard |
@@ -184,19 +183,19 @@ Menu (`CacheMenu` in `ContentView.swift`), from the floating slider button at th
 
 - Refresh; Cache site; Stop caching (disabled unless a crawl is running).
 - Cache-first, Data saver, Wi-Fi Cache only, Auto-crawl dashboard toggles.
-- "What to cache" submenu: the 16 toggles with stored sizes in the labels. Turning one off asks for confirmation only when that category has stored bytes; Delete runs `OfflineStore.removeMatching` on a utility queue and reports "Freed ...".
+- "What to cache" submenu: the 16 toggles with cached sizes in the labels. Turning one off asks for confirmation only when that category has stored bytes; Delete runs `OfflineStore.removeMatching` on a utility queue and reports "Freed ...".
 - Cache limit... (sheet), Clear cache, Debug logging toggle, Debug log... (sheet).
 
-`CacheLimitView`: slider 100...8000 MB in steps of 100 (displayed in GB above 1000 MB, dividing by 1000), Cancel/OK; OK calls `AppModel.setCacheLimit`, which writes the setting, invalidates the usage cache and applies the limit off the main thread.
+`CacheLimitView`: slider 100...8000 MB in steps of 100 (displayed in GB from 1024 MB, dividing by 1024 - the store treats a "MB" as MiB), Cancel/OK; OK calls `AppModel.setCacheLimit`, which writes the setting, invalidates the usage cache and applies the limit off the main thread.
 
-`DebugLogView`: snapshots `DebugLog.report()` on appear (log lines plus an "--- state ---" block with entry count, bytes, limit, debug flag and a "--- settings ---" block with every toggle). Share presents a `UIActivityViewController`; Save writes `debug-log.txt` to Documents, which is exposed in Files. `DebugLog` itself holds at most 300 lines, is lock-protected, and formats each line as `HH:mm:ss D|W|E message`; message arguments are `@autoclosure`, so interpolation is skipped while logging is disabled.
+`DebugLogView`: snapshots `DebugLog.report()` on appear (log lines plus an "--- state ---" block with entry count, bytes, limit, debug flag and a "--- settings ---" block with every toggle). Share presents a `UIActivityViewController`; Save writes `debug-log.txt` to Documents, which is exposed in Files. `DebugLog` itself holds at most 300 lines, is lock-protected, and formats each line as `HH:mm:ss D|W message`; message arguments are `@autoclosure`, so interpolation is skipped while logging is disabled, and setting `enabled` to false clears the stored lines under the lock.
 
 ## 8. Concurrency, limits and performance
 
 - `WebController` is `@MainActor`. WebKit delegates are `nonisolated` witnesses that hop to the main actor; `ThemeMessageHandler` holds the controller weakly to break the `controller -> webView -> configuration -> userContentController -> handler -> controller` cycle.
 - The crawler runs worker loops on `DispatchQueue.global(qos: .utility)`, coordinated by an `NSCondition` (queue, in-flight count, cached count, stop reason, shared backoff). Workers poll with a 0.5 s wait when the queues are empty but fetches are in flight; `take()` pops under the same lock that increments `inFlight` (A2-05).
 - `FIFO` keeps an array plus a head index (amortized O(1) dequeue, prefix reclaimed after 256 consumed items) because `Array.removeFirst()` was O(n).
-- `NetworkMonitor` publishes `isKnown`/`isOnline`/`isWifiOrWired` on the main thread for SwiftUI and exposes a lock-protected `snapshot` (`isOnlineNow`, `isWifiOrWiredNow`) for the crawler's worker threads (A2-10).
+- `NetworkMonitor` publishes `isKnown`/`isOnline` on the main thread for SwiftUI and exposes a lock-protected `snapshot` (`isOnlineNow`, `isWifiOrWiredNow`) for the crawler's worker threads (A2-10).
 - `OfflineStore` holds its lock only around index/refcount work; compression, SHA-1 hashing, payload writes and preview file maintenance happen outside it so the UI and other workers can keep reading. `read` looks the entry up under the lock and then reads/decompresses without it.
 - Heavy disk work is pushed off the main thread in `ContentView` (cache clear, category deletion), `AppModel.setCacheLimit`, `WebController` (account demotion, preview file creation), and app launch (index preload).
 - Bounded by design: 20 000 pages / 100 000 seen URLs (4 000 / 15 000 low-memory), 32 preview files, 300 log lines, 3 rate-limit retries, 3 consecutive WebContent crashes, 30 s shared backoff, 60 s fetch wait.

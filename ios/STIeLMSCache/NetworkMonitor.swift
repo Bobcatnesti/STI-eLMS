@@ -14,7 +14,6 @@ final class NetworkMonitor: ObservableObject {
     /// True once NWPathMonitor has delivered its first path.
     @Published private(set) var isKnown = false
     @Published private(set) var isOnline = false
-    @Published private(set) var isWifiOrWired = false
 
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "ph.sti.elmscache.network")
@@ -56,7 +55,6 @@ final class NetworkMonitor: ObservableObject {
             guard let self = self else { return }
             self.isKnown = true
             self.isOnline = online
-            self.isWifiOrWired = wifi
         }
         if Thread.isMainThread {
             update()

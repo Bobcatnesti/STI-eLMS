@@ -24,6 +24,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.zip.GZIPInputStream;
+import java.util.zip.Inflater;
+import java.util.zip.InflaterInputStream;
 
 import com.github.luben.zstd.Zstd;
 import com.github.luben.zstd.ZstdCompressCtx;
@@ -44,7 +46,7 @@ class OfflineStore {
 
     /** Index encoding codes for stored payloads. */
     static final int ENC_RAW = 0;
-    /** Legacy: gzip-compressed entries written before the zstd dictionary. */
+    /** Legacy compressed entries written before the zstd dictionary: gzip, zlib or raw deflate. */
     static final int ENC_GZIP = 1;
     /** zstd-compressed with the shared eLMS dictionary. */
     static final int ENC_ZSTD = 2;
@@ -57,7 +59,7 @@ class OfflineStore {
         final String file;
         final String mime;
         final long time;
-        /** Stored (post-compression) bytes on disk. */
+        /** Plain (uncompressed) byte count of the payload. */
         final long size;
         /** Higher = kept longer when the store is full. */
         final int keepClass;
@@ -157,6 +159,9 @@ class OfflineStore {
 
     /** Applies a new limit immediately: evicts the oldest entries if needed. */
     synchronized void setLimitMb(int mb) {
+        // Parse first: on a fresh process the index may not be loaded yet, and
+        // evicting an empty index would silently postpone the limit.
+        ensureLoaded();
         maxTotalBytes = mb * 1024L * 1024L;
         if (evictIfNeeded(maxTotalBytes)) {
             compactIndex();
@@ -185,19 +190,23 @@ class OfflineStore {
         try (BufferedReader reader = new BufferedReader(new FileReader(source))) {
             String line;
             while ((line = reader.readLine()) != null) {
+                // Tolerate CRLF indexes: strip the \r before splitting the fields.
+                if (line.endsWith("\r")) {
+                    line = line.substring(0, line.length() - 1);
+                }
                 String[] parts = line.split("\t");
                 if (parts.length >= 5) {
                     try {
                         int keepClass = parts.length >= 6 ? Integer.parseInt(parts[5]) : 0;
-                        // 7th column: 0 raw, 1 gzip (legacy), 2 zstd+dictionary.
+                        // 7th column: 0 raw, 1 legacy compressed, 2 zstd+dictionary.
                         int encoding = parseEncoding(parts.length >= 7 ? parts[6] : "0");
                         Entry entry = new Entry(parts[1], parts[2],
                                 Long.parseLong(parts[3]), Long.parseLong(parts[4]), keepClass, encoding);
                         Entry old = index.put(parts[0], entry);
                         if (old != null) {
-                            totalSize -= old.size;
+                            totalSize -= payloadLength(old);
                         }
-                        totalSize += entry.size;
+                        totalSize += payloadLength(entry);
                     } catch (NumberFormatException ignored) {
                     }
                 }
@@ -220,7 +229,7 @@ class OfflineStore {
             Map.Entry<String, Entry> item = it.next();
             if (!present.contains(item.getValue().file)) {
                 it.remove();
-                totalSize -= item.getValue().size;
+                totalSize -= payloadLength(item.getValue());
             }
         }
         // Drop files left behind by a crash between writing the data file and
@@ -239,6 +248,11 @@ class OfflineStore {
                 }
             }
         }
+    }
+
+    /** Actual payload length on disk: the index size column is the plain byte count. */
+    private long payloadLength(Entry entry) {
+        return new File(dir, entry.file).length();
     }
 
     boolean has(String url) {
@@ -269,12 +283,11 @@ class OfflineStore {
         }
         try {
             // The WebView always gets plain bytes: compressed entries are
-            // decoded on read, so no Content-Encoding header is needed.
+            // decoded on read, so no Content-Encoding header is needed. The
+            // text/binary split is the same one the writers use.
             InputStream in = openStored(entry, file);
-            String mime = entry.mime.toLowerCase(Locale.US);
-            boolean textual = mime.startsWith("text/") || mime.contains("json")
-                    || mime.contains("javascript") || mime.contains("xml");
-            return new WebResourceResponse(entry.mime, textual ? "UTF-8" : null, in);
+            return new WebResourceResponse(entry.mime,
+                    isTextualMime(entry.mime) ? "UTF-8" : null, in);
         } catch (IOException | RuntimeException e) {
             return null;
         }
@@ -287,7 +300,7 @@ class OfflineStore {
             switch (entry.encoding) {
                 case ENC_GZIP:
                     // Legacy entries written before the zstd dictionary.
-                    return new GZIPInputStream(in, 16 * 1024);
+                    return openLegacyCompressed(in);
                 case ENC_ZSTD:
                     if (dict == null) {
                         throw new IOException("zstd dictionary missing");
@@ -307,6 +320,36 @@ class OfflineStore {
             }
             throw new IOException(e);
         }
+    }
+
+    /**
+     * Code 1 is "legacy compressed", which every platform can read: gzip
+     * (RFC 1952), zlib-wrapped deflate (RFC 1950) or raw deflate (RFC 1951).
+     * The header decides which; the payload is never re-encoded here.
+     */
+    private static InputStream openLegacyCompressed(InputStream in) throws IOException {
+        java.io.BufferedInputStream buffered = new java.io.BufferedInputStream(in, 16 * 1024);
+        buffered.mark(2);
+        int b0 = buffered.read();
+        int b1 = buffered.read();
+        buffered.reset();
+        if (b0 == 0x1f && b1 == 0x8b) {
+            return new GZIPInputStream(buffered, 16 * 1024);
+        }
+        // zlib header: deflate method (low nibble 8) and the two bytes are a multiple of 31.
+        boolean zlib = b0 >= 0 && b1 >= 0 && (b0 & 0x0f) == 8 && (((b0 << 8) | b1) % 31) == 0;
+        final Inflater inflater = new Inflater(!zlib);
+        // InflaterInputStream.close() does not end a caller-supplied Inflater.
+        return new InflaterInputStream(buffered, inflater, 16 * 1024) {
+            @Override
+            public void close() throws IOException {
+                try {
+                    super.close();
+                } finally {
+                    inflater.end();
+                }
+            }
+        };
     }
 
     String mimeOf(String url) {
@@ -455,23 +498,9 @@ class OfflineStore {
             if (!writeFileAtomic(new File(dir, name), stored)) {
                 return false;
             }
-            Entry old = index.put(url,
-                    new Entry(name, mime, System.currentTimeMillis(), stored.length, keepClass, encoding));
-            if (old != null) {
-                totalSize -= old.size;
-                if (!old.file.equals(name)) {
-                    deleteIfUnreferenced(old.file);
-                }
-            }
-            totalSize += stored.length;
-            boolean evicted = evictIfNeeded(evictionTarget());
-            appendIndex(url);
-            if (evicted) {
-                compactIndex();
-            } else {
-                compactIndexIfBloated();
-            }
-            return true;
+            return indexStored(url,
+                    new Entry(name, mime, System.currentTimeMillis(), data.length, keepClass, encoding),
+                    new File(dir, name).length());
         }
     }
 
@@ -575,24 +604,44 @@ class OfflineStore {
                 }
                 return false;
             }
-            Entry old = index.put(url,
-                    new Entry(name, mime, System.currentTimeMillis(), storedSize, keepClass, encoding));
-            if (old != null) {
-                totalSize -= old.size;
-                if (!old.file.equals(name)) {
-                    deleteIfUnreferenced(old.file);
-                }
-            }
-            totalSize += storedSize;
-            boolean evicted = evictIfNeeded(evictionTarget());
-            appendIndex(url);
-            if (evicted) {
-                compactIndex();
-            } else {
-                compactIndexIfBloated();
-            }
-            return true;
+            return indexStored(url,
+                    new Entry(name, mime, System.currentTimeMillis(), written, keepClass, encoding),
+                    storedSize);
         }
+    }
+
+    /**
+     * Publishes a payload file that is already on disk: replaces the URL's
+     * entry, keeps the accounting exact, evicts when the store is full and
+     * appends the index line. Runs under the store lock (see {@link #put}).
+     */
+    private synchronized boolean indexStored(String url, Entry entry, long storedSize) {
+        Entry old = index.put(url, entry);
+        if (old != null) {
+            totalSize -= payloadLength(old);
+            if (!old.file.equals(entry.file)) {
+                deleteIfUnreferenced(old.file);
+            }
+        }
+        totalSize += storedSize;
+        boolean evicted = evictIfNeeded(evictionTarget());
+        appendIndex(url);
+        if (evicted) {
+            compactIndex();
+        } else {
+            compactIndexIfBloated();
+        }
+        return true;
+    }
+
+    /** How many index entries point at each payload file (files are shared by content). */
+    private Map<String, Integer> countFileReferences() {
+        Map<String, Integer> references = new HashMap<>();
+        for (Entry entry : index.values()) {
+            Integer count = references.get(entry.file);
+            references.put(entry.file, count == null ? 1 : count + 1);
+        }
+        return references;
     }
 
     private boolean evictIfNeeded(long targetBytes) {
@@ -615,18 +664,15 @@ class OfflineStore {
             return byClass != 0 ? byClass : Long.compare(a.getValue().time, b.getValue().time);
         });
         // Identical payloads share one file: delete it only with its last entry.
-        Map<String, Integer> references = new HashMap<>();
-        for (Entry entry : index.values()) {
-            Integer count = references.get(entry.file);
-            references.put(entry.file, count == null ? 1 : count + 1);
-        }
+        Map<String, Integer> references = countFileReferences();
         for (Map.Entry<String, Entry> candidate : candidates) {
             if (totalSize <= targetBytes) {
                 break;
             }
             index.remove(candidate.getKey());
-            totalSize -= candidate.getValue().size;
-            String file = candidate.getValue().file;
+            Entry victim = candidate.getValue();
+            totalSize -= payloadLength(victim);
+            String file = victim.file;
             Integer count = references.get(file);
             if (count != null && count > 1) {
                 references.put(file, count - 1);
@@ -723,7 +769,7 @@ class OfflineStore {
         }
         for (Map.Entry<String, Entry> item : snapshot) {
             Entry entry = item.getValue();
-            visitor.visit(item.getKey(), entry.mime, entry.size);
+            visitor.visit(item.getKey(), entry.mime, payloadLength(entry));
         }
     }
 
@@ -736,11 +782,7 @@ class OfflineStore {
         ensureLoaded();
         // Reference counts in one pass: rescanning the index per removed entry
         // made clearing a big category O(k*n).
-        Map<String, Integer> references = new HashMap<>();
-        for (Entry entry : index.values()) {
-            Integer count = references.get(entry.file);
-            references.put(entry.file, count == null ? 1 : count + 1);
-        }
+        Map<String, Integer> references = countFileReferences();
         long freed = 0;
         Iterator<Map.Entry<String, Entry>> it = index.entrySet().iterator();
         while (it.hasNext()) {
@@ -750,8 +792,9 @@ class OfflineStore {
                 continue;
             }
             it.remove();
-            totalSize -= entry.size;
-            freed += entry.size;
+            long payload = payloadLength(entry);
+            totalSize -= payload;
+            freed += payload;
             Integer count = references.get(entry.file);
             if (count != null && count > 1) {
                 references.put(entry.file, count - 1);

@@ -49,12 +49,13 @@ sudo make install   # binary, .desktop entry, icon and zstd dictionary (PREFIX=/
   restarts.
 - Toolbar: Back, Refresh, Menu.
 - Menu:
+  - **Refresh**
   - **Cache site** / **Stop caching**
   - **Cache-first**: switches WebKit's cache model between network-first
     (`WEB_BROWSER`) and cache-first (`DOCUMENT_VIEWER`).
   - **Data saver**: blocks images.
   - **Auto-crawl**: starts caching automatically on the dashboard after login
-    (default on). Turning it on starts a crawl right away when none is running.
+    (off by default). Turning it on starts a crawl right away when none is running.
   - **Wi-Fi Cache only**: the crawler pauses while only mobile data is
     available (wired ethernet counts as allowed).
   - **What to cache**: per-type switches - enrolled/finished courses,
@@ -67,9 +68,11 @@ sudo make install   # binary, .desktop entry, icon and zstd dictionary (PREFIX=/
     line.
   - **Cache limit...**: 100-8000 MB (default 500 MB).
   - **Clear cache**
-  - **Debug logging** and **Debug log...** (300-line in-app log, view/save)
-- The crawler starts automatically on the dashboard after login (toggle
-  **Auto-crawl** in the menu or set `auto_crawl=false` in `settings.conf`). It
+  - **Debug logging** and **Debug log...** (300-line in-app log, view/save;
+    turning logging off clears it)
+- The crawler starts automatically on the dashboard after login when
+  **Auto-crawl** is enabled in the menu (or `auto_crawl=true` in
+  `settings.conf`). It
   uses a priority queue
   ordered by content category, dedupes via canonical URL hashes, waits 750 ms
   between requests, backs off 30 s on HTTP 429/503 (each URL is retried at
@@ -121,7 +124,7 @@ dictionary (`elms-dict.zstd`). `make install` puts it in
 `/usr/local/share/sti-elms/` and `/app/share/sti-elms/` (Flatpak), and
 `STI_ELMS_DICT=/path/to/elms-dict.zstd` overrides all of them. An explicitly
 empty `STI_ELMS_DICT=` disables the dictionary instead. Without the
-dictionary the store falls back to gzip, and old gzip entries stay readable
+dictionary the store falls back to gzip, and old code-1 entries stay readable
 either way.
 
 The offline store is capped (default 500 MB). When it overflows, entries are

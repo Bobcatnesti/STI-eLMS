@@ -106,7 +106,9 @@ session_processes() {
     if [ -z "$sid" ]; then
         return 0
     fi
-    ps -eo pid=,sid=,args= | awk -v s="$sid" '$2 == s'
+    # Zombies ([defunct]) are already dead: they hold no resources, cannot be
+    # killed, and are reaped by their parent momentarily - not leftovers.
+    ps -eo pid=,sid=,stat=,args= | awk -v s="$sid" '$2 == s && $3 !~ /^Z/'
 }
 leftover=$(session_processes)
 if [ -n "$leftover" ]; then
@@ -115,7 +117,7 @@ if [ -n "$leftover" ]; then
     # another WebKit stack of this user.
     pkill -TERM -s "$sid" || true
     sleep 1
-    if ps -eo sid= | awk -v s="$sid" '$1 == s { found = 1 } END { exit !found }'; then
+    if ps -eo sid=,stat= | awk -v s="$sid" '$1 == s && $2 !~ /^Z/ { found = 1 } END { exit !found }'; then
         pkill -KILL -s "$sid" || true
         sleep 1
     fi

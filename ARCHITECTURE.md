@@ -62,7 +62,7 @@ The crawler is a background worker inside the app that walks the site with the
 logged-in session and feeds the offline store.
 
 - **Start.** Manual ("Cache site") or automatic on the dashboard after login
-  (`auto_crawl`, default on; Android also checks charging/battery >= 15%).
+  (`auto_crawl`, default off; Android also checks charging/battery >= 15%).
   "Wi-Fi only" pauses the crawl on non-allowed transports; only Android lets
   a manual start ignore it (explicit user consent) - Windows, Linux and the
   Apple apps enforce it on manual starts too.
@@ -98,18 +98,25 @@ One implementation per platform, same on-disk format:
   ```
 
   The trailing encoding column is optional, so old six-column indexes still
-  load. `size` is the stored (post-compression) byte count on Android and
-  Windows, but the plain byte count on Linux and Apple; only Linux uses it to
-  bound decompression.
+  load, and a trailing `\r` from a CRLF (Windows-written) index is ignored by
+  every parser. `size` is the plain (uncompressed) byte count on every
+  platform. Linux also uses it to bound decompression, and Linux and Apple
+  account the store limit against it; Android and Windows keep their disk
+  accounting on the actual payload file length instead.
 - **Payloads.** Files are named by the SHA-1 of their stored bytes. Identical
   responses from different URLs are stored once; a file is deleted only when
   no index entry references it.
-- **Encoding.** `0` raw, `1` legacy compressed (gzip on Android, Windows and
-  Linux; zlib on Apple), `2` zstd + the trained eLMS dictionary. Text-like
-  payloads (HTML, CSS, JS, JSON, XML, SVG) are compressed when that actually
-  shrinks them; already-compressed types (images, video, audio, PDF, ZIP) are
-  stored as-is. Apple's Compression framework has no dictionary API, so the
-  Apple apps write encoding 1 with its zlib codec and cannot read encoding 2.
+- **Encoding.** `0` raw, `1` legacy compressed, `2` zstd + the trained eLMS
+  dictionary. Code 1 may hold gzip (RFC 1952), zlib-wrapped deflate (RFC
+  1950) or raw deflate (RFC 1951), depending on the writer: Apple writes
+  zlib, Linux writes gzip when no dictionary is available, and Android/Windows
+  only write 0 or 2. The Linux, Android and Windows readers accept all three;
+  the Apple reader decodes its own zlib payloads and gzip, but not raw
+  deflate. Text-like payloads (HTML, CSS, JS, JSON, XML, SVG) are compressed
+  when that actually shrinks them; already-compressed types (images, video,
+  audio, PDF, ZIP) are stored as-is. Apple's Compression framework has no
+  dictionary API, so the Apple apps write encoding 1 with its zlib codec and
+  cannot read encoding 2.
 - **Dictionary.** `assets/elms-dict.zstd`, trained on eLMS text. How each app
   finds it is described in its platform guide. Measured on 400 real eLMS
   pages, on a holdout of 100 unseen pages: zstd with the dictionary was 90.4%

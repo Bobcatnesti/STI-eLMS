@@ -57,12 +57,14 @@ static guint64 hash_bytes(const gchar *data, gsize length) {
     return hash;
 }
 
-/* RFC 1952 gzip stream, as old versions of the store wrote it (code 1). */
-static gchar *gzip_bytes(const gchar *data, gsize length, gsize *out_length) {
+/* Deflate helper: window_bits 15 + 16 wraps in gzip, 15 in zlib, -15 is raw
+ * deflate. Legacy code-1 payloads may be any of the three. */
+static gchar *deflate_bytes(const gchar *data, gsize length, gint window_bits,
+                            gsize *out_length) {
     z_stream stream;
     memset(&stream, 0, sizeof stream);
     if (length == 0
-        || deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8,
+        || deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, window_bits, 8,
                         Z_DEFAULT_STRATEGY) != Z_OK) {
         return NULL;
     }
@@ -81,6 +83,21 @@ static gchar *gzip_bytes(const gchar *data, gsize length, gsize *out_length) {
     }
     *out_length = written;
     return buffer;
+}
+
+/* RFC 1952 gzip stream, as old versions of the store wrote it (code 1). */
+static gchar *gzip_bytes(const gchar *data, gsize length, gsize *out_length) {
+    return deflate_bytes(data, length, 15 + 16, out_length);
+}
+
+/* RFC 1950 zlib-wrapped deflate (code 1, as the Apple stores write it). */
+static gchar *zlib_bytes(const gchar *data, gsize length, gsize *out_length) {
+    return deflate_bytes(data, length, 15, out_length);
+}
+
+/* RFC 1951 raw deflate (code 1, headerless). */
+static gchar *raw_deflate_bytes(const gchar *data, gsize length, gsize *out_length) {
+    return deflate_bytes(data, length, -15, out_length);
 }
 
 static gchar *url_for(guint slot) {
@@ -642,8 +659,8 @@ static OfflineStore *check_demote_all(OfflineStore *store, const gchar *base_dir
     return store;
 }
 
-/* An index written by an older version (6 columns, URL-named file) must keep
- * loading: the gz column defaults to 0 and file names are opaque. */
+/* An index written by an older version (6 columns, opaque file name) must
+ * keep loading: the trailing encoding column defaults to 0 (raw bytes). */
 static void check_legacy_index(const gchar *base_dir) {
     gchar *dir_path = g_strdup_printf("%s-legacy", base_dir);
     gchar *cache_dir = g_build_filename(dir_path, "offline-cache", NULL);
@@ -680,37 +697,41 @@ static void check_legacy_index(const gchar *base_dir) {
     g_free(dir_path);
 }
 
-/* An index with the old gzip encoding (code 1) must stay readable, whether
- * or not the zstd dictionary is installed: zlib is kept for legacy entries. */
-static void check_legacy_gzip_index(const gchar *base_dir) {
-    gchar *dir_path = g_strdup_printf("%s-legacy-gz", base_dir);
+/* An index with a legacy compressed payload (encoding 1) must stay readable
+ * whatever wrapper the writer used - gzip, zlib or raw deflate - whether or
+ * not the zstd dictionary is installed: zlib is kept for legacy entries. The
+ * index line carries the plain length, like every platform now writes. */
+static void check_legacy_compressed_index(const gchar *base_dir, const gchar *tag,
+                                          gchar *(*encode)(const gchar *, gsize,
+                                                           gsize *)) {
+    gchar *dir_path = g_strdup_printf("%s-legacy-%s", base_dir, tag);
     gchar *cache_dir = g_build_filename(dir_path, "offline-cache", NULL);
     g_mkdir_with_parents(cache_dir, 0700);
-    const gchar *url = "https://elms.sti.edu/course/0/legacy-gz-page";
-    const gchar *payload = "<html><body><div class=\"course\">legacy gzip page"
+    gchar *url = g_strdup_printf("https://elms.sti.edu/course/0/legacy-%s-page", tag);
+    const gchar *payload = "<html><body><div class=\"course\">legacy compressed page"
                            "</div></body></html>";
     gsize length = strlen(payload);
-    gsize gz_length = 0;
-    gchar *gz = gzip_bytes(payload, length, &gz_length);
-    CHECK(gz != NULL, "legacy-gz: gzip helper failed");
-    if (gz != NULL) {
+    gsize encoded_length = 0;
+    gchar *encoded = encode(payload, length, &encoded_length);
+    CHECK(encoded != NULL, "legacy-%s: compression helper failed", tag);
+    if (encoded != NULL) {
         gchar *name = g_compute_checksum_for_data(G_CHECKSUM_SHA1,
-                                                 (const guchar *)gz, gz_length);
+                                                 (const guchar *)encoded, encoded_length);
         gchar *path = g_build_filename(cache_dir, name, NULL);
-        g_file_set_contents(path, gz, (gssize)gz_length, NULL);
+        g_file_set_contents(path, encoded, (gssize)encoded_length, NULL);
         gchar *index_path = g_build_filename(cache_dir, "index.tsv", NULL);
         gchar *line = g_strdup_printf("%s\t%s\ttext/html\t1234\t%" G_GSIZE_FORMAT
                                      "\t3\t1\n", url, name, length);
         g_file_set_contents(index_path, line, -1, NULL);
 
         OfflineStore *store = offline_store_new(dir_path, 1024 * 1024);
-        CHECK(offline_store_has(store, url), "legacy-gz: entry not loaded");
+        CHECK(offline_store_has(store, url), "legacy-%s: entry not loaded", tag);
         GBytes *data = offline_store_read(store, url);
         gsize read_length = 0;
         const gchar *bytes = data != NULL ? g_bytes_get_data(data, &read_length) : NULL;
         CHECK(data != NULL && read_length == length
               && memcmp(bytes, payload, length) == 0,
-              "legacy-gz: payload mismatch");
+              "legacy-%s: payload mismatch", tag);
         if (data != NULL) {
             g_bytes_unref(data);
         }
@@ -720,8 +741,124 @@ static void check_legacy_gzip_index(const gchar *base_dir) {
         g_free(index_path);
         g_free(path);
         g_free(name);
-        g_free(gz);
+        g_free(encoded);
     }
+    g_free(url);
+    g_free(cache_dir);
+    remove_tree(dir_path);
+    g_free(dir_path);
+}
+
+static void check_legacy_gzip_index(const gchar *base_dir) {
+    check_legacy_compressed_index(base_dir, "gz", gzip_bytes);
+}
+
+static void check_legacy_zlib_index(const gchar *base_dir) {
+    check_legacy_compressed_index(base_dir, "zlib", zlib_bytes);
+}
+
+static void check_legacy_raw_deflate_index(const gchar *base_dir) {
+    check_legacy_compressed_index(base_dir, "raw", raw_deflate_bytes);
+}
+
+/* A raw deflate stream can begin with bytes that look like a zlib header:
+ * the stored-block header 0x78 is a valid zlib CMF byte and 0x9c its FCHECK.
+ * The reader must retry headerless instead of dropping the entry. */
+static void check_zlib_lookalike_raw_index(const gchar *base_dir) {
+    gsize body = 156; /* LEN is fixed by the header bytes: 0x9c 0x00 */
+    gchar *payload = g_malloc(body);
+    for (gsize i = 0; i < body; i++) {
+        payload[i] = (gchar)('a' + (gint)(i % 26));
+    }
+    gsize stream_length = 5 + body + 5;
+    gchar *stream = g_malloc(stream_length);
+    stream[0] = (gchar)0x78; /* BFINAL=0, BTYPE=stored, padding */
+    stream[1] = (gchar)0x9c; /* LEN low byte; also the zlib FCHECK */
+    stream[2] = (gchar)0x00; /* LEN high byte */
+    stream[3] = (gchar)0x63; /* NLEN = one's complement of 0x009c */
+    stream[4] = (gchar)0xff;
+    memcpy(stream + 5, payload, body);
+    stream[5 + body] = (gchar)0x01; /* final empty stored block */
+    stream[6 + body] = (gchar)0x00;
+    stream[7 + body] = (gchar)0x00;
+    stream[8 + body] = (gchar)0xff;
+    stream[9 + body] = (gchar)0xff;
+
+    gchar *dir_path = g_strdup_printf("%s-raw-zlib-like", base_dir);
+    gchar *cache_dir = g_build_filename(dir_path, "offline-cache", NULL);
+    g_mkdir_with_parents(cache_dir, 0700);
+    const gchar *url = "https://elms.sti.edu/course/0/raw-zlib-lookalike";
+    gchar *name = g_compute_checksum_for_data(G_CHECKSUM_SHA1,
+                                             (const guchar *)stream, stream_length);
+    gchar *path = g_build_filename(cache_dir, name, NULL);
+    g_file_set_contents(path, stream, (gssize)stream_length, NULL);
+    gchar *index_path = g_build_filename(cache_dir, "index.tsv", NULL);
+    gchar *line = g_strdup_printf("%s\t%s\ttext/html\t1234\t%" G_GSIZE_FORMAT
+                                 "\t3\t1\n", url, name, body);
+    g_file_set_contents(index_path, line, -1, NULL);
+
+    OfflineStore *store = offline_store_new(dir_path, 1024 * 1024);
+    CHECK(offline_store_has(store, url), "raw-zlib-like: entry not loaded");
+    GBytes *data = offline_store_read(store, url);
+    gsize read_length = 0;
+    const gchar *bytes = data != NULL ? g_bytes_get_data(data, &read_length) : NULL;
+    CHECK(data != NULL && read_length == body && memcmp(bytes, payload, body) == 0,
+          "raw-zlib-like: payload mismatch");
+    if (data != NULL) {
+        g_bytes_unref(data);
+    }
+    offline_store_free(store);
+
+    g_free(line);
+    g_free(index_path);
+    g_free(path);
+    g_free(name);
+    g_free(cache_dir);
+    remove_tree(dir_path);
+    g_free(dir_path);
+    g_free(stream);
+    g_free(payload);
+}
+
+/* An index with CRLF line endings (saved on Windows, copied over a text-mode
+ * channel) must parse: the trailing \r belongs to the line ending, not to the
+ * last field. */
+static void check_crlf_index(const gchar *base_dir) {
+    gchar *dir_path = g_strdup_printf("%s-crlf", base_dir);
+    gchar *cache_dir = g_build_filename(dir_path, "offline-cache", NULL);
+    g_mkdir_with_parents(cache_dir, 0700);
+    const gchar *url = "https://elms.sti.edu/course/0/crlf-page";
+    const gchar *payload = "<html><body>crlf page</body></html>";
+    gsize length = strlen(payload);
+    gchar *name = g_compute_checksum_for_string(G_CHECKSUM_SHA1, url, -1);
+    gchar *path = g_build_filename(cache_dir, name, NULL);
+    g_file_set_contents(path, payload, (gssize)length, NULL);
+    gchar *index_path = g_build_filename(cache_dir, "index.tsv", NULL);
+    gchar *line = g_strdup_printf("%s\t%s\ttext/html\t1234\t%" G_GSIZE_FORMAT
+                                 "\t3\t0\r\n", url, name, length);
+    g_file_set_contents(index_path, line, -1, NULL);
+
+    OfflineStore *store = offline_store_new(dir_path, 1024 * 1024);
+    CHECK(offline_store_has(store, url), "crlf: entry not loaded");
+    gchar *mime = offline_store_mime_of(store, url);
+    CHECK(g_strcmp0(mime, "text/html") == 0, "crlf: mime '%s'",
+          mime != NULL ? mime : "(null)");
+    g_free(mime);
+    GBytes *data = offline_store_read(store, url);
+    gsize read_length = 0;
+    const gchar *bytes = data != NULL ? g_bytes_get_data(data, &read_length) : NULL;
+    CHECK(data != NULL && read_length == length
+          && memcmp(bytes, payload, length) == 0,
+          "crlf: payload mismatch");
+    if (data != NULL) {
+        g_bytes_unref(data);
+    }
+    offline_store_free(store);
+
+    g_free(line);
+    g_free(index_path);
+    g_free(path);
+    g_free(name);
     g_free(cache_dir);
     remove_tree(dir_path);
     g_free(dir_path);
@@ -875,6 +1012,10 @@ static void run_round(guint seed, guint round, guint ops) {
     remove_tree(base_dir);
     check_legacy_index(base_dir);
     check_legacy_gzip_index(base_dir);
+    check_legacy_zlib_index(base_dir);
+    check_legacy_raw_deflate_index(base_dir);
+    check_zlib_lookalike_raw_index(base_dir);
+    check_crlf_index(base_dir);
     gint64 limit = 128 * 1024 + (gint64)rnd(512 * 1024);
     OfflineStore *store = offline_store_new(base_dir, limit);
     if (round == 0) {

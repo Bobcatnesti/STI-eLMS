@@ -52,12 +52,13 @@ and publishes a GitHub release when every build job succeeds:
 | `ios` | macos-latest | universal simulator zip + unsigned ARM64 device IPA |
 | `macos` | macos-latest | universal (arm64+x86_64) DMG |
 | `flatpak` (matrix: x86_64, aarch64) | ubuntu-latest / ubuntu-24.04-arm | `.flatpak` bundles |
-| `release` | ubuntu-latest | downloads all artifacts, renames them `STIeLMS-<tag>-<platform>-<arch>.<ext>` and publishes the release |
+| `release` | ubuntu-latest | downloads all artifacts, renames them to `STIeLMS-<tag>-<asset>` names (e.g. `windows-x64.msi`, `linux-arm64.deb`, `android-universal.apk`, `macos.dmg`, `x86_64.flatpak`) and publishes the release |
 
 The ARM64 legs cost Actions minutes on a private repository; they are what
 makes the ARM64 Windows/Linux/Flatpak installers real builds instead of
 cross-compiled guesses. The Windows legs also run `StoreCheck` and install +
-uninstall their MSI (except x86, whose runtime is not on the x64 runner); the
+uninstall their MSI on x64/ARM64 (both steps are skipped on x86, whose runtime
+is not on the x64 runner); the
 Linux legs run `make check` (including the Xvfb GUI smoke test) and verify the
 `.deb` architecture; the Android job checks the universal APK's four ABIs and
 runs the desktop store check; the Apple jobs assert both slices with `lipo`.
@@ -99,8 +100,8 @@ When building an MSI by hand, pass `-Version` and `-Arch` (`x64`, `x86` or
 
 | What | Where | How |
 | --- | --- | --- |
-| Android offline store | `android/tools/storecheck` | `run.ps1`: compiles the real `OfflineStore.java` against Android stubs and checks zstd round trips, legacy gzip, dedupe, eviction, concurrency on the desktop JVM |
-| Windows offline store | `windows/STIeLMSCache.Win/tests/StoreCheck` | `dotnet run` against the real `OfflineStore.cs` |
+| Android offline store | `android/tools/storecheck` | `run.ps1`: compiles the real `OfflineStore.java` against Android stubs and checks zstd round trips, legacy code-1 entries (gzip, zlib and raw deflate), dedupe, eviction, concurrency on the desktop JVM |
+| Windows offline store | `windows/STIeLMSCache.Win/tests/StoreCheck` | `dotnet run -c Release` against the real `OfflineStore.cs` |
 | Linux store stress | `linux/tests/store_stress.c` | Model-checked put/update/evict/reload/clear; ASan/UBSan recommended |
 | Linux threading | `linux/tests/store_threads.c` | Concurrent workers checked against a per-thread model |
 | Linux GUI smoke | `linux/tests/gui_smoke.sh` | Xvfb + private D-Bus, 10 s app run |
@@ -191,7 +192,7 @@ When eLMS changes markup or login flow:
 | Linux build fails | Missing dev packages, or GLib < 2.74 / WebKitGTK < 2.40 / libsoup < 3.4 |
 | Apple build fails | It has never been compiled on Windows - fix the compiler errors in Xcode |
 | Android APK won't install | Enable "install unknown apps" for the file manager/browser used |
-| Cache shows smaller sizes than the original files | On Android and Windows the index stores the size of the stored (compressed) bytes; Linux and the Apple apps store the plain size |
+| Cache shows smaller sizes than the original files | The index records the plain size everywhere; Android and Windows stored-bytes displays count the compressed payload files, while Linux and Apple account by the index's plain size |
 | Release is missing an artifact | A manual run used `allow_partial_release`; check the individual build job |
 
 ## Known limitations
@@ -212,7 +213,7 @@ The detailed per-platform list lives in each `<platform>/DEVELOPMENT.md`
 
 | Platform | Main open limitations |
 | --- | --- |
-| Android | Low-severity crawler/store items (see TODOs F-15..F-42); menu size scan walks the whole index on the UI thread |
+| Android | Low-severity crawler/store items (see TODOs F-15..F-42) |
 | Windows | Store lookups run on the UI thread while intercepting (F31); stale index lines until compaction; the cache-limit dialog clamps hand-edited values to 100 MB |
 | Linux | No request interception (best-effort offline); heuristic session detection; `CRAWL_MAX_SEEN` cap is silent |
 | iOS / macOS | Compiled unsigned in CI, no tests; best-effort offline; encoding 2 unreadable; downloads buffered before size checks; shared sources duplicated by hand |
@@ -274,7 +275,7 @@ Constraints that shape verification:
 | Area | Last recorded result |
 | --- | --- |
 | Android | Builds, lint and desktop store check verified locally; on-device checks done in cycle 1 (cold starts 754-791 ms, 1,555 files / 248 MB cached, no crashes) |
-| Windows | Release build, 13-group StoreCheck and MSI install/uninstall verified locally and in CI for x64; ARM64 MSI install/uninstall verified in CI on `windows-11-arm`; x86 MSI builds in CI |
+| Windows | Release build, StoreCheck and MSI install/uninstall verified locally and in CI for x64; ARM64 MSI install/uninstall verified in CI on `windows-11-arm`; x86 MSI builds in CI |
 | Linux | `make`, `make check` and ASan/UBSan runs verified on `wyse-muse`; GUI smoke test passes under Xvfb + private D-Bus; `make check` also passes in CI on x64 and ARM64 |
 | iOS / macOS | Unsigned universal simulator zip, ARM64 device IPA and universal DMG build in CI; no automated tests or runtime checks |
 

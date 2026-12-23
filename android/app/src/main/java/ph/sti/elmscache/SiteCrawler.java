@@ -93,6 +93,8 @@ class SiteCrawler {
         defaults.put("cache_video", false);
         defaults.put("cache_audio", true);
         defaults.put("cache_large_files", true);
+        // Auto-crawl is opt-in: a fresh install must not start caching by itself.
+        defaults.put("auto_crawl", false);
         CACHE_DEFAULTS = Collections.unmodifiableMap(defaults);
     }
 
@@ -322,8 +324,12 @@ class SiteCrawler {
         running = false;
     }
 
-    /** Pause while the system reports memory pressure; resumes when cleared or after a minute. */
-    void setMemoryPaused(boolean paused) {
+    /**
+     * Pause while the system reports memory pressure; resumes when cleared or
+     * after a minute. Synchronized: the trim-memory caller (service main
+     * thread) and the worker's timeout can race otherwise, losing a pause.
+     */
+    synchronized void setMemoryPaused(boolean paused) {
         if (paused == memoryPaused) {
             return;
         }
@@ -356,8 +362,8 @@ class SiteCrawler {
             DebugLog.w("seed rejected, falling back to home: " + startUrl);
             first = "https://elms.sti.edu/";
         }
-        seen.add(hash64(first));
-        queue.add(newTask(first));
+        // Same path as a discovered link: policy, canonical dedupe key, task.
+        enqueue(first, queue, seen);
 
         // Parallel downloads: 2 workers normally, 1 on weak hardware.
         // The server rate-limits, so we stay deliberately gentle.

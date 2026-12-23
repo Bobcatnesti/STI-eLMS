@@ -98,7 +98,13 @@ final class WebController: NSObject, ObservableObject {
     // MARK: - Navigation
 
     func request(for url: URL) -> URLRequest {
-        var request = URLRequest(url: url)
+        request(for: URLRequest(url: url))
+    }
+
+    /// Same cache policy for a request that is loaded as-is: a popup keeps
+    /// its method, headers and body (a form popup may be a POST).
+    func request(for request: URLRequest) -> URLRequest {
+        var request = request
         request.cachePolicy = cacheFirst ? .returnCacheDataElseLoad : .useProtocolCachePolicy
         return request
     }
@@ -200,11 +206,26 @@ final class WebController: NSObject, ObservableObject {
         + "if(s.textContent!==css)s.textContent=css;"
         + "}else if(s){s.parentNode.removeChild(s);}"
 
+    /// Effective background luminance of `el`, as `lumOf(el)` in the scripts
+    /// below: every ancestor background is composited over its parent,
+    /// starting from the white page canvas. A transparent body therefore
+    /// reads as light instead of black, and does not force dark chrome.
+    private nonisolated static let backgroundLuminanceScript =
+        "function lumOf(el){var r=255,g=255,b=255,layers=[];"
+        + "for(var n=el;n;n=n.parentElement){"
+        + "var m=getComputedStyle(n).backgroundColor.match(/[\\d.]+/g);if(!m)continue;"
+        + "var a=m.length>3?+m[3]:1;if(a<=0)continue;"
+        + "layers.push([+m[0],+m[1],+m[2],a]);if(a>=1)break;}"
+        + "while(layers.length){var l=layers.pop();"
+        + "r=l[0]*l[3]+r*(1-l[3]);g=l[1]*l[3]+g*(1-l[3]);b=l[2]*l[3]+b*(1-l[3]);}"
+        + "return (0.299*r+0.587*g+0.114*b)/255;}"
+
     /// Background luminance of the loaded page: "dark" or "light". The app
     /// chrome follows it so the window matches the eLMS page. Also keeps the
     /// scrollbars themed (the didFinish fallback probe).
     nonisolated static let pageThemeScript =
-        "(function(){var el=document.body||document.documentElement;var c=getComputedStyle(el).backgroundColor;var m=c.match(/\\d+/g);var theme='light';if(m){var lum=(0.299*m[0]+0.587*m[1]+0.114*m[2])/255;theme=lum<0.5?'dark':'light';}"
+        "(function(){\(backgroundLuminanceScript)"
+        + "var el=document.body||document.documentElement;var theme=lumOf(el)<0.5?'dark':'light';"
         + scrollbarScript
         + "return theme;})()"
 
@@ -216,11 +237,10 @@ final class WebController: NSObject, ObservableObject {
     nonisolated static let themeWatcherScript =
         "(function(){if(window.__stielmsThemeWatch)return;window.__stielmsThemeWatch=true;"
         + "var last=null,pending=false;"
+        + backgroundLuminanceScript
         + "function check(){pending=false;"
         + "var el=document.body||document.documentElement;if(!el)return;"
-        + "var m=getComputedStyle(el).backgroundColor.match(/\\d+/g);"
-        + "var theme='light';"
-        + "if(m){var lum=(0.299*m[0]+0.587*m[1]+0.114*m[2])/255;theme=lum<0.5?'dark':'light';}"
+        + "var theme=lumOf(el)<0.5?'dark':'light';"
         + scrollbarScript
         + "if(theme!==last){last=theme;"
         + "try{window.webkit.messageHandlers.\(themeHandlerName).postMessage(theme);}catch(e){}}}"
@@ -385,13 +405,8 @@ final class WebController: NSObject, ObservableObject {
             // (leading dot) may match subdomains (C3A-03).
             guard CookieJar.domainMatches(cookie.domain, host: host) else { return false }
 
-            // RFC 6265 path-match: prefix, at a "/" boundary.
-            let cookiePath = cookie.path.isEmpty ? "/" : cookie.path
-            let pathMatches = requestPath == cookiePath
-                || (requestPath.hasPrefix(cookiePath)
-                    && (cookiePath.hasSuffix("/")
-                        || requestPath.dropFirst(cookiePath.count).hasPrefix("/")))
-            guard pathMatches else { return false }
+            // RFC 6265 path-match, shared with the crawler's CookieJar.
+            guard CookieJar.pathMatches(cookie.path, requestPath: requestPath) else { return false }
 
             if cookie.isSecure && !isSecure { return false }
             if let expires = cookie.expiresDate, expires <= now { return false }
@@ -508,16 +523,6 @@ extension WebController: WKNavigationDelegate {
             decisionHandler(.allow)
             return
         }
-        if navigationAction.targetFrame?.isMainFrame != false, !url.isFileURL {
-            Task { @MainActor in
-                self.lastRequestedURL = url
-                // Only remember real LMS pages: a login page (Entra, /log_in)
-                // is not a useful crawl seed (A2-07).
-                if Self.isSTIURL(url) {
-                    self.lastRemoteURL = url
-                }
-            }
-        }
         // Locally previewed offline pages.
         if url.isFileURL {
             decisionHandler(.allow)
@@ -527,6 +532,7 @@ extension WebController: WKNavigationDelegate {
             // The user chose "Open in App" after the system opener failed:
             // let exactly that navigation through.
             if navigationAction.targetFrame?.isMainFrame != false, InAppNavigation.consume(url) {
+                rememberRequest(url)
                 decisionHandler(.allow)
                 return
             }
@@ -540,12 +546,30 @@ extension WebController: WKNavigationDelegate {
             }
             return
         }
+        if navigationAction.targetFrame?.isMainFrame != false {
+            rememberRequest(url)
+        }
         // A link marked for download must not navigate the web view.
         if navigationAction.shouldPerformDownload {
             decisionHandler(.download)
             return
         }
         decisionHandler(.allow)
+    }
+
+    /// Records the page the web view is about to load: reload() and the
+    /// offline fallback target it. External links handed to the system opener
+    /// are not recorded - they are never loaded here, and a later retry must
+    /// not pull them into the app silently.
+    private nonisolated func rememberRequest(_ url: URL) {
+        Task { @MainActor in
+            self.lastRequestedURL = url
+            // Only remember real LMS pages: a login page (Entra, /log_in)
+            // is not a useful crawl seed (A2-07).
+            if Self.isSTIURL(url) {
+                self.lastRemoteURL = url
+            }
+        }
     }
 
     nonisolated func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
@@ -805,10 +829,11 @@ extension WebController: WKUIDelegate {
                  for navigationAction: WKNavigationAction,
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
         // Load the original request, not just its URL: a form popup may be a
-        // POST whose body would otherwise be dropped.
+        // POST whose body would otherwise be dropped. The cache policy is
+        // the same as every other in-app load.
         guard navigationAction.request.url != nil else { return nil }
         Task { @MainActor in
-            webView.load(navigationAction.request)
+            webView.load(self.request(for: navigationAction.request))
         }
         return nil
     }

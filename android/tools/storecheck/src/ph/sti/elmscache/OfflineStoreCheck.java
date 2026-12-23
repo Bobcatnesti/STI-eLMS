@@ -20,11 +20,12 @@ import java.util.Random;
  * Exercises the real OfflineStore on the desktop JVM (Android stubs):
  * - a text page is zstd+dictionary compressed at rest (code 2), read back
  *   identical (also after reload);
- * - a legacy gzip entry (code 1) still reads;
+ * - legacy compressed entries (code 1: gzip, zlib or raw deflate) still read;
  * - two URLs with identical content share one file;
  * - binary payloads are stored raw (code 0);
- * - a 6-column (old) index still loads and reads;
+ * - a 6-column (old) index still loads and reads, and CRLF lines parse;
  * - streamed text is compressed too, streamed binary is not;
+ * - a new limit applied before the first read parses the index and evicts;
  * - eviction never deletes a file another entry still references;
  * - concurrent writers and a reader stay consistent.
  */
@@ -41,10 +42,13 @@ public final class OfflineStoreCheck {
         try {
             zstdRoundTrip();
             legacyGzipEntry();
+            legacyCompressedVariants();
             dedupe();
             binaryStoredRaw();
             oldIndexFormat();
+            crlfIndex();
             streamedPayloads();
+            setLimitEvictsBeforeFirstUse();
             evictionKeepsSharedFile();
             removeMatchingKeepsSharedFile();
             concurrentWritersAndReader();
@@ -77,6 +81,10 @@ public final class OfflineStoreCheck {
                 + " bytes (" + (raw.length * 100 / page.length) + "% of the original)");
         check("2".equals(indexEncodingColumn(storeDir(files), url)),
                 "index line marks encoding=2");
+        check(String.valueOf(page.length).equals(indexSizeColumn(storeDir(files), url)),
+                "index line carries the plain size");
+        check(store.bytes() == raw.length,
+                "disk accounting uses the payload file length, not the plain size");
 
         OfflineStore reloaded = freshStore(files);
         check(reloaded.count() == 1, "index reloaded from disk");
@@ -85,6 +93,7 @@ public final class OfflineStoreCheck {
         check(response != null, "reload: open works");
         if (response != null) {
             check("text/html".equals(response.getMimeType()), "open keeps the mime");
+            check("UTF-8".equals(response.getEncoding()), "textual mime gets UTF-8 encoding");
             check(Arrays.equals(page, readAll(response.getData())),
                     "open stream returns identical bytes");
         }
@@ -105,8 +114,9 @@ public final class OfflineStoreCheck {
         byte[] stored = buffer.toByteArray();
         String name = "fedcba9876543210fedcba9876543210fedcba98";
         Files.write(new File(dir, name).toPath(), stored);
+        // The size column is the plain length even though the payload is compressed.
         Files.write(new File(dir, "index.tsv").toPath(),
-                (url + "\t" + name + "\ttext/html\t123\t" + stored.length + "\t3\t1\n")
+                (url + "\t" + name + "\ttext/html\t123\t" + data.length + "\t3\t1\n")
                         .getBytes(StandardCharsets.UTF_8));
 
         OfflineStore store = freshStore(files);
@@ -115,6 +125,39 @@ public final class OfflineStoreCheck {
         WebResourceResponse response = store.open(url);
         check(response != null && Arrays.equals(data, readAll(response.getData())),
                 "legacy gzip entry opens identical bytes");
+    }
+
+    private static void legacyCompressedVariants() throws Exception {
+        System.out.println("-- legacy code-1 entries: zlib-wrapped and raw deflate");
+        File files = newFilesDir("legacyvariants");
+        File dir = storeDir(files);
+        //noinspection ResultOfMethodCallIgnored
+        dir.mkdirs();
+        byte[] data = htmlPage(32 * 1024).getBytes(StandardCharsets.UTF_8);
+        String zlibUrl = "https://elms.sti.edu/legacy/zlib";
+        String rawUrl = "https://elms.sti.edu/legacy/raw";
+        byte[] zlib = deflate(data, false);
+        byte[] raw = deflate(data, true);
+        String zlibName = "1111111111111111111111111111111111111111";
+        String rawName = "2222222222222222222222222222222222222222";
+        Files.write(new File(dir, zlibName).toPath(), zlib);
+        Files.write(new File(dir, rawName).toPath(), raw);
+        Files.write(new File(dir, "index.tsv").toPath(),
+                (zlibUrl + "\t" + zlibName + "\ttext/html\t123\t" + data.length + "\t3\t1\n"
+                        + rawUrl + "\t" + rawName + "\ttext/html\t124\t" + data.length + "\t3\t1\n")
+                        .getBytes(StandardCharsets.UTF_8));
+
+        OfflineStore store = freshStore(files);
+        check(store.count() == 2, "zlib and raw deflate lines parsed");
+        check(Arrays.equals(data, store.read(zlibUrl)),
+                "zlib-wrapped deflate reads identical bytes");
+        check(Arrays.equals(data, store.read(rawUrl)), "raw deflate reads identical bytes");
+        WebResourceResponse zlibResponse = store.open(zlibUrl);
+        check(zlibResponse != null && Arrays.equals(data, readAll(zlibResponse.getData())),
+                "zlib entry opens identical bytes");
+        WebResourceResponse rawResponse = store.open(rawUrl);
+        check(rawResponse != null && Arrays.equals(data, readAll(rawResponse.getData())),
+                "raw deflate entry opens identical bytes");
     }
 
     private static void dedupe() throws Exception {
@@ -155,6 +198,11 @@ public final class OfflineStoreCheck {
         check("0".equals(indexEncodingColumn(storeDir(files), url)),
                 "index line marks encoding=0");
         check(Arrays.equals(png, store.read(url)), "read returns identical bytes");
+        WebResourceResponse response = store.open(url);
+        check(response != null && response.getEncoding() == null,
+                "binary mime gets no text encoding");
+        check(response != null && Arrays.equals(png, readAll(response.getData())),
+                "binary open returns identical bytes");
     }
 
     private static void oldIndexFormat() throws Exception {
@@ -178,6 +226,31 @@ public final class OfflineStoreCheck {
         check(name.equals(indexFileOf(dir, url)), "old file name kept as-is (opaque)");
     }
 
+    private static void crlfIndex() throws Exception {
+        System.out.println("-- CRLF index lines");
+        File files = newFilesDir("crlf");
+        File dir = storeDir(files);
+        //noinspection ResultOfMethodCallIgnored
+        dir.mkdirs();
+        String url = "https://elms.sti.edu/crlf/page";
+        byte[] data = htmlPage(8 * 1024).getBytes(StandardCharsets.UTF_8);
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        try (java.util.zip.GZIPOutputStream gz = new java.util.zip.GZIPOutputStream(buffer)) {
+            gz.write(data);
+        }
+        byte[] stored = buffer.toByteArray();
+        String name = "3333333333333333333333333333333333333333";
+        Files.write(new File(dir, name).toPath(), stored);
+        Files.write(new File(dir, "index.tsv").toPath(),
+                (url + "\t" + name + "\ttext/html\t123\t" + data.length + "\t3\t1\r\n")
+                        .getBytes(StandardCharsets.UTF_8));
+
+        OfflineStore store = freshStore(files);
+        check(store.count() == 1, "CRLF line parsed");
+        check(Arrays.equals(data, store.read(url)), "CRLF entry reads identical bytes");
+        check("text/html".equals(store.mimeOf(url)), "CRLF entry keeps its mime");
+    }
+
     private static void streamedPayloads() throws Exception {
         System.out.println("-- streamed payloads");
         File files = newFilesDir("stream");
@@ -194,6 +267,8 @@ public final class OfflineStoreCheck {
         check(isZstd(rawText), "streamed text is zstd on disk");
         check("2".equals(indexEncodingColumn(storeDir(files), textUrl)),
                 "streamed text marks encoding=2");
+        check(String.valueOf(text.length).equals(indexSizeColumn(storeDir(files), textUrl)),
+                "streamed text index line carries the plain size");
         check(Arrays.equals(text, store.read(textUrl)), "streamed text reads identical bytes");
 
         check(store.putStream(binUrl, "application/octet-stream",
@@ -210,6 +285,32 @@ public final class OfflineStoreCheck {
                 new ByteArrayInputStream(htmlPage(64 * 1024).getBytes(StandardCharsets.UTF_8)),
                 1024, 3), "oversized stream rejected");
         check(payloadFiles(storeDir(files)) == before, "rejected stream leaves no file");
+    }
+
+    private static void setLimitEvictsBeforeFirstUse() throws Exception {
+        System.out.println("-- setLimitMb parses the index before evicting");
+        File files = newFilesDir("setlimit");
+        File dir = storeDir(files);
+        //noinspection ResultOfMethodCallIgnored
+        dir.mkdirs();
+        String url = "https://elms.sti.edu/big/file.bin";
+        String name = "4444444444444444444444444444444444444444";
+        Files.write(new File(dir, name).toPath(), randomBytes(2 * 1024 * 1024, 4));
+        Files.write(new File(dir, "index.tsv").toPath(),
+                (url + "\t" + name + "\tapplication/octet-stream\t123\t2048\t7\t0\n")
+                        .getBytes(StandardCharsets.UTF_8));
+        SharedPreferences.cacheLimitMb = 500;
+        try {
+            OfflineStore store = freshStore(files);
+            // Before any read: without parsing the index first nothing would be
+            // evicted and the limit would silently apply only on the next put.
+            store.setLimitMb(1);
+            check(store.bytes() <= 1024 * 1024, "limit applied before the first read");
+            check(store.count() == 0, "over-limit entry evicted");
+            check(!new File(dir, name).isFile(), "over-limit payload deleted");
+        } finally {
+            SharedPreferences.cacheLimitMb = 500;
+        }
     }
 
     private static void evictionKeepsSharedFile() throws Exception {
@@ -386,6 +487,35 @@ public final class OfflineStoreCheck {
             }
         }
         return null;
+    }
+
+    private static String indexSizeColumn(File dir, String url) throws Exception {
+        for (String line : Files.readAllLines(new File(dir, "index.tsv").toPath())) {
+            String[] parts = line.split("\t");
+            if (parts.length >= 5 && parts[0].equals(url)) {
+                return parts[4];
+            }
+        }
+        return null;
+    }
+
+    /** Deflates with a zlib wrapper (RFC 1950) or raw (RFC 1951). */
+    private static byte[] deflate(byte[] data, boolean raw) throws Exception {
+        java.util.zip.Deflater deflater =
+                new java.util.zip.Deflater(java.util.zip.Deflater.DEFAULT_COMPRESSION, raw);
+        try {
+            deflater.setInput(data);
+            deflater.finish();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[16 * 1024];
+            while (!deflater.finished()) {
+                int written = deflater.deflate(buffer);
+                out.write(buffer, 0, written);
+            }
+            return out.toByteArray();
+        } finally {
+            deflater.end();
+        }
     }
 
     private static boolean isZstd(byte[] data) {

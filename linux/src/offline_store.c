@@ -18,11 +18,12 @@
  * in progress, and are removed when the index is first loaded. */
 #define STALE_TMP_SECONDS (60 * 60)
 
-/* Trailing index column: how the payload file is encoded. 1 is the old gzip
- * format and stays readable; 2 needs the trained dictionary. */
-#define ENCODING_RAW  0
-#define ENCODING_GZIP 1
-#define ENCODING_ZSTD 2
+/* Trailing index column: how the payload file is encoded. 1 is the old
+ * "legacy compressed" format (gzip, zlib or raw deflate) and stays readable;
+ * 2 needs the trained dictionary. */
+#define ENCODING_RAW    0
+#define ENCODING_LEGACY 1
+#define ENCODING_ZSTD   2
 
 /* zstd level for the dictionary compression: the dictionary does most of the
  * work, 19 was the measured setting for the eLMS corpus. */
@@ -169,13 +170,30 @@ static gboolean gzip_compress(const gchar *data, gsize length,
     return ok;
 }
 
-/* Inflates a gzip payload, giving up when the result would exceed
- * max_length (the size recorded in the index): a corrupt or truncated file
- * must not balloon into unbounded memory. */
-static GBytes *gzip_decompress(const gchar *data, gsize length, gsize max_length) {
+/* Legacy payload header sniffing: gzip (RFC 1952) and zlib-wrapped deflate
+ * (RFC 1950) start with a recognizable header, raw deflate (RFC 1951) does
+ * not. */
+static gboolean has_gzip_header(const gchar *data, gsize length) {
+    return length >= 2 && (guchar)data[0] == 0x1f && (guchar)data[1] == 0x8b;
+}
+
+static gboolean has_zlib_header(const gchar *data, gsize length) {
+    if (length < 2) {
+        return FALSE;
+    }
+    guint first = (guchar)data[0];
+    guint second = (guchar)data[1];
+    return (first & 0x0f) == 8 && ((first << 8) | second) % 31 == 0;
+}
+
+/* Inflates with the given window bits, giving up when the result would
+ * exceed max_length (the plain size recorded in the index): a corrupt or
+ * truncated file must not balloon into unbounded memory. */
+static GBytes *inflate_payload(const gchar *data, gsize length, gsize max_length,
+                               gint window_bits) {
     z_stream stream;
     memset(&stream, 0, sizeof stream);
-    if (inflateInit2(&stream, 15 + 32) != Z_OK) {
+    if (inflateInit2(&stream, window_bits) != Z_OK) {
         return NULL;
     }
     GByteArray *out = g_byte_array_new();
@@ -216,6 +234,24 @@ static GBytes *gzip_decompress(const gchar *data, gsize length, gsize max_length
         return NULL;
     }
     return g_byte_array_free_to_bytes(out);
+}
+
+/* Encoding 1 is "legacy compressed": gzip (RFC 1952), zlib-wrapped deflate
+ * (RFC 1950) or raw deflate (RFC 1951), whatever the writer used. gzip and
+ * zlib carry a header that can be sniffed; raw deflate has none, and its
+ * first bytes may coincidentally look like one of those headers, so a failed
+ * wrapped attempt is retried headerless. A false zlib/gzip success is
+ * practically impossible: both wrappers end in a checksum. */
+static GBytes *legacy_decompress(const gchar *data, gsize length, gsize max_length) {
+    gint sniffed = has_gzip_header(data, length) ? 15 + 16
+                   : has_zlib_header(data, length) ? 15 : 0;
+    if (sniffed != 0) {
+        GBytes *bytes = inflate_payload(data, length, max_length, sniffed);
+        if (bytes != NULL) {
+            return bytes;
+        }
+    }
+    return inflate_payload(data, length, max_length, -15);
 }
 
 /* Locates the trained eLMS dictionary: $STI_ELMS_DICT wins, then the paths
@@ -366,7 +402,12 @@ OfflineStore *offline_store_new(const gchar *base_dir, gint64 limit_bytes) {
     g_mutex_init(&store->lock);
     g_atomic_ref_count_init(&store->ref_count);
     store->dir = g_build_filename(base_dir, "offline-cache", NULL);
-    g_mkdir_with_parents(store->dir, 0700);
+    if (g_mkdir_with_parents(store->dir, 0700) != 0) {
+        /* Not fatal: every later write fails with its own warning, but one
+         * clear message here points at the real cause (bad data directory). */
+        g_warning("offline store: could not create %s: %s", store->dir,
+                  g_strerror(errno));
+    }
     store->index_path = g_build_filename(store->dir, "index.tsv", NULL);
     store->index = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                         (GDestroyNotify)offline_entry_free);
@@ -446,18 +487,17 @@ static void sweep_dir_locked(OfflineStore *store, gint64 tmp_max_age_seconds) {
         if (strcmp(name, index_name) == 0 || g_hash_table_contains(referenced, name)) {
             continue;
         }
+        gchar *path = g_build_filename(store->dir, name, NULL);
         if (tmp_max_age_seconds > 0 && strstr(name, ".tmp-") != NULL) {
-            gchar *path = g_build_filename(store->dir, name, NULL);
             GStatBuf st;
             gboolean fresh = g_stat(path, &st) == 0
                 && now - (gint64)st.st_mtime * G_TIME_SPAN_SECOND
                        < tmp_max_age_seconds * G_TIME_SPAN_SECOND;
-            g_free(path);
             if (fresh) {
+                g_free(path);
                 continue;
             }
         }
-        gchar *path = g_build_filename(store->dir, name, NULL);
         g_unlink(path);
         g_free(path);
     }
@@ -468,9 +508,9 @@ static void sweep_dir_locked(OfflineStore *store, gint64 tmp_max_age_seconds) {
 
 /* Parses the index on first use instead of at startup. Lines whose file is
  * gone or no longer has the indexed size (crash between rename and append)
- * are dropped - for compressed entries the format magic is checked instead,
- * since the index records the payload size, not the stored one. Unreferenced
- * leftovers are swept. Caller holds the lock. */
+ * are dropped - for compressed entries the size recorded is the plain one, so
+ * only a plausible payload header is checked instead. Unreferenced leftovers
+ * are swept. Caller holds the lock. */
 static void ensure_loaded_locked(OfflineStore *store) {
     if (store->loaded) {
         return;
@@ -480,6 +520,13 @@ static void ensure_loaded_locked(OfflineStore *store) {
     if (g_file_get_contents(store->index_path, &contents, NULL, NULL)) {
         gchar **lines = g_strsplit(contents, "\n", -1);
         for (gchar **line = lines; *line != NULL; line++) {
+            /* Index files may arrive with CRLF line endings (written on
+             * Windows or through a text-mode transfer): the \r belongs to
+             * the line ending, not to the last field. */
+            gsize line_length = strlen(*line);
+            if (line_length > 0 && (*line)[line_length - 1] == '\r') {
+                (*line)[line_length - 1] = '\0';
+            }
             if ((*line)[0] == '\0') {
                 continue;
             }
@@ -493,7 +540,7 @@ static void ensure_loaded_locked(OfflineStore *store) {
                 entry->size = g_ascii_strtoll(parts[4], NULL, 10);
                 entry->keep_class = count >= 6 ? (gint)g_ascii_strtoll(parts[5], NULL, 10) : 0;
                 /* Old index lines have no encoding column: plain bytes.
-                 * 1 is legacy gzip, 2 is zstd with the dictionary. */
+                 * 1 is legacy compressed, 2 is zstd with the dictionary. */
                 entry->encoding = count >= 7
                     ? (gint)g_ascii_strtoll(parts[6], NULL, 10) : ENCODING_RAW;
                 if (entry->file[0] == '\0') {
@@ -548,16 +595,19 @@ static void ensure_loaded_locked(OfflineStore *store) {
         gboolean exists = g_stat(path, &st) == 0 && S_ISREG(st.st_mode);
         gboolean valid = exists;
         if (exists && entry->encoding != ENCODING_RAW) {
-            /* The stored size is the compressed one, so it cannot be compared
-             * to the payload size: at least require the format's magic. */
+            /* The index size is the plain one, so it cannot be compared to
+             * the stored file: at least require a plausible header. gzip and
+             * zlib have one, headerless raw deflate does not, so for encoding
+             * 1 only a non-empty file can be checked here - read() validates
+             * the stream itself. */
             guchar magic[4] = {0};
             FILE *file = g_fopen(path, "rb");
             gsize got = file != NULL ? fread(magic, 1, sizeof magic, file) : 0;
             if (file != NULL) {
                 fclose(file);
             }
-            if (entry->encoding == ENCODING_GZIP) {
-                valid = got >= 2 && magic[0] == 0x1f && magic[1] == 0x8b;
+            if (entry->encoding == ENCODING_LEGACY) {
+                valid = got > 0;
             } else {
                 valid = got == sizeof magic
                         && memcmp(magic, ZSTD_MAGIC_BYTES, sizeof magic) == 0;
@@ -695,9 +745,9 @@ GBytes *offline_store_read(OfflineStore *store, const gchar *url) {
         return NULL;
     }
     GBytes *bytes = NULL;
-    if (encoding == ENCODING_GZIP) {
+    if (encoding == ENCODING_LEGACY) {
         /* Compressed at rest only: callers always get plain bytes. */
-        bytes = gzip_decompress(contents, length, plain_size);
+        bytes = legacy_decompress(contents, length, plain_size);
         g_free(contents);
     } else if (encoding == ENCODING_ZSTD) {
         bytes = zstd_decompress(store, contents, length, plain_size);
@@ -940,7 +990,7 @@ gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *m
             }
         } else if (gzip_compress(raw, length, &compressed, &compressed_length)
                    && compressed_length < length) {
-            encoding = ENCODING_GZIP;
+            encoding = ENCODING_LEGACY;
         }
     }
     const gchar *stored = encoding != ENCODING_RAW ? compressed : raw;

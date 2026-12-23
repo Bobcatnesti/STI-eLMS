@@ -26,6 +26,9 @@ enum DebugLog {
             lock.lock()
             defer { lock.unlock() }
             _enabled = newValue
+            if !newValue {
+                lines.removeAll()
+            }
         }
     }
 
@@ -34,7 +37,6 @@ enum DebugLog {
     // default) that work used to happen for nothing on every crawled page.
     static func d(_ message: @autoclosure () -> String) { add("D", message()) }
     static func w(_ message: @autoclosure () -> String) { add("W", message()) }
-    static func e(_ message: @autoclosure () -> String) { add("E", message()) }
 
     private static func add(_ level: String, _ message: @autoclosure () -> String) {
         lock.lock()
@@ -51,12 +53,6 @@ enum DebugLog {
         lock.lock()
         defer { lock.unlock() }
         return lines.joined(separator: "\n")
-    }
-
-    static func clear() {
-        lock.lock()
-        defer { lock.unlock() }
-        lines.removeAll()
     }
 
     /// Log dump plus the state/settings block shown by the debug sheet.

@@ -7,11 +7,13 @@ plugins {
 // the app itself uses the Android AAR with the device ABIs.
 val storeCheckRuntime by configurations.creating
 
+// 1.5.7-12 is the newest release whose AAR still supports compileSdk 35
+// (later ones require 37, which this AGP 8.7.3 project cannot target).
+val zstdJniVersion = "1.5.7-12"
+
 dependencies {
-    // 1.5.7-12 is the newest release whose AAR still supports compileSdk 35
-    // (later ones require 37, which this AGP 8.7.3 project cannot target).
-    implementation("com.github.luben:zstd-jni:1.5.7-12@aar")
-    storeCheckRuntime("com.github.luben:zstd-jni:1.5.7-12")
+    implementation("com.github.luben:zstd-jni:$zstdJniVersion@aar")
+    storeCheckRuntime("com.github.luben:zstd-jni:$zstdJniVersion")
 }
 
 /**

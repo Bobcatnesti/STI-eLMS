@@ -283,10 +283,11 @@ public sealed class MainForm : Form
             SetCheck(_sysSubMenu, SysWifiOnly, AppSettings.WifiOnly);
             SetCheck(_sysSubMenu, SysDebugLogging, AppSettings.DebugEnabled);
         }
-        if (menu == _sysCacheSubMenu || menu == IntPtr.Zero)
+        if (menu == _sysCacheSubMenu)
         {
-            // Stored bytes per type, summed here because the menu is about to
-            // be shown - never on a timer.
+            // Stored bytes per type, summed when the submenu itself is about
+            // to be shown - never on a timer, and not when only the outer
+            // system menu opens (its items are not visible yet).
             Dictionary<string, long> usage = CategoryUsage();
             for (int i = 0; i < CacheItems.Length; i++)
             {
@@ -388,8 +389,9 @@ public sealed class MainForm : Form
             ref value, sizeof(int));
         if (result != 0)
         {
-            // Older builds only know the pre-release attribute number.
-            DwmSetWindowAttribute(Handle, DwmwaUseImmersiveDarkModeLegacy, ref value, sizeof(int));
+            // Older builds only know the pre-release attribute number; the
+            // second attempt is best effort.
+            _ = DwmSetWindowAttribute(Handle, DwmwaUseImmersiveDarkModeLegacy, ref value, sizeof(int));
         }
         // DWM keeps the old frame until the non-client area is refreshed.
         SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0,
@@ -829,7 +831,12 @@ public sealed class MainForm : Form
     /** Status goes in the window title - takes no layout space. */
     private void ShowStatus(string text)
     {
-        Text = "STI eLMS - " + text;
+        // A crawl callback can arrive after the window closed; setting Text
+        // on a disposed form throws.
+        if (!IsDisposed)
+        {
+            Text = "STI eLMS - " + text;
+        }
     }
 
     /// <summary>Snapshots session cookies on the UI thread for the crawler.</summary>
@@ -1299,22 +1306,27 @@ public sealed class MainForm : Form
             if (id.Length > 0)
             {
                 string last = AppSettings.GetString("last_user_id", "");
-                if (last.Length > 0 && last != id)
+                if (last != id)
                 {
-                    // Account switch. The user explicitly chose "override
-                    // instead of delete": the old account's entries drop to the
-                    // lowest keep priority and are evicted as the new account
-                    // caches. Trade-off: those pages stay on disk (and in the
-                    // offline index) until evicted, so they are still readable
-                    // by anyone with file access - but the WebView2 disk cache
-                    // is cleared here so the old account's pages are not served
-                    // from the browser cache in the meantime.
-                    OfflineStore.Instance.DemoteAll(-1);
-                    await _webView.CoreWebView2.Profile.ClearBrowsingDataAsync(
-                        CoreWebView2BrowsingDataKinds.DiskCache);
-                    DebugLog.W("new account - old cached pages demoted, browser disk cache cleared");
+                    if (last.Length > 0)
+                    {
+                        // Account switch. The user explicitly chose "override
+                        // instead of delete": the old account's entries drop to the
+                        // lowest keep priority and are evicted as the new account
+                        // caches. Trade-off: those pages stay on disk (and in the
+                        // offline index) until evicted, so they are still readable
+                        // by anyone with file access - but the WebView2 disk cache
+                        // is cleared here so the old account's pages are not served
+                        // from the browser cache in the meantime.
+                        OfflineStore.Instance.DemoteAll(-1);
+                        await _webView.CoreWebView2.Profile.ClearBrowsingDataAsync(
+                            CoreWebView2BrowsingDataKinds.DiskCache);
+                        DebugLog.W("new account - old cached pages demoted, browser disk cache cleared");
+                    }
+                    // Only on a real change: every dashboard visit would
+                    // otherwise rewrite settings.conf.
+                    AppSettings.SetString("last_user_id", id);
                 }
-                AppSettings.SetString("last_user_id", id);
             }
         }
 
@@ -1520,18 +1532,31 @@ public sealed class MainForm : Form
             // window for the whole wipe; Clear is self-contained under the
             // store's locks, so it can run on a worker.
             await System.Threading.Tasks.Task.Run(() => OfflineStore.Instance.Clear());
+            // The window can close while the wipe runs; touching the disposed
+            // WebView (or showing a box on a disposed owner) would throw.
+            if (IsDisposed)
+            {
+                return;
+            }
             if (_webView.CoreWebView2 != null)
             {
                 await _webView.CoreWebView2.Profile.ClearBrowsingDataAsync(
                     CoreWebView2BrowsingDataKinds.DiskCache);
+                if (IsDisposed)
+                {
+                    return;
+                }
                 _webView.CoreWebView2.Reload();
             }
         }
         catch (Exception ex)
         {
             DebugLog.E("clear cache failed: " + ex);
-            MessageBox.Show(this, "Could not clear the cache:\n\n" + ex.Message,
-                "STI eLMS", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (!IsDisposed)
+            {
+                MessageBox.Show(this, "Could not clear the cache:\n\n" + ex.Message,
+                    "STI eLMS", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
         }
     }
 
@@ -1671,8 +1696,8 @@ public sealed class MainForm : Form
         _trayMenu.Items.Add(new ToolStripSeparator());
         AddTrayCommand("Cache-first mode", SysCacheFirst);
         AddTrayCommand("Data saver", SysDataSaver);
-        AddTrayCommand("Wi-Fi Cache only", SysWifiOnly);
         AddTrayCommand("Auto-crawl", SysAutoCrawl);
+        AddTrayCommand("Wi-Fi Cache only", SysWifiOnly);
 
         var cacheMenu = new ToolStripMenuItem("What to cache");
         for (int i = 0; i < CacheItems.Length; i++)

@@ -7,10 +7,10 @@ This document is the developer-facing guide to the Android wrapper: how the code
 Android is the primary target of the repo (see the root `README.md`). The wrapper is a native, single-Activity Java app (package `ph.sti.elmscache`) around a `WebView` that loads `https://elms.sti.edu/`. It keeps the Microsoft Entra ID login inside the app so the session stays in the WebView cookie jar, and adds an offline layer on top:
 
 - `MainActivity` - the only Activity: WebView host, navigation policy, floating menu, downloads, theme bridge.
-- `OfflineStore` - content-addressed disk cache with a TSV index, zstd (dictionary) / gzip / raw payloads and keep-class eviction.
+- `OfflineStore` - content-addressed disk cache with a TSV index, zstd (dictionary) / legacy compressed / raw payloads and keep-class eviction.
 - `SiteCrawler` - breadth-first crawler that fills the store using the logged-in WebView cookies.
 - `CrawlService` - a `dataSync` foreground service that keeps a crawl alive while the app is in the background.
-- `DebugLog` - a 300-line in-app ring buffer mirrored to logcat.
+- `DebugLog` - a 300-line in-app ring buffer mirrored to logcat; turning debug logging off clears it.
 
 There is no layout XML and no Kotlin: the UI is built in Java code. The only third-party runtime dependency is zstd-jni.
 
@@ -38,7 +38,7 @@ Toolchain facts from the Gradle files:
 | `.../DebugLog.java` | In-app log ring buffer |
 | `android/app/src/main/res/` | Launcher icons and `app_name` only |
 | `android/app/proguard-rules.pro` | Keeps app and zstd-jni classes in the minified release build |
-| `android/tools/storecheck/` | Desktop-JVM check of `OfflineStore` |
+| `android/tools/storecheck/` | Desktop-JVM checks of `OfflineStore` and `DebugLog` |
 | `assets/elms-dict.zstd` (repo root) | Trained zstd dictionary, staged into the APK at build time |
 
 Two build details are easy to miss:
@@ -48,7 +48,7 @@ Two build details are easy to miss:
 
 Manifest facts:
 
-- Permissions: `INTERNET`, `ACCESS_NETWORK_STATE`, `POST_NOTIFICATIONS`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, and `WRITE_EXTERNAL_STORAGE` capped at `maxSdkVersion 28`.
+- Permissions: `INTERNET`, `ACCESS_NETWORK_STATE`, `POST_NOTIFICATIONS`, `POST_PROMOTED_NOTIFICATIONS` (API 36+, app-op backed: lets the ongoing crawl notification be promoted to a Live Update chip), `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, and `WRITE_EXTERNAL_STORAGE` capped at `maxSdkVersion 28`.
 - `android:allowBackup="false"` and `android:usesCleartextTraffic="false"` on the application.
 - `MainActivity`: `exported`, `launchMode="singleTop"`, `configChanges` for orientation/screen size/keyboard, `adjustResize`.
 - `CrawlService`: `exported="false"`, `foregroundServiceType="dataSync"` (the manifest carries a TODO about the dataSync time limit on newer Android).
@@ -58,9 +58,9 @@ Manifest facts:
 `MainActivity.onCreate` does, in order:
 
 1. Reads `SharedPreferences("settings")` and applies `DebugLog.setEnabled(...)`.
-2. Gets the process-wide `OfflineStore` and warms it on a `store-preload` thread (`store.count()`), so the first WebView request does not pay for the index parse.
-3. Creates the `WebView` inside a try/catch. A `RuntimeException` means the system WebView engine is missing or disabled: it shows the guidance view from `buildWebViewUnavailableView()` and returns before touching `CookieManager` (which also needs the WebView provider).
-4. Enables WebView debugging only for debug builds (`WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)`).
+2. Creates the `WebView` inside a try/catch. A `RuntimeException` means the system WebView engine is missing or disabled: it shows the guidance view from `buildWebViewUnavailableView()` and returns before touching `CookieManager` (which also needs the WebView provider).
+3. Enables WebView debugging only for debug builds (`WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)`).
+4. Gets the process-wide `OfflineStore` and warms it on a `store-preload` thread (`store.count()`), so the first WebView request does not pay for the index parse. This deliberately happens after the WebView check: a broken engine never loads the zstd dictionary or spawns the preload thread.
 5. Builds the view tree in code: WebView, a horizontal progress bar, the offline view, the floating menu button and the side handle.
 6. Calls `configureWebView()` and loads `HOME_URL` (`https://elms.sti.edu/`) - or restores the WebView state from `savedInstanceState`, falling back to the home page when nothing is restorable.
 
@@ -88,7 +88,7 @@ The activity is deliberately not recreated for rotation (`configChanges` in the 
 | `OfflineStore` | Caller threads (WebView IO, crawl workers, UI background threads) | Index + payload files, compression, dedupe, eviction | zstd-jni, `DebugLog` |
 | `SiteCrawler` | `site-crawler` thread + a fixed worker pool | Fetch, store, link extraction, pause logic | `OfflineStore`, `CookieManager`, `HttpURLConnection` |
 | `CrawlService` | Service main thread | Foreground notification, holds the current `SiteCrawler` in a static volatile field | `SiteCrawler`, `OfflineStore` |
-| `DebugLog` | Any thread (synchronized append) | 300-line ring buffer + logcat tag `STIeLMS` | "Debug log" menu dialog |
+| `DebugLog` | Any thread (synchronized append) | 300-line ring buffer + logcat tag `STIeLMS`; disabling clears it | "Debug log" menu dialog |
 
 ## 5. Data flow
 
@@ -151,7 +151,7 @@ Triggers:
 - Automatically after the dashboard loads when `auto_crawl` is true and `SiteCrawler.isBatteryOk` (charging, or level >= 15%, or level unknown), once per activity instance.
 - Turning "Auto-crawl" on in the menu also starts a crawl immediately when none is running.
 
-`startCrawl` guards: it refuses when a crawl is already running, when there is no internet (`SiteCrawler.hasInternet`), or when the current page still shows the login link (`a[href="/log_in/form"]`, checked with `evaluateJavascript`). `requireWifi` is `!manual && wifi_only` - a manual start ignores Wi-Fi-only as explicit consent. On API 33+ it requests `POST_NOTIFICATIONS`. The seed is the current WebView URL (or `HOME_URL`).
+`startCrawl` guards: it refuses when a crawl is already running, when there is no internet (`SiteCrawler.hasInternet`), or when the current page still shows the login link (`a[href="/log_in/form"]`, checked with `evaluateJavascript`). `requireWifi` is `!manual && wifi_only` - a manual start ignores Wi-Fi-only as explicit consent. On API 33+ it requests `POST_NOTIFICATIONS`. The seed is the current WebView URL (or `HOME_URL`), enqueued through the same `allowedUrl` policy and canonicalizing `enqueue` as a discovered link; a rejected seed falls back to the home page.
 
 `CrawlService.start` uses `startForegroundService` on API 26+ and catches `RuntimeException` (Android 12+ refuses background starts), showing a Toast. `onStartCommand`:
 
@@ -184,7 +184,7 @@ Keep classes (`keepClassOf`), i.e. eviction priority: enrolled 7, messages 6, no
 
 Pauses and backoff:
 
-- Memory pressure: `CrawlService.onTrimMemory` calls `setMemoryPaused(level >= TRIM_MEMORY_RUNNING_LOW)`. Workers requeue the task, report "Paused - low memory" and poll every 2 s; after 60 s the pause is cleared automatically in case Android never sends the matching "memory ok" level.
+- Memory pressure: `CrawlService.onTrimMemory` calls `setMemoryPaused(level >= TRIM_MEMORY_RUNNING_LOW)`. The setter is `synchronized`, so overlapping trim callbacks cannot race the pause timestamp. Workers requeue the task, report "Paused - low memory" and poll every 2 s; after 60 s the pause is cleared automatically in case Android never sends the matching "memory ok" level.
 - No network: requeue, report "Paused - waiting for Wi-Fi/connection", poll every 5 s.
 - Rate limit: requeue, sleep 30 s.
 
@@ -192,11 +192,11 @@ End of crawl: the run loop polls every 250 ms until `running` is false, `cached 
 
 `pruneQueue` (after a "What to cache" toggle): `MainActivity` starts a `queue-prune` thread -> `CrawlService.pruneQueue()` -> `SiteCrawler.pruneQueue()`, which drains the queue, drops URLs whose type is now disabled and refills it. A `pruning` flag stops workers from mistaking the momentarily empty queue for the end of the crawl. The drain/refill is deliberate: on older Android, `PriorityBlockingQueue`'s iterator `remove()` does not actually remove items.
 
-The notification shows "N cached, M queued", an ETA derived from pages per millisecond since the crawl started, and a storage line (`used / limit MB`, plus an estimate). Updates are throttled to one per 1500 ms and skipped when the text is unchanged; there is a Stop action. The progress bar is MB used out of the MB limit.
+The notification shows "N cached, M queued", an ETA derived from pages per millisecond since the crawl started, and a storage line (`used / limit MB`, plus an estimate). Updates are throttled to one per 1500 ms and skipped when the text is unchanged; there is a Stop action. On API 36+ the ongoing notification is also styled for an official Live Updates chip: `Notification.ProgressStyle` is built reflectively (the project compiles against SDK 35) with progress segments for cached and queued pages, `setStyledByProgress(true)`, `setRequestPromotedOngoing(true)` and a short critical text holding the comma-grouped cached count (or "Paused"). The style is skipped silently below 36 and the legacy progress bar (MB used out of the MB limit) stays whenever it cannot be applied; the final notification always uses the legacy bar.
 
 ### 5.4 Serving from cache / offline fallback
 
-- `OfflineStore.open(url)` returns a `WebResourceResponse` with the stored MIME type and `UTF-8` for textual types (`text/*`, JSON, JavaScript, XML), no encoding otherwise. Compressed payloads are decoded while reading, so no `Content-Encoding` header is needed.
+- `OfflineStore.open(url)` returns a `WebResourceResponse` with the stored MIME type and `UTF-8` for textual types (the same `isTextualMime` as the writer: `text/*`, HTML, XML, JSON, JavaScript, CSS, SVG), no encoding otherwise. Compressed payloads are decoded while reading, so no `Content-Encoding` header is needed.
 - Cache-first mode serves from the store even when online; when offline (per `isOnline`), the store is always tried first.
 - A miss while offline falls through to the network request, whose main-frame error shows the offline view with Retry.
 - Only `GET` `http`/`https` requests are intercepted: POSTs and other schemes always go to the WebView/network.
@@ -206,18 +206,18 @@ The notification shows "N cached, M queued", an ETA derived from pages per milli
 
 On-disk layout under `filesDir/offline-cache`:
 
-- `index.tsv` - one line per URL: `url`, `file`, `mime`, `timeMillis`, `storedSize`, `keepClass`, `encoding`, tab-separated. The last two columns are optional when reading: a line with at least 5 columns loads, keepClass defaults to 0 and encoding to 0, so old caches keep working.
+- `index.tsv` - one line per URL: `url`, `file`, `mime`, `timeMillis`, `size` (plain, uncompressed byte count), `keepClass`, `encoding`, tab-separated. The last two columns are optional when reading: a line with at least 5 columns loads, keepClass defaults to 0 and encoding to 0, so old caches keep working. A trailing `\r` from a CRLF index is stripped.
 - Payload files named by the SHA-1 hex of the stored bytes (content-addressed). Identical responses share one file, and a file is deleted only when its last index entry is removed.
 - Temporary files: `<name>.<threadId>.tmp` (atomic payload writes), `stream.<threadId>.tmp` and `.zst.tmp` (streamed puts), `index.tsv.tmp` (compaction).
 
-`Entry` holds file, MIME, time, size (stored, i.e. post-compression), keepClass and encoding: `ENC_RAW = 0`, `ENC_GZIP = 1` (legacy), `ENC_ZSTD = 2`.
+`Entry` holds file, MIME, time, size (plain, uncompressed), keepClass and encoding: `ENC_RAW = 0`, `ENC_GZIP = 1` (legacy compressed: gzip, zlib or raw deflate), `ENC_ZSTD = 2`.
 
 Lifecycle:
 
 - `getInstance` is a synchronized per-process singleton (the Activity and the service share it).
 - The index is parsed lazily (`ensureLoaded`, double-checked on a volatile flag) on first use, or warmed by the activity's `store-preload` thread.
-- `load()` reads `index.tsv`, or `index.tsv.tmp` when the index is missing (an interrupted compaction), drops entries whose payload file vanished, and deletes payload files that no entry references.
-- The limit comes from `cache_limit_mb` (default 500 MB, `DEFAULT_LIMIT_BYTES`); `setLimitMb` applies a new limit immediately and evicts if needed.
+- `load()` reads `index.tsv`, or `index.tsv.tmp` when the index is missing (an interrupted compaction), tolerates CRLF line endings, drops entries whose payload file vanished, and deletes payload files that no entry references. Disk accounting (the limit and `bytes()`) uses each payload file's actual length, not the index's plain size.
+- The limit comes from `cache_limit_mb` (default 500 MB, `DEFAULT_LIMIT_BYTES`); `setLimitMb` first parses the index if it is not loaded yet (evicting an empty index would silently postpone the limit), then applies the new limit and evicts if needed.
 
 Writes:
 
@@ -234,9 +234,9 @@ Compression:
 
 - Textual MIME types (`text/*`, HTML, XML, JSON, JavaScript, CSS, SVG) use zstd level 3 with the shared dictionary; if the result is not smaller, raw bytes are stored. Images, video, audio, PDF and ZIP are stored as-is.
 - Compressor and decompressor contexts are pooled (max 2 each) because zstd-jni frees native memory only on `close()`; the code comments explain that a ThreadLocal would leak one context per crawl worker.
-- Reads decode by encoding: gzip via `GZIPInputStream`, zstd via `ZstdInputStreamNoFinalizer` with the dictionary, raw as-is. `read()` has a fast path for zstd frames that record their content size (byte-array puts do; streamed ones do not).
+- Reads decode by encoding: code 1 through a header sniff (`GZIPInputStream` for gzip, `InflaterInputStream` for zlib-wrapped or raw deflate), zstd via `ZstdInputStreamNoFinalizer` with the dictionary, raw as-is. `read()` has a fast path for zstd frames that record their content size (byte-array puts do; streamed ones do not).
 
-Threading: `index` is a `ConcurrentHashMap`; mutations and eviction hold the store monitor; `totalSize`, `maxTotalBytes` and `loaded` are volatile; `visitEntries` snapshots under the lock and visits outside it.
+Threading: `index` is a `ConcurrentHashMap`; mutations and eviction hold the store monitor; `totalSize`, `maxTotalBytes` and `loaded` are volatile; `visitEntries` snapshots under the lock, visits outside it, and reports each payload file's stored length on disk.
 
 ## 7. Settings and menu surface
 
@@ -246,7 +246,7 @@ Everything lives in `SharedPreferences("settings")`.
 | --- | --- | --- |
 | `cache_first` | false | Serve intercepted GETs from the store; WebView cache mode `LOAD_CACHE_ELSE_NETWORK` |
 | `block_images` | false | Data saver: blocks images and reloads |
-| `auto_crawl` | true | Start a crawl after the dashboard loads |
+| `auto_crawl` | false | Start a crawl after the dashboard loads |
 | `wifi_only` | true | Gates the automatic crawl and the service default |
 | `cache_limit_mb` | 500 | Offline store limit |
 | `cache_<type>` (16 keys) | all true except `cache_finished`, `cache_video` | What the crawler stores |
@@ -254,13 +254,13 @@ Everything lives in `SharedPreferences("settings")`.
 | `menu_hidden`, `menu_x`, `menu_y` | false, near bottom-right | Floating menu button state |
 | `last_user_id` | "" | Account-switch detection on the dashboard |
 
-Menu entries (`onCreateOptionsMenu`), with ids: Refresh (1), Cache site (7), Stop caching (8, visible only while running), Cache-first mode (3, checkable), Data saver (4), Auto-crawl (10), Wi-Fi Cache only (14), What to cache submenu (12) with 16 checkable items (20-35), Cache limit (16), Clear cache (5), Hide menu button (11), Debug log (15).
+Menu entries (`onCreateOptionsMenu`), with ids: Refresh (1), Cache site (7), Stop caching (8, visible only while running), Cache-first mode (3, checkable), Data saver (4), Auto-crawl (10), Wi-Fi Cache only (14), What to cache submenu (12) with 16 checkable items (20-35), Cache limit (16), Clear cache (5), Hide menu button (11), Debug log (15). `showOptionsMenu` shows them in a `PopupMenu` anchored to the floating button (its `Menu` is filled through `onCreateOptionsMenu`/`onPrepareOptionsMenu` and clicks go to `onOptionsItemSelected`); the framework options panel is not used because it is not recreated after the first dismissal on this action-bar-less activity.
 
-- "What to cache" items show the stored size per category (e.g. `Video (312.4 MB)`), computed in `onPrepareOptionsMenu`.
+- "What to cache" items show the stored size per category (e.g. `Video (312.4 MB)`). The popup opens immediately; the per-category scan runs on a `cache-usage` thread and updates the titles when it finishes. Sizes render as `KB`/`MB`, and a zero size formats as `0 KB`.
 - Unchecking an item prunes the crawl queue and, if that category has stored bytes, offers to delete them now.
 - "Cache limit" opens a SeekBar dialog: 100 MB to 8 GB in 100 MB steps (`max = 79`, value `100 + progress * 100`).
 - "Clear cache" clears the WebView cache and the offline store.
-- "Debug log" shows the ring buffer plus store/crawler/settings state, a "Debug logging" checkbox, Share, and Save to `getExternalFilesDir(null)/debug-log.txt`.
+- "Debug log" shows the ring buffer plus store/crawler/settings state, a "Debug logging" checkbox (unchecking it persists `debug_log` and clears the buffer), Share, and Save to `getExternalFilesDir(null)/debug-log.txt`.
 
 ## 8. Concurrency, limits and performance
 
@@ -290,13 +290,13 @@ Numbers worth remembering (all from code):
 
 Memory handling: markup/CSS is the only payload buffered in the heap (bounded); everything else streams to disk. `onTrimMemory` frees WebView memory and pauses the crawl, and WebView timers pause while the activity is in the background.
 
-Main-thread cost to watch: `onPrepareOptionsMenu` calls `offlineStore.visitEntries`, and unchecking a category calls `storedBytes`; both iterate every entry and run `URI.create` per entry on the UI thread (the snapshot itself is taken under the store lock). That is fine for thousands of entries and can jank for very large indexes.
+Main-thread cost to watch: none of the per-category scans run on the UI thread anymore - the menu scan is on `cache-usage`, the uncheck scan on `cache-size` and the delete on `cache-delete`; the UI thread only applies titles and shows dialogs. `visitEntries` still iterates every entry and runs `URI.create` per entry on those worker threads (the snapshot itself is taken under the store lock), which is fine for thousands of entries and can take a moment for very large indexes.
 
 ## 9. Build, test and CI
 
 - Build/install commands are in `android/PLATFORM_GUIDE.md` (`.\gradlew assembleDebug` / `assembleRelease` from `android/`, JDK 17+ and an Android SDK configured in the git-ignored `local.properties`). The Gradle 8.9 wrapper (`gradlew`) is checked in.
 - Release builds enable R8 minification and resource shrinking, and are intentionally signed with the debug key (personal-use APK). `proguard-rules.pro` keeps `ph.sti.elmscache.**` and `com.github.luben.zstd.**`.
-- There are no app unit or instrumentation tests. `android/tools/storecheck` is the test for `OfflineStore`: `run.ps1` compiles the real `OfflineStore.java` plus `OfflineStoreCheck.java` against small Android stubs with `javac`, then runs it on the desktop JVM with the repo dictionary (`-Delms.assets.dir=<repo>/assets`) and the full zstd-jni jar (staged by `gradlew :app:copyStoreCheckRuntime` into `app/build/storecheck-libs` when missing). It checks zstd round trips and reload, legacy gzip entries, content dedupe, raw binary storage, old 6-column index lines, streamed text/binary payloads and oversized-stream rejection, shared-file eviction and removal, and concurrent writers plus a reader. It needs PowerShell and a JDK and is not part of the Gradle build.
+- There are no app unit or instrumentation tests. `android/tools/storecheck` holds the desktop-JVM checks: `run.ps1` compiles the real `OfflineStore.java` plus `OfflineStoreCheck.java` against small Android stubs with `javac`, then runs it on the desktop JVM with the repo dictionary (`-Delms.assets.dir=<repo>/assets`) and the full zstd-jni jar (staged by `gradlew :app:copyStoreCheckRuntime` into `app/build/storecheck-libs` when missing). It checks zstd round trips and reload, legacy code-1 entries (gzip, zlib and raw deflate), content dedupe, raw binary storage, old 6-column index lines, CRLF index lines, a cache limit applied before the first read, streamed text/binary payloads and oversized-stream rejection, shared-file eviction and removal, and concurrent writers plus a reader. The same script then compiles the real `DebugLog.java` against the tiny `android.util.Log` stub and runs `DebugLogCheck`: disabling clears the buffer, writes stay out while disabled, re-enabling starts empty, and 305 writes keep only the newest 300 lines. It needs PowerShell and a JDK and is not part of the Gradle build.
 - CI: `.github/workflows/build-release.yml` runs an Android job on `ubuntu-latest` with Temurin JDK 21 and the Gradle action, executes `./gradlew assembleDebug assembleRelease` in `android/`, uploads `android/app/build/outputs/apk/**/*.apk`, and the release job publishes them as `STIeLMS-<tag>-android-universal.apk` / `-android-universal-debug.apk`. The APK is universal because the zstd-jni AAR bundles `armeabi-v7a`, `arm64-v8a`, `x86` and `x86_64` native libraries (there is no RISC-V build); the job verifies those four ABIs and runs the storecheck with PowerShell 7.
 - Manual testing uses the account in the repo-root `.env` (git-ignored); credentials are never compiled into the app.
 
@@ -306,7 +306,7 @@ Main-thread cost to watch: `onPrepareOptionsMenu` calls `offlineStore.visitEntri
 2. Tune crawler behavior - constants at the top of `SiteCrawler`: `DELAY_NORMAL_MS`, `DELAY_WEAK_MS`, `MAX_PAGES_*`, `MAX_SEEN_*`, `PAUSE_POLL_MS`, `MEMORY_PAUSE_TIMEOUT_MS`, `MIN_BATTERY`, `LARGE_FILE_BYTES`, `MARKUP_MAX_BYTES`, `MAX_REDIRECTS`; worker count is in `run()`.
 3. Change the default cache limit or slider range - `OfflineStore.DEFAULT_LIMIT_BYTES`, the `cache_limit_mb` default reads (the `OfflineStore` constructor and the `MainActivity` debug dialog) and `showCacheLimitDialog()` (the SeekBar max and the `100 + progress * 100` formula must match).
 4. Change what stays inside the app - `MainActivity.INTERNAL_HOST_SUFFIXES` (navigation), `MainActivity.ELMS_HOST_SUFFIXES` (theme/JS bridge), `SiteCrawler.allowedUrl` (crawl scope) and `SiteCrawler.isStiHost` (cookie scope).
-5. Upgrade zstd-jni - keep `implementation(...@aar)` and `storeCheckRuntime(...)` on the same version in `app/build.gradle.kts`; the comment there records the compileSdk 35 compatibility constraint.
+5. Upgrade zstd-jni - bump the single `zstdJniVersion` val in `app/build.gradle.kts`; it feeds both the app's `implementation(...@aar)` and the store check's `storeCheckRuntime(...)`. The comment there records the compileSdk 35 compatibility constraint.
 6. Update the compression dictionary - replace `assets/elms-dict.zstd` at the repo root (it is staged automatically). Because the index does not record which dictionary compressed an entry, old zstd entries become undecodable (see section 11); clearing the cache after the swap avoids that.
 7. Change the index format - extend `indexLine`/`load` with optional trailing columns like `keepClass` and `encoding` (old caches must keep loading) and add a case to `OfflineStoreCheck`.
 8. Debug a device issue - enable "Debug log", read logcat tag `STIeLMS`, or Save the log to `debug-log.txt`; redact URLs/titles before sharing.
@@ -317,7 +317,7 @@ Main-thread cost to watch: `onPrepareOptionsMenu` calls `offlineStore.visitEntri
 - The release APK is signed with the debug key (intentional for personal use); it is not a Play-store-ready build.
 - Two caches coexist: the WebView HTTP cache and `OfflineStore`. Cache-first affects both (WebView cache mode plus request interception), and "Clear cache" clears both.
 - Only `GET` `http`/`https` requests are served from the store; POSTs always hit the network.
-- Stored sizes are post-compression bytes, and the limit applies to those.
+- The limit is enforced on stored (post-compression) payload bytes; the index's size column records the plain size.
 - TTL is an eviction preference, not a cleanup job: nothing is deleted just because it is 30 days old.
 - A manual "Cache site" start ignores "Wi-Fi Cache only"; only the automatic crawl is gated.
 - The Wi-Fi check is transport-based: a phone hotspot counts as Wi-Fi, and metered Wi-Fi is not distinguished.
@@ -327,6 +327,6 @@ Main-thread cost to watch: `onPrepareOptionsMenu` calls `offlineStore.visitEntri
 - API 21 discipline: no `java.nio.file`, `Collections.sort` instead of `List#sort`, plain `Map` get/put instead of `Map#merge`. Keep that style in new code (the code comments call this out).
 - `MainActivity.isOnline()` uses the deprecated `NetworkInfo.isConnected()`, while the crawler uses `NET_CAPABILITY_INTERNET` on API 23+: a captive portal can look online to the WebView fallback logic.
 - `CrawlService` builds its own user agent (`WebSettings.getDefaultUserAgent`) instead of reusing the activity's; both strip `; wv`, but they are independent code paths.
-- `DebugLog` keeps only 300 lines, is off by default, and logs URLs and titles verbatim - treat saved logs as sensitive.
+- `DebugLog` keeps only 300 lines, is off by default, logs URLs and titles verbatim, and is cleared when logging is turned off - treat saved logs as sensitive.
 - `allowBackup="false"` means the offline cache and preferences are not part of Android Auto Backup.
 - TODOs left in the code: dataSync foreground service time limit (F-37), no wake lock so a crawl can stall in deep sleep (F-38), page limit counts stored pages only (F-39), UTF-8 assumed for extracted markup instead of the Content-Type charset (F-26), `HttpURLConnection` hides some raw headers (F-15), GET side effects only guarded by a deny-list (F-17), FNV-1a seen-set collisions (F-33), completed-course regex heuristic (F-42).

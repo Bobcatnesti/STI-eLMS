@@ -355,7 +355,8 @@ struct CacheLimitView: View {
     }
 
     private func formatMb(_ mb: Int) -> String {
-        mb >= 1000 ? String(format: "%.1f GB", Double(mb) / 1000.0) : "\(mb) MB"
+        // 1024-based like Settings.formatSize: the store treats a "MB" as MiB.
+        mb >= 1024 ? String(format: "%.1f GB", Double(mb) / 1024.0) : "\(mb) MB"
     }
 }
 

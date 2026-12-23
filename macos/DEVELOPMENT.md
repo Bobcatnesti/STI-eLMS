@@ -49,7 +49,7 @@ Files under `macos/STIeLMSCache/`:
 | `OfflineStore.swift` | TSV index + content-addressed payload store | Yes |
 | `Settings.swift` | `Settings`, `CacheItem`, `AppModel` | Yes |
 | `NetworkMonitor.swift` | `NWPathMonitor` singleton | Yes |
-| `DebugLog.swift` | 300-line in-memory log ring buffer | Yes |
+| `DebugLog.swift` | 300-line in-memory log ring buffer (cleared when disabled) | Yes |
 
 **Duplication rule:** the five shared Swift files are kept byte-for-byte
 identical between `ios/` and `macos/`. Every fix to them must be applied to
@@ -121,13 +121,15 @@ and immediately loads `https://elms.sti.edu/`.
 - **`SiteCrawler`** (`SiteCrawler.swift`, shared) - workers, priority queues,
   fetch logic, completed-course learning and `Set-Cookie` parsing.
 - **`CookieJar`** (`SiteCrawler.swift`, shared) - thread-safe cookie store
-  with RFC 6265 domain/path/secure matching.
+  with RFC 6265 domain/path/secure matching (`pathMatches` is shared with the
+  web view's cookie-header builder).
 - **`OfflineStore`** (`OfflineStore.swift`, shared) - disk store and index.
 - **`NetworkMonitor`** (`NetworkMonitor.swift`, shared) - `NWPathMonitor`
   singleton exposing both main-thread `@Published` flags and a lock-protected
   snapshot for crawler workers.
 - **`DebugLog`** (`DebugLog.swift`, shared) - 300-line ring buffer with
-  `d`/`w`/`e` levels, and `report()` which appends state and settings.
+  `d`/`w` levels, and `report()` which appends state and settings. Setting
+  `enabled` to false clears the buffer under its lock.
 - **`DebugLogView`** (`DebugLogView.swift`) - monospaced log sheet; Share is an
   `NSButton` wired to `NSSharingServicePicker` (because `ShareLink` needs
   macOS 13), Save uses `NSSavePanel` with `debug-log.txt`.
@@ -178,7 +180,9 @@ and immediately loads `https://elms.sti.edu/`.
   for web URLs, "Open in App". Only `http`, `https`, `mailto`, `tel` and `sms`
   are ever handed to the system; other schemes are ignored with a debug log
   line. A one-shot `InAppNavigation` allowance lets the user's "Open in App"
-  choice past the external check.
+  choice past the external check. Only pages the web view actually loads are
+  remembered as the reload/offline-retry target: an external link handed to
+  the system opener is never recorded.
 - **Downloads:** a navigation flagged `shouldPerformDownload`, or a main-frame
   response whose MIME type the web view cannot show, becomes a `WKDownload`.
   Destinations go to the user's Downloads folder and never overwrite:
@@ -187,12 +191,14 @@ and immediately loads `https://elms.sti.edu/`.
   a sticky "Downloading ..." message and a 4-second finished/failed message.
 - **`target="_blank"`:** `WKUIDelegate.createWebViewWith` loads the original
   request (not just its URL: a form popup may be a POST whose body would
-  otherwise be dropped) in the same web view and returns nil, keeping one
-  cookie jar.
+  otherwise be dropped) in the same web view with the configured cache policy
+  (`request(for:)`) and returns nil, keeping one cookie jar.
 - **Theme chrome:** a MutationObserver (150 ms debounce) recomputes the page
-  background luminance and posts only on change; `didFinish` re-runs the same
-  probe as a fallback. The window's `NSAppearance` switches between `darkAqua`
-  and `aqua`, and the injected CSS themes the scrollbars.
+  background luminance - each ancestor background composited over the next,
+  alpha included, from the white page canvas - and posts only on change;
+  `didFinish` re-runs the same probe as a fallback. The window's `NSAppearance`
+  switches between `darkAqua` and `aqua`, and the injected CSS themes the
+  scrollbars.
 - **Data saver:** blocks images through a compiled `WKContentRuleList`
   (`data-saver-images`, trigger `.*`, resource type `image`). It is compiled
   once per process, added/removed from the user content controller, and the
@@ -261,6 +267,9 @@ Inside `SiteCrawler`:
   worker; each URL is retried at most 3 times, then dropped with a log line.
   Paused (Wi-Fi-only or offline) and rate-limited URLs are requeued rather
   than lost to the dedupe set.
+- **Stopping:** `stop()` clears `running`, cancels the in-flight `URLSession`
+  tasks (so a stopped crawl does not wait out the 60 s fetch timeout) and
+  broadcasts the queue condition; `finish()` still reports once.
 - **Politeness:** each worker sleeps 0.75 s (1.5 s low-memory) after processing
   an item, and sleeps 5 s while paused.
 - **Content filters:** MIME type plus the 16 "What to cache" toggles; bodies
@@ -308,12 +317,17 @@ temporary directory), with `index.tsv` inside it.
 - **Index format** (shared with the Android, Windows and Linux apps):
   `url \t file \t mime \t time \t size \t keepClass [\t encoding]`.
   Lines with only five columns are old and mean raw bytes; the sixth column is
-  the eviction priority; the optional seventh is the encoding.
-- **Encodings:** 0 = raw, 1 = compressed at rest (zlib through Apple's
-  Compression framework - what this app writes for textual MIME types when it
-  shrinks the payload), 2 = zstd + eLMS dictionary (written by the Linux,
-  Android and Windows apps, **not readable here**: Apple's Compression
-  framework exposes no dictionary API; `read` returns nil for code 2).
+  the eviction priority; the optional seventh is the encoding. `size` is the
+  plain (uncompressed) byte count, and a trailing `\r` from a CRLF index is
+  stripped. The index is decoded lossily: invalid UTF-8 is replaced and a
+  malformed line is skipped, so a crash-truncated line cannot discard every
+  entry.
+- **Encodings:** 0 = raw, 1 = legacy compressed (this app writes zlib through
+  Apple's Compression framework for textual MIME types when it shrinks the
+  payload; the reader also accepts gzip from other writers), 2 = zstd + eLMS
+  dictionary (written by the Linux, Android and Windows apps, **not readable
+  here**: Apple's Compression framework exposes no dictionary API; `read`
+  returns nil for code 2).
 - **Payload files** are named by the SHA1 of the stored bytes (validated as 40
   hex characters before any path is used). Identical content is stored once
   and shared; `fileRefs` counts references and only the last reference deletes
@@ -332,8 +346,8 @@ temporary directory), with `index.tsv` inside it.
   eviction, append and compaction happen under the lock. A payload removed by
   a concurrent eviction between those steps is rewritten.
 - **Reads:** only the index lookup is locked; reading and decompressing a
-  payload is not. `fileURL(for:)` returns a file only for encoding 0 -
-  compressed entries must go through `read` or `previewFileURL`.
+  payload is not. `has` checks the payload file after the lookup, and callers
+  otherwise use `read`, `previewFileURL` or `mimeOf`.
 - **Previews:** `previewFileURL` writes to
   `temporaryDirectory/STIeLMSCache-preview`, serialized on
   `STIeLMSCache.preview`, replacing the previous preview of the same URL and
@@ -354,7 +368,7 @@ Preferences are `UserDefaults` keys shared with the other platforms
 | `cache_first` | false | Prefer WebKit's HTTP cache |
 | `block_images` | false | "Data saver" |
 | `wifi_only` | true | Crawl only on Wi-Fi/Ethernet |
-| `auto_crawl` | true | Crawl when the dashboard opens |
+| `auto_crawl` | false | Crawl when the dashboard opens |
 | `cache_limit_mb` | 500 | Store limit |
 | `debug_log` | false | In-app debug log |
 | `last_user_id` | "" | Last eLMS account id seen |
@@ -363,14 +377,14 @@ Preferences are `UserDefaults` keys shared with the other platforms
 The floating `CacheMenu` (top right, `slider.horizontal.3` in a circle)
 contains: Cache site; Stop caching (disabled unless a crawl runs); toggles for
 Cache-first, Data saver, Wi-Fi Cache only and Auto-crawl dashboard; a "What to
-cache" submenu with the 16 toggles and their stored sizes; Cache limit...;
+cache" submenu with the 16 toggles and their cached sizes; Cache limit...;
 Clear cache; Debug logging; Debug log....
 
 Unchecking a "What to cache" entry prompts a destructive confirmation when
 that category has stored data, and deletes it off the main thread
 (`removeMatching`), reporting "Freed X". The cache-limit sheet is a slider from
 100 to 8000 MB in steps of 100, 420 points wide, with the value shown in GB
-above 1024 MB (1024-based, like the store's MiB accounting); OK calls
+from 1024 MB (1024-based, like the store's MiB accounting); OK calls
 `AppModel.setCacheLimit`, which evicts on a utility queue.
 
 The debug log sheet is at least 560x420 points, monospaced and selectable.
@@ -415,7 +429,7 @@ Windows.
 
 There is no test target in `project.yml`. Verification is manual - the
 "Not verified here" checklist in `macos/PLATFORM_GUIDE.md` (login persistence, crawl
-growth, cache-first / data saver / Wi-Fi-only, Back/Forward/Home, offline
+growth, cache-first / data saver / Wi-Fi-only, Back/Forward/Home/Refresh, offline
 fallback, limit eviction, Clear cache, debug Share/Save) is the current test
 plan. CI compiles the unsigned universal app on a macOS runner, but no one has
 run it from this project on a Mac; `project.yml` carries a TODO noting API
@@ -464,7 +478,7 @@ Open the first time. CI does not run any tests.
   documented default is in `Settings.cacheLimitMb`.
 - **Bump the version:** `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in
   `project.yml`; `Info.plist` reads both from build settings.
-- **Add diagnostics:** call `DebugLog.d/w/e` (autoclosured, so disabled
+- **Add diagnostics:** call `DebugLog.d/w` (autoclosured, so disabled
   logging costs almost nothing); `report()` automatically includes store and
   settings state.
 - **Add a platform capability:** put it in the macOS-specific files

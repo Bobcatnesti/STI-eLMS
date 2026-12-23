@@ -34,7 +34,7 @@ Makefile facts:
 | `linux/src/offline_store.{c,h}` | Thread-safe disk store: TSV index plus content-addressed payload files |
 | `linux/src/site_crawler.{c,h}` | Priority-queue crawler with worker threads |
 | `linux/src/settings.{c,h}` | Small locked key=value preference store |
-| `linux/src/debug_log.{c,h}` | 300-line in-app log, mirrored to stderr when enabled |
+| `linux/src/debug_log.{c,h}` | 300-line in-app log, mirrored to stderr when enabled; disabling clears it |
 | `linux/data/` | `.desktop` entry and icon installed by `make install` |
 | `linux/tests/` | `store_stress.c`, `store_threads.c`, `run_stress.sh`, `gui_smoke.sh` |
 | `packaging/linux/` | `build-deb.sh` (.deb) and `ph.sti.elmscache.yml` (Flatpak) |
@@ -69,7 +69,7 @@ Makefile facts:
 
 **Settings (settings.c)** is process-global: `GMutex settings_lock`, `GHashTable *settings_values`, `gchar *settings_path`. `settings_init` is idempotent via a function-static flag.
 
-**Debug log (debug_log.c)**: `GMutex debug_lock`, `GQueue *debug_lines`, atomic `debug_enabled`; `DEBUG_LOG_MAX_LINES` is 300.
+**Debug log (debug_log.c)**: `GMutex debug_lock`, `GQueue *debug_lines`, atomic `debug_enabled`; `DEBUG_LOG_MAX_LINES` is 300. `debug_log_set_enabled` clears the queue only on the enabled -> disabled transition (enabling never clears).
 
 ## 5. Data flow
 
@@ -129,11 +129,11 @@ Makefile facts:
 `offline_store.h` documents the format; the implementation is `offline_store.c`.
 
 - Files: `<data>/offline-cache/index.tsv` plus payload files named by the SHA1 of the stored bytes (content-addressed, so identical content is stored once and shared).
-- Index line: `url \t file \t mime \t time \t size \t keepClass [\t encoding]`. `time` is epoch milliseconds; `size` is the plain payload size and also the decompression bound. Encoding: 0 raw, 1 legacy gzip, 2 zstd with the eLMS dictionary; a missing column means 0. Last line per URL wins; an empty file field is a tombstone.
-- Lazy loading: `offline_store_new` only sets fields and loads the dictionary. The first operation runs `ensure_loaded_locked`: parse the index, skip malformed lines, track `total_size`, count file references only after the whole parse, validate each final entry's file (exists; gzip/zstd magic when compressed; exact size when raw), drop invalid entries, compact, then sweep unreferenced files (temp files younger than one hour are kept).
+- Index line: `url \t file \t mime \t time \t size \t keepClass [\t encoding]`. `time` is epoch milliseconds; `size` is the plain payload size and also the decompression bound. Encoding: 0 raw, 1 legacy compressed (gzip, zlib or raw deflate), 2 zstd with the eLMS dictionary; a missing column means 0. A trailing `\r` from a CRLF index is stripped. Last line per URL wins; an empty file field is a tombstone.
+- Lazy loading: `offline_store_new` only sets fields and loads the dictionary. The first operation runs `ensure_loaded_locked`: parse the index, skip malformed lines, track `total_size`, count file references only after the whole parse, validate each final entry's file (exists; for code 1 a non-empty file, since raw deflate has no magic; zstd magic for code 2; exact file size when raw), drop invalid entries, compact, then sweep unreferenced files (temp files younger than one hour are kept).
 - Content-addressing and references: `file_refs` counts URLs per payload file; `file_unref_locked` unlinks a file only when its last reference goes away.
 - Put: a plain payload larger than the whole limit is rejected. The payload write happens outside the lock (`puts_in_flight` guards the directory sweep). Textual MIME types are compressed: zstd with the dictionary at level 19 when it makes the payload smaller, otherwise gzip when zstd failed and gzip is smaller, otherwise raw. The file is written to a temp name and renamed under the lock, an index line is appended, eviction runs, and the index is compacted every 256 appends. The return value says whether the entry survived its own eviction pass.
-- Read: the fd is opened and encoding/size copied under the lock; reading and decompression happen outside it. The open fd keeps the content alive even if the name is unlinked meanwhile, because payload files are never modified in place. gzip output is bounded by the index size; zstd additionally requires the frame content size to equal it. The caller owns the returned `GBytes`.
+- Read: the fd is opened and encoding/size copied under the lock; reading and decompression happen outside it. The open fd keeps the content alive even if the name is unlinked meanwhile, because payload files are never modified in place. Code-1 output is bounded by the index size; zstd additionally requires the frame content size to equal it. A code-1 payload is sniffed for gzip/zlib headers and retried as headerless raw deflate when the wrapped attempt fails (raw deflate has no magic and can look like a wrapper). The caller owns the returned `GBytes`.
 - Eviction order: entries past the 30-day TTL (`OFFLINE_STORE_TTL_MS`) first regardless of class, then lowest keep class, then oldest time, then URL. Nothing is deleted on a timer - TTL only reorders. A fast path scans for one victim (up to 4 evictions); bulk cases sort the whole index once. Each eviction appends a tombstone so a reload cannot resurrect an entry whose payload is still shared.
 - Keep classes come from crawler categories: enrolled 7, messages 6, notifications 5, todo 4, calendar 3, files 2, other 1, finished 0. Account demotion sets -1.
 - Limit: `offline_store_new` uses 500 MB when the limit is <= 0; `offline_store_set_limit` clamps <= 0 to 1 byte and evicts/compacts immediately.
@@ -147,11 +147,11 @@ Makefile facts:
 `settings.conf` (in the data directory) is `key=value` per line, parsed once at init by splitting on `=` and stripping whitespace; duplicate keys end up as the last value.
 
 - `settings_get_bool` treats only the literal `true` as true, and returns the fallback when the key is missing.
-- `settings_get_int` parses strictly with `g_ascii_strtoll` (fallback on trailing garbage).
+- `settings_get_int` parses strictly with `g_ascii_strtoll` (fallback on trailing garbage) and clamps the result into the `gint` range, so a hand-edited huge value cannot wrap negative.
 - `settings_get_string` returns a newly allocated copy, because a value can be replaced from another thread.
 - Every setter rewrites the whole file (`settings_save_locked`) while holding `settings_lock`.
 
-Known keys and defaults: `cache_first` (false), `block_images` (false), `auto_crawl` (true), `wifi_only` (true), `debug_log` (false), `cache_limit_mb` (500), `last_user_id` (""), plus the sixteen cache toggles `cache_enrolled`, `cache_finished`, `cache_messages`, `cache_notifications`, `cache_todo`, `cache_calendar`, `cache_files`, `cache_other_pages`, `cache_images`, `cache_styles`, `cache_scripts`, `cache_docs`, `cache_pdf`, `cache_video`, `cache_audio`, `cache_large_files`. All default on except `cache_finished` and `cache_video` (`site_crawler_default_for`).
+Known keys and defaults: `cache_first` (false), `block_images` (false), `auto_crawl` (false), `wifi_only` (true), `debug_log` (false), `cache_limit_mb` (500), `last_user_id` (""), plus the sixteen cache toggles `cache_enrolled`, `cache_finished`, `cache_messages`, `cache_notifications`, `cache_todo`, `cache_calendar`, `cache_files`, `cache_other_pages`, `cache_images`, `cache_styles`, `cache_scripts`, `cache_docs`, `cache_pdf`, `cache_video`, `cache_audio`, `cache_large_files`. All default on except `cache_finished` and `cache_video` (`site_crawler_default_for`).
 
 Menu (built in `build_menu`, rebuilt with the window; `sync_menu_checks` runs on every `show` and refreshes checks and labels):
 
@@ -167,7 +167,7 @@ Menu (built in `build_menu`, rebuilt with the window; `sync_menu_checks` runs on
 | What to cache | `on_menu_cache_item` per type | Persists the toggle, prunes the queue; unchecking a non-empty type offers Delete/Keep |
 | Cache limit... | `on_menu_cache_limit` | Dialog 100-8000 MB (step 100), calls `offline_store_set_limit` |
 | Clear cache | `on_menu_clear_cache` | Clears the store on a worker, clears WebKit caches, reloads |
-| Debug logging | `on_menu_debug_logging` | Persists `debug_log`, enables/disables the log |
+| Debug logging | `on_menu_debug_logging` | Persists `debug_log`, enables/disables the log; disabling clears the buffer |
 | Debug log... | `on_menu_debug_log` | Shows the 300-line dump plus state/settings; can save to a file |
 
 `syncing_menu` suppresses callbacks while checks are set programmatically. Per-type labels are suffixed with current usage ("Video (312.4 MB)") by walking the index. Deleting a cached type runs `delete_matching_worker` on a `cache-delete` thread with its own store reference; clearing runs `clear_store_worker` on a `cache-clear` thread, also with its own reference, and reports through idles.
@@ -229,7 +229,7 @@ Dependency installation and the basic commands are in `linux/PLATFORM_GUIDE.md`.
 
 Tests:
 
-- `tests/store_stress.c` is a model-checked stress test of the store: put/update/evict/reload/clear plus remove-matching, entry visits, TTL ordering, legacy 6-column and gzip indexes, compression/dedupe, tombstones after eviction, demotion, and index compaction. It is not part of the default build.
+- `tests/store_stress.c` is a model-checked stress test of the store: put/update/evict/reload/clear plus remove-matching, entry visits, TTL ordering, legacy 6-column, code-1 (gzip/zlib/raw deflate) and CRLF indexes, compression/dedupe, tombstones after eviction, demotion, and index compaction. It is not part of the default build.
 - `tests/store_threads.c` runs concurrent put/read/has/set_limit/clear on private URLs plus a few shared ones, with a barrier periodically cross-checking count, bytes, content and MIME against per-thread models.
 - `tests/run_stress.sh <binary> <first> <last> <ops> <rounds> <log>` runs one seed per invocation and exits non-zero if any seed failed.
 - `tests/gui_smoke.sh` needs `xvfb-run`, `dbus-run-session`, `xwininfo`, `pgrep`/`pkill`, `ps`, `setsid` (util-linux) and `timeout` (coreutils), plus a built `./sti-elms`. It uses a private HOME and Xvfb display, runs the app for 10 s in its own session, expects the timeout wrapper to report 124 (app survived), asserts "STI eLMS" is in the window tree, prints stderr, and kills only leftovers belonging to the app's own session.
@@ -250,7 +250,7 @@ CI: `.github/workflows/build-release.yml` has a `linux` matrix on `ubuntu-latest
 7. **Update the compression dictionary**: replace `assets/elms-dict.zstd`; the Makefile picks it up via `realpath`, packaging installs it, and `STI_ELMS_DICT` overrides it at runtime.
 8. **Menu/UI change**: `build_menu` + `sync_menu_checks` + the callback, keeping the `syncing_menu` guard.
 9. **Theme change**: `PAGE_THEME_SCRIPT` (page side, including scrollbars) and `apply_chrome_theme` (GTK side).
-10. **Debugging**: enable Debug logging - lines go to stderr and into the 300-line buffer shown by Debug log... Add `debug_log_d/w/e` calls; when disabled they return before formatting.
+10. **Debugging**: enable Debug logging - lines go to stderr and into the 300-line buffer shown by Debug log... (turning it off clears the buffer). Add `debug_log_d/w/e` calls; when disabled they return before formatting.
 11. **Sanitizer run**: build `store_stress`/`store_threads` with `-fsanitize=address,undefined` and run a few seeds.
 12. **Version/packaging bump**: pass the version to `build-deb.sh`; adjust the Flatpak runtime in the manifest if required.
 
@@ -266,7 +266,7 @@ CI: `.github/workflows/build-release.yml` has a `linux` matrix on `ubuntu-latest
 - TTL is not a timer: 30-day-old entries stay on disk until space is needed.
 - `offline_store_put` returning FALSE can mean "rejected" or "stored but immediately evicted"; the crawler only counts TRUE.
 - Menu usage labels walk the whole index under the store lock each time the menu opens; a huge cache makes that visible.
-- Code-2 (zstd) entries are only readable while the dictionary is present; legacy gzip entries stay readable either way. The dictionary is fixed at store creation.
+- Code-2 (zstd) entries are only readable while the dictionary is present; legacy code-1 entries stay readable either way. The dictionary is fixed at store creation.
 - With a dictionary loaded, gzip is never tried when zstd succeeds but does not shrink the payload - the payload is stored raw instead.
 - Settings are global and `settings_init` only ever initializes once; every setter rewrites the whole file.
 - `AppState app` is a single global: one window per process, and a second activation only presents it.

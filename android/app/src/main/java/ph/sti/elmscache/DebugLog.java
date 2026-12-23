@@ -28,6 +28,10 @@ final class DebugLog {
 
     static void setEnabled(boolean value) {
         enabled = value;
+        if (!value) {
+            // Off means off: drop what was collected so the dialog is empty.
+            clear();
+        }
     }
 
     static boolean isEnabled() {
@@ -51,10 +55,19 @@ final class DebugLog {
     }
 
     private static synchronized void append(String level, String message) {
+        if (!enabled) {
+            // setEnabled(false) may have cleared the buffer after the caller's
+            // check: do not repopulate it from an in-flight write.
+            return;
+        }
         LINES.addLast(TIME.format(new Date()) + " " + level + " " + message);
         while (LINES.size() > MAX_LINES) {
             LINES.removeFirst();
         }
+    }
+
+    private static synchronized void clear() {
+        LINES.clear();
     }
 
     static synchronized String dump() {

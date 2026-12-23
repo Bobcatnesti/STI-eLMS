@@ -202,6 +202,9 @@ final class SiteCrawler {
     /// Shared 429/503 backoff: every worker waits until this date before its
     /// next fetch instead of only the worker that was rate limited.
     private var backoffUntil = Date.distantPast
+    /// URLSession tasks currently fetching, so stop() can cancel them instead
+    /// of waiting out the 60 s fetch timeout. Guarded by `condition`.
+    private var activeTasks: Set<URLSessionDataTask> = []
 
     init(store: OfflineStore, startUrl: String, userAgent: String,
          cookieProvider: @escaping (String) -> String?, wifiRequired: @escaping () -> Bool) {
@@ -232,8 +235,17 @@ final class SiteCrawler {
     func stop() {
         condition.lock()
         running = false
+        // Cancel in-flight fetches: a stopped crawl must not keep downloading
+        // until the 60 s fetch timeout. Each cancelled task's completion
+        // signals its waiting worker, which then exits through the normal
+        // path, so finish() (and onFinished) still runs exactly once.
+        let tasks = activeTasks
+        activeTasks.removeAll()
         condition.broadcast()
         condition.unlock()
+        for task in tasks {
+            task.cancel()
+        }
     }
 
     func start() {
@@ -554,7 +566,26 @@ final class SiteCrawler {
             box.error = error
             semaphore.signal()
         }
+        // Register and resume under the lock: stop() either sees this task
+        // and cancels it, or runs first and the fetch never starts. Resuming
+        // only after registering guarantees a cancelled task was already
+        // started, so its completion handler still signals the semaphore.
+        condition.lock()
+        guard running else {
+            condition.unlock()
+            // Never resume an abandoned task: cancel it so the session does
+            // not retain a suspended task until it is invalidated.
+            task.cancel()
+            return result
+        }
+        activeTasks.insert(task)
         task.resume()
+        condition.unlock()
+        defer {
+            condition.lock()
+            activeTasks.remove(task)
+            condition.unlock()
+        }
         if semaphore.wait(timeout: .now() + 60) == .timedOut {
             task.cancel()
             DebugLog.w("fetch timeout \(url)")
@@ -562,7 +593,12 @@ final class SiteCrawler {
         }
 
         if let error = box.error {
-            DebugLog.w("fetch error \(url): \(error.localizedDescription)")
+            // stop() cancels in-flight tasks: the resulting cancellation is
+            // the expected outcome of a stopped crawl, not a fetch failure.
+            let nsError = error as NSError
+            if nsError.domain != NSURLErrorDomain || nsError.code != NSURLErrorCancelled {
+                DebugLog.w("fetch error \(url): \(error.localizedDescription)")
+            }
             return result
         }
         guard let http = box.response as? HTTPURLResponse else { return result }
@@ -762,18 +798,20 @@ final class SiteCrawler {
 
     /// Decodes the basic HTML entities found in href/src attributes.
     /// `&amp;` is replaced last so `&amp;quot;` decodes once, not twice.
+    /// Hoisted: the table was rebuilt for every extracted link.
+    private static let htmlEntities: [(String, String)] = [
+        ("&#38;", "&"), ("&#x26;", "&"),
+        ("&#34;", "\""), ("&#x22;", "\""),
+        ("&#39;", "'"), ("&#x27;", "'"),
+        ("&quot;", "\""), ("&apos;", "'"),
+        ("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", " "),
+        ("&amp;", "&")
+    ]
+
     private static func unescapeHTML(_ value: String) -> String {
         guard value.contains("&") else { return value }
         var text = value
-        let entities: [(String, String)] = [
-            ("&#38;", "&"), ("&#x26;", "&"),
-            ("&#34;", "\""), ("&#x22;", "\""),
-            ("&#39;", "'"), ("&#x27;", "'"),
-            ("&quot;", "\""), ("&apos;", "'"),
-            ("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", " "),
-            ("&amp;", "&")
-        ]
-        for (entity, replacement) in entities {
+        for (entity, replacement) in htmlEntities {
             text = text.replacingOccurrences(of: entity, with: replacement,
                                             options: .caseInsensitive)
         }
@@ -838,11 +876,6 @@ final class SiteCrawler {
         guard let hash = url.firstIndex(of: "#") else { return url }
         return String(url[..<hash])
     }
-
-    // MARK: - Connectivity
-
-    static var hasInternet: Bool { NetworkMonitor.shared.isOnlineNow }
-    static var hasWifiOrWired: Bool { NetworkMonitor.shared.isWifiOrWiredNow }
 }
 
 // MARK: - Cookie jar
@@ -943,8 +976,9 @@ final class CookieJar {
         }
     }
 
-    /// RFC 6265 path-match: prefix, at a "/" boundary.
-    private static func pathMatches(_ cookiePath: String, requestPath: String) -> Bool {
+    /// RFC 6265 path-match: prefix, at a "/" boundary. Shared with the web
+    /// view's cookie-header builder so the rule exists once.
+    static func pathMatches(_ cookiePath: String, requestPath: String) -> Bool {
         let path = cookiePath.isEmpty ? "/" : cookiePath
         return requestPath == path
             || (requestPath.hasPrefix(path)

@@ -42,7 +42,10 @@ enum Settings {
         if bytes >= 1024 * 1024 {
             return String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
         }
-        return "\(max(1, bytes / 1024)) KB"
+        if bytes >= 1024 {
+            return "\(bytes / 1024) KB"
+        }
+        return "\(max(0, bytes)) B"
     }
 
     /// Which "What to cache" entry a stored URL belongs to: the MIME type
@@ -112,8 +115,10 @@ enum Settings {
         set { setBool("wifi_only", newValue) }
     }
 
+    /// Auto-crawl starts off: a fresh install never crawls on its own, the
+    /// user turns it on from the menu. A stored choice always wins.
     static var autoCrawl: Bool {
-        get { bool("auto_crawl", true) }
+        get { bool("auto_crawl", false) }
         set { setBool("auto_crawl", newValue) }
     }
 

@@ -1,5 +1,7 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -14,22 +16,28 @@ internal sealed class OfflineEntry
     public string File = "";
     public string Mime = "";
     public long Time;
-    /// <summary>Stored (post-compression) bytes on disk.</summary>
+    /// <summary>Plain (uncompressed) byte count, as written to the index.</summary>
     public long Size;
+    /// <summary>Bytes the payload file occupies on disk; not written to the index.</summary>
+    public long StoredSize;
     public int KeepClass;
-    /// <summary>How the stored file is encoded: 0 raw, 1 gzip (legacy), 2 zstd+dictionary.</summary>
+    /// <summary>How the stored file is encoded: 0 raw, 1 legacy compressed, 2 zstd+dictionary.</summary>
     public int Encoding;
 }
 
 /// <summary>
 /// Disk store for crawled pages/assets plus a TSV index
-/// (url \t file \t mime \t time \t size \t keepClass - same format as Android).
+/// (url \t file \t mime \t time \t size \t keepClass [\t encoding] - the size
+/// column is the plain length; same format as Android).
 /// </summary>
 internal sealed class OfflineStore
 {
     /// <summary>Index encoding codes for stored payloads.</summary>
     public const int EncRaw = 0;
-    /// <summary>Legacy: gzip-compressed entries written before the zstd dictionary.</summary>
+    /// <summary>
+    /// Legacy compressed entries written before the zstd dictionary: the
+    /// payload may be gzip, zlib or raw deflate.
+    /// </summary>
     public const int EncGzip = 1;
     /// <summary>zstd-compressed with the shared eLMS dictionary.</summary>
     public const int EncZstd = 2;
@@ -118,6 +126,28 @@ internal sealed class OfflineStore
         return true;
     }
 
+    /// <summary>
+    /// Bytes a payload file occupies on disk, or 0 when it is missing.
+    /// The index's size column is the plain length, so disk accounting must
+    /// ask the file itself, not the entry. The caller resolved the path.
+    /// </summary>
+    private static long PayloadLength(string path)
+    {
+        try
+        {
+            return new FileInfo(path).Length;
+        }
+        catch (IOException)
+        {
+            // Missing or unreadable: counts as no stored bytes.
+            return 0;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return 0;
+        }
+    }
+
     private void EnsureLoaded()
     {
         if (_loaded)
@@ -144,10 +174,16 @@ internal sealed class OfflineStore
                     foreach (string line in File.ReadLines(_indexPath))
                     {
                         lines++;
-                        string[] parts = line.Split('\t');
+                        // Tolerate CRLF indexes: without this the \r stays
+                        // glued to the last field and hides the encoding.
+                        string text = line.Length > 0 && line[line.Length - 1] == '\r'
+                            ? line.Substring(0, line.Length - 1)
+                            : line;
+                        string[] parts = text.Split('\t');
                         // A corrupt or hostile index line must never point the
-                        // store at a file outside its own directory.
-                        if (parts.Length < 5 || !TryResolveFile(parts[1], out _))
+                        // store at a file outside its own directory. The path
+                        // is resolved once and reused for the disk accounting.
+                        if (parts.Length < 5 || !TryResolveFile(parts[1], out string payloadPath))
                         {
                             continue;
                         }
@@ -157,11 +193,18 @@ internal sealed class OfflineStore
                             {
                                 File = parts[1],
                                 Mime = parts[2],
-                                Time = long.Parse(parts[3]),
-                                Size = long.Parse(parts[4]),
-                                KeepClass = parts.Length > 5 ? int.Parse(parts[5]) : 0,
-                                // 7th column: 0 raw, 1 gzip (legacy), 2 zstd+dictionary.
-                                Encoding = ParseEncoding(parts.Length > 6 ? parts[6] : "0")
+                                // Invariant: the index format is shared with the
+                                // other platforms, independent of the locale.
+                                Time = long.Parse(parts[3], CultureInfo.InvariantCulture),
+                                Size = long.Parse(parts[4], CultureInfo.InvariantCulture),
+                                KeepClass = parts.Length > 5
+                                    ? int.Parse(parts[5], CultureInfo.InvariantCulture)
+                                    : 0,
+                                // 7th column: 0 raw, 1 legacy compressed, 2 zstd+dictionary.
+                                Encoding = ParseEncoding(parts.Length > 6 ? parts[6] : "0"),
+                                // Disk accounting tracks the payload file, never
+                                // the index's plain size.
+                                StoredSize = PayloadLength(payloadPath)
                             };
                             loaded[parts[0]] = entry;
                         }
@@ -194,10 +237,10 @@ internal sealed class OfflineStore
                 {
                     if (_index.TryGetValue(item.Key, out OfflineEntry? old))
                     {
-                        _totalSize -= old.Size;
+                        _totalSize -= old.StoredSize;
                     }
                     _index[item.Key] = item.Value;
-                    _totalSize += item.Value.Size;
+                    _totalSize += item.Value.StoredSize;
                 }
                 _indexLines = lines;
                 // Only flag a complete load: a failed read is retried next time.
@@ -266,7 +309,7 @@ internal sealed class OfflineStore
                     }
                     foreach (string key in missing)
                     {
-                        _totalSize -= _index[key].Size;
+                        _totalSize -= _index[key].StoredSize;
                         _index.Remove(key);
                     }
                 }
@@ -301,6 +344,7 @@ internal sealed class OfflineStore
         }
     }
 
+    /// <summary>Stored bytes on disk (one full payload length per index entry).</summary>
     public long Bytes
     {
         get
@@ -350,14 +394,7 @@ internal sealed class OfflineStore
             // memory first. Only text is compressed, and text responses are small.
             using (stream)
             {
-                byte[]? plain = encoding switch
-                {
-                    EncGzip => InflateGzip(stream, MaxInflateBytes),
-                    EncZstd => ReadAll(stream, MaxPayloadBytes) is { } stored
-                        ? ZstdDecompress(stored, MaxInflateBytes)
-                        : null,
-                    _ => null
-                };
+                byte[]? plain = Decode(stream, encoding);
                 if (plain == null)
                 {
                     return null;
@@ -416,16 +453,7 @@ internal sealed class OfflineStore
                 stream.ReadExactly(plain);
                 return plain;
             }
-            if (encoding == EncGzip)
-            {
-                return InflateGzip(stream, MaxInflateBytes);
-            }
-            if (encoding == EncZstd)
-            {
-                byte[]? stored = ReadAll(stream, MaxPayloadBytes);
-                return stored == null ? null : ZstdDecompress(stored, MaxInflateBytes);
-            }
-            return null;
+            return Decode(stream, encoding);
         }
         catch (IOException)
         {
@@ -453,7 +481,10 @@ internal sealed class OfflineStore
     public bool Put(string url, string mime, byte[] data, int keepClass)
     {
         EnsureLoaded();
-        if (data.Length > LimitBytes)
+        // One snapshot: the same limit gates this put and the eviction it
+        // triggers, even if the user changes it in between.
+        long limit = LimitBytes;
+        if (data.Length > limit)
         {
             return false;
         }
@@ -487,7 +518,10 @@ internal sealed class OfflineStore
                 File = name,
                 Mime = mime,
                 Time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                Size = stored.Length,
+                // The index records the plain length; disk accounting uses
+                // what the payload file actually holds.
+                Size = data.Length,
+                StoredSize = stored.Length,
                 KeepClass = keepClass,
                 Encoding = encoding
             };
@@ -499,12 +533,12 @@ internal sealed class OfflineStore
                 replaced = null;
                 if (_index.TryGetValue(url, out OfflineEntry? old))
                 {
-                    _totalSize -= old.Size;
+                    _totalSize -= old.StoredSize;
                     replaced = old.File;
                 }
                 _index[url] = entry;
-                _totalSize += stored.Length;
-                evicted = EvictIfNeeded();
+                _totalSize += entry.StoredSize;
+                evicted = EvictIfNeeded(limit);
                 // The new entry can be the first victim (lowest keep class in
                 // a full store). Then nothing was stored: no index line and no
                 // "cached" count for it - and the compaction below drops any
@@ -533,17 +567,15 @@ internal sealed class OfflineStore
     }
 
     /// <summary>
-    /// Drops the lowest-priority entries until the store fits the limit.
-    /// Expired entries (older than <see cref="TtlMs"/>) go first, then the
-    /// lowest keep class, then the oldest. The caller holds _lock; the
-    /// returned files must be deleted outside it.
+    /// Drops the lowest-priority entries until the store fits
+    /// <paramref name="limit"/>. Expired entries (older than
+    /// <see cref="TtlMs"/>) go first, then the lowest keep class, then the
+    /// oldest. The caller holds _lock; the returned files must be deleted
+    /// outside it.
     /// </summary>
-    private List<string> EvictIfNeeded()
+    private List<string> EvictIfNeeded(long limit)
     {
         var victims = new List<string>();
-        // One snapshot: the property takes the settings lock and the loop
-        // below would otherwise re-read it once per victim.
-        long limit = LimitBytes;
         if (_totalSize <= limit)
         {
             return victims;
@@ -574,7 +606,7 @@ internal sealed class OfflineStore
             }
             _index.Remove(best.Value.Key);
             victims.Add(best.Value.Value.File);
-            _totalSize -= best.Value.Value.Size;
+            _totalSize -= best.Value.Value.StoredSize;
         }
         return victims;
     }
@@ -612,7 +644,7 @@ internal sealed class OfflineStore
             }
             _index.Remove(victim.Key);
             victims.Add(victim.Value.File);
-            _totalSize -= victim.Value.Size;
+            _totalSize -= victim.Value.StoredSize;
         }
     }
 
@@ -691,7 +723,10 @@ internal sealed class OfflineStore
 
     /// <summary>One TSV line: url, file, mime, time, size, keepClass, encoding (old parsers read 6 columns).</summary>
     private static string IndexLine(string url, OfflineEntry entry) =>
-        $"{url}\t{entry.File}\t{entry.Mime}\t{entry.Time}\t{entry.Size}\t{entry.KeepClass}\t{entry.Encoding}";
+        // Invariant: the index format is shared with the other platforms and
+        // must not follow the machine's locale (e.g. a different minus sign).
+        FormattableString.Invariant(
+            $"{url}\t{entry.File}\t{entry.Mime}\t{entry.Time}\t{entry.Size}\t{entry.KeepClass}\t{entry.Encoding}");
 
     /// <summary>Unknown or missing codes mean raw: old index lines had no 7th column.</summary>
     private static int ParseEncoding(string value) => value switch
@@ -756,7 +791,7 @@ internal sealed class OfflineStore
         List<string> victims;
         lock (_lock)
         {
-            victims = EvictIfNeeded();
+            victims = EvictIfNeeded(LimitBytes);
         }
         if (victims.Count > 0)
         {
@@ -781,7 +816,7 @@ internal sealed class OfflineStore
         }
         foreach (KeyValuePair<string, OfflineEntry> item in snapshot)
         {
-            visitor(item.Key, item.Value.Mime, item.Value.Size);
+            visitor(item.Key, item.Value.Mime, item.Value.StoredSize);
         }
     }
 
@@ -807,8 +842,8 @@ internal sealed class OfflineStore
                         continue;
                     }
                     _index.Remove(item.Key);
-                    _totalSize -= item.Value.Size;
-                    freed += item.Value.Size;
+                    _totalSize -= item.Value.StoredSize;
+                    freed += item.Value.StoredSize;
                     files.Add(item.Value.File);
                 }
             }
@@ -899,14 +934,18 @@ internal sealed class OfflineStore
     /// <summary>
     /// True for text-like payloads (HTML, CSS, JS, JSON, XML, SVG...): they
     /// compress to a fraction of their size. Images, video, audio, PDF and ZIP
-    /// are already compressed and are stored as-is.
+    /// are already compressed and are stored as-is. Case-insensitive without
+    /// a lowercase copy of the mime.
     /// </summary>
     private static bool IsTextualMime(string mime)
     {
-        string m = mime.ToLowerInvariant();
-        return m.StartsWith("text/") || m.Contains("html") || m.Contains("xml")
-            || m.Contains("json") || m.Contains("javascript") || m.Contains("css")
-            || m.Contains("svg");
+        return mime.StartsWith("text/", StringComparison.OrdinalIgnoreCase)
+            || mime.Contains("html", StringComparison.OrdinalIgnoreCase)
+            || mime.Contains("xml", StringComparison.OrdinalIgnoreCase)
+            || mime.Contains("json", StringComparison.OrdinalIgnoreCase)
+            || mime.Contains("javascript", StringComparison.OrdinalIgnoreCase)
+            || mime.Contains("css", StringComparison.OrdinalIgnoreCase)
+            || mime.Contains("svg", StringComparison.OrdinalIgnoreCase);
     }
 
     // One zstd context per thread with the dictionary loaded once: loading the
@@ -1017,10 +1056,60 @@ internal sealed class OfflineStore
         }
     }
 
-    private static byte[]? InflateGzip(Stream stream, long cap)
+    /// <summary>
+    /// Decodes a non-raw payload from its stream: code 1 sniffs the legacy
+    /// wrapper, code 2 reads zstd+dictionary. Shared by <see cref="Open"/> and
+    /// <see cref="Read"/> so the two can never drift. @return null for an
+    /// unknown code or an unusable/corrupt payload.
+    /// </summary>
+    private byte[]? Decode(Stream stream, int encoding) => encoding switch
     {
-        using var gzip = new GZipStream(stream, CompressionMode.Decompress);
-        return ReadAll(gzip, cap);
+        EncGzip => InflateLegacy(stream, MaxInflateBytes),
+        EncZstd => ReadAll(stream, MaxPayloadBytes) is { } stored
+            ? ZstdDecompress(stored, MaxInflateBytes)
+            : null,
+        _ => null
+    };
+
+    /// <summary>
+    /// Decodes an encoding-1 payload. Code 1 is "legacy compressed" and may be
+    /// any deflate wrapper another app wrote: gzip (RFC 1952), zlib (RFC 1950)
+    /// or raw deflate (RFC 1951), recognized by its header.
+    /// </summary>
+    private static byte[]? InflateLegacy(Stream stream, long cap)
+    {
+        if (!stream.CanSeek)
+        {
+            // Both callers pass a FileStream: the header cannot be sniffed
+            // without seeking back to the start.
+            return null;
+        }
+        long start = stream.Position;
+        int b0 = stream.ReadByte();
+        int b1 = stream.ReadByte();
+        if (b0 < 0 || b1 < 0)
+        {
+            return null;
+        }
+        stream.Position = start;
+        Stream inflater;
+        if (b0 == 0x1f && b1 == 0x8b)
+        {
+            inflater = new GZipStream(stream, CompressionMode.Decompress);
+        }
+        else if ((b0 & 0x0f) == 8 && ((b0 << 8) | b1) % 31 == 0)
+        {
+            // CM=8 (deflate) plus the zlib FCHECK: (CMF<<8 | FLG) % 31 == 0.
+            inflater = new ZLibStream(stream, CompressionMode.Decompress);
+        }
+        else
+        {
+            inflater = new DeflateStream(stream, CompressionMode.Decompress);
+        }
+        using (inflater)
+        {
+            return ReadAll(inflater, cap);
+        }
     }
 
     /// <summary>
@@ -1038,15 +1127,23 @@ internal sealed class OfflineStore
         // the cap keeps a huge stream from reserving gigabytes up front.
         using var buffer = new MemoryStream(
             stream.CanSeek ? (int)Math.Min(stream.Length, 16 * 1024 * 1024) : 0);
-        byte[] chunk = new byte[81920];
-        int read;
-        while ((read = stream.Read(chunk, 0, chunk.Length)) > 0)
+        // Rented: this runs for every compressed page read or served.
+        byte[] chunk = ArrayPool<byte>.Shared.Rent(81920);
+        try
         {
-            if (buffer.Length + read > cap)
+            int read;
+            while ((read = stream.Read(chunk, 0, chunk.Length)) > 0)
             {
-                return null;
+                if (buffer.Length + read > cap)
+                {
+                    return null;
+                }
+                buffer.Write(chunk, 0, read);
             }
-            buffer.Write(chunk, 0, read);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk);
         }
         return buffer.ToArray();
     }

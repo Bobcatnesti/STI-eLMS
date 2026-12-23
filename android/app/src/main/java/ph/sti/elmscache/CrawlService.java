@@ -13,6 +13,10 @@ import android.os.IBinder;
 import android.webkit.WebSettings;
 import android.widget.Toast;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
 /**
  * Keeps the offline crawl alive in the background (foreground service), so
  * closing the app no longer abandons a run. The notification shows progress,
@@ -126,7 +130,7 @@ public class CrawlService extends Service {
 
         finished = false;
         ensureChannel();
-        startForeground(NOTIF_ID, buildNotification("Starting...", storageLine(0), true, false));
+        startForeground(NOTIF_ID, buildNotification("Starting...", storageLine(0), true, false, 0, 0));
 
         crawlStartMs = System.currentTimeMillis();
         String startUrl = intent != null && intent.getStringExtra(EXTRA_URL) != null
@@ -200,7 +204,8 @@ public class CrawlService extends Service {
     }
 
     private Notification buildNotification(String text, String storage,
-                                           boolean ongoing, boolean paused) {
+                                           boolean ongoing, boolean paused,
+                                           int cached, int queued) {
         Intent openIntent = new Intent(this, MainActivity.class);
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= 23) {
@@ -226,11 +231,6 @@ public class CrawlService extends Service {
                 .setOngoing(ongoing)
                 .setOnlyAlertOnce(true);
 
-        OfflineStore store = OfflineStore.getInstance(this);
-        long usedMb = store.bytes() / (1024 * 1024);
-        long limitMb = Math.max(1, store.limitBytes() / (1024 * 1024));
-        builder.setProgress((int) limitMb, (int) Math.min(usedMb, limitMb), false);
-
         if (ongoing) {
             Intent stopIntent = new Intent(this, CrawlService.class).setAction(ACTION_STOP);
             int stopFlags = PendingIntent.FLAG_UPDATE_CURRENT;
@@ -240,7 +240,68 @@ public class CrawlService extends Service {
             PendingIntent stopPending = PendingIntent.getService(this, 1, stopIntent, stopFlags);
             builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPending);
         }
+
+        // Android 16+ promotes the ongoing notification into the status-bar
+        // chip when it carries a ProgressStyle; older releases get the plain
+        // progress bar instead.
+        if (!ongoing || !applyLiveUpdate(builder, cached, queued, paused)) {
+            OfflineStore store = OfflineStore.getInstance(this);
+            long usedMb = store.bytes() / (1024 * 1024);
+            long limitMb = Math.max(1, store.limitBytes() / (1024 * 1024));
+            builder.setProgress((int) limitMb, (int) Math.min(usedMb, limitMb), false);
+        }
         return builder.build();
+    }
+
+    /**
+     * Android 16+ Live Updates: an ongoing notification with a ProgressStyle
+     * is promoted into the status-bar chip (the "island" around the camera).
+     * ProgressStyle and the promotion APIs are API 36, newer than this
+     * project's compileSdk 35, so they are built reflectively and skipped
+     * silently on releases without them.
+     *
+     * @return true when the live-update style was applied.
+     */
+    private boolean applyLiveUpdate(Notification.Builder builder, int cached,
+                                    int queued, boolean paused) {
+        if (Build.VERSION.SDK_INT < 36) {
+            return false;
+        }
+        try {
+            Class<?> styleClass = Class.forName("android.app.Notification$ProgressStyle");
+            Class<?> segmentClass = Class.forName("android.app.Notification$ProgressStyle$Segment");
+            Object style = styleClass.getConstructor().newInstance();
+
+            // Real crawl progress: cached pages as the done segment, the current
+            // queue as the remaining one, so the max is cached + queued.
+            Object done = segmentClass.getConstructor(int.class).newInstance(Math.max(1, cached));
+            segmentClass.getMethod("setColor", int.class).invoke(done, 0xFF4FC3F7);
+            List<Object> segments = new ArrayList<>(2);
+            segments.add(done);
+            if (queued > 0) {
+                Object remaining = segmentClass.getConstructor(int.class).newInstance(queued);
+                segmentClass.getMethod("setColor", int.class).invoke(remaining, 0xFF455A64);
+                segments.add(remaining);
+            }
+            styleClass.getMethod("setProgressSegments", List.class).invoke(style, segments);
+            styleClass.getMethod("setProgress", int.class).invoke(style, cached);
+            styleClass.getMethod("setStyledByProgress", boolean.class).invoke(style, true);
+
+            builder.getClass().getMethod("setStyle",
+                    Class.forName("android.app.Notification$Style")).invoke(builder, style);
+            builder.getClass().getMethod("setRequestPromotedOngoing", boolean.class)
+                    .invoke(builder, true);
+            // The chip shows [icon] [cutout] [short text]: keep the text a
+            // grouped number ("1,234") so larger counts stay readable.
+            builder.getClass().getMethod("setShortCriticalText", String.class)
+                    .invoke(builder, paused ? "Paused"
+                            : String.format(Locale.US, "%,d", cached));
+            return true;
+        } catch (Throwable t) {
+            // OEM without the API, reflection blocked: the plain notification stays.
+            DebugLog.w("live update style unavailable: " + t);
+            return false;
+        }
     }
 
     private void updateNotification(int cached, int queued, boolean paused, String note) {
@@ -265,7 +326,7 @@ public class CrawlService extends Service {
         lastNotifMs = now;
         lastNotifText = text;
         notificationManager.notify(NOTIF_ID,
-                buildNotification(text, storageLine(queued), true, paused));
+                buildNotification(text, storageLine(queued), true, paused, cached, queued));
     }
 
     private void finishNotification(String reason, int cached) {
@@ -274,7 +335,7 @@ public class CrawlService extends Service {
         crawler = null;
         String pages = cached + (cached == 1 ? " page cached" : " pages cached");
         notificationManager.notify(NOTIF_ID, buildNotification(
-                reason + " - " + pages, storageLine(0), false, false));
+                reason + " - " + pages, storageLine(0), false, false, cached, 0));
         if (Build.VERSION.SDK_INT >= 24) {
             stopForeground(STOP_FOREGROUND_DETACH);
         } else {

@@ -3,13 +3,14 @@
  *
  * Disk store for crawled pages/assets plus a small TSV index:
  *   url \t file \t mime \t time \t size \t keepClass [\t encoding]
- * The trailing encoding column (missing on old indexes = 0) is 0 for raw
- * bytes, 1 for gzip (legacy, still readable) and 2 for zstd compressed with
- * the trained eLMS dictionary; read() always returns the plain bytes. The
- * dictionary is looked up once per store from $STI_ELMS_DICT or the installed
- * path (/usr/share/sti-elms/elms-dict.zstd); an explicitly empty
- * $STI_ELMS_DICT disables it. Without it textual payloads fall
- * back to gzip. File names are the SHA1 of the stored bytes, so identical
+ * size is the plain (uncompressed) payload length. The trailing encoding
+ * column (missing on old indexes = 0) is 0 for raw bytes, 1 for legacy
+ * compressed payloads (gzip, zlib or raw deflate, all still readable) and 2
+ * for zstd compressed with the trained eLMS dictionary; read() always
+ * returns the plain bytes. The dictionary is looked up once per store from
+ * $STI_ELMS_DICT or the installed path (/usr/share/sti-elms/elms-dict.zstd);
+ * an explicitly empty $STI_ELMS_DICT disables it. Without it textual payloads
+ * fall back to gzip. File names are the SHA1 of the stored bytes, so identical
  * content is stored once and shared.
  * Thread-safe: the crawler writes from worker threads while the UI reads.
  */
