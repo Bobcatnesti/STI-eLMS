@@ -166,10 +166,13 @@ jobs:
         run: |
           export DEBIAN_FRONTEND=noninteractive
           for attempt in 1 2 3; do
-            sudo apt-get update &&
+            # In an if-condition so bash -e does not abort the retry on failure.
+            if sudo apt-get update &&
               sudo apt-get install -y -o DPkg::Lock::Timeout=120 \
                 build-essential libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev \
-                libzstd-dev xvfb x11-utils dbus && exit 0
+                libzstd-dev xvfb x11-utils dbus; then
+              exit 0
+            fi
             echo "apt attempt $attempt failed; retrying in 15s"
             sleep 15
           done
