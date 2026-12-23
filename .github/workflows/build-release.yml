@@ -159,9 +159,21 @@ jobs:
         with:
           persist-credentials: false
       - name: Install GTK + WebKitGTK + test tools
+        # Step timeout so a hung apt (mirror stall, dpkg lock) fails fast
+        # instead of eating the whole 30-minute job budget; retries cover
+        # the transient cases.
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libzstd-dev xvfb x11-utils dbus
+          export DEBIAN_FRONTEND=noninteractive
+          for attempt in 1 2 3; do
+            sudo apt-get update &&
+              sudo apt-get install -y -o DPkg::Lock::Timeout=120 \
+                build-essential libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev \
+                libzstd-dev xvfb x11-utils dbus && exit 0
+            echo "apt attempt $attempt failed; retrying in 15s"
+            sleep 15
+          done
+          exit 1
       - run: make -C linux
       - name: Run Linux test suite
         run: make -C linux check
