@@ -69,6 +69,8 @@ final class WebController: NSObject, ObservableObject {
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsMagnification = true
+        // Two-finger swipe, like the iOS edge gestures.
+        webView.allowsBackForwardNavigationGestures = true
         webView.load(request(for: Self.homeURL))
 
         // The crawler sends the same UA as the web view.
@@ -338,6 +340,11 @@ final class WebController: NSObject, ObservableObject {
             DispatchQueue.global(qos: .utility).async {
                 OfflineStore.shared.demoteAll(keepClass: -1)
                 DispatchQueue.main.async {
+                    // WebKit's HTTP cache can still serve the old account's
+                    // pages (cache-first especially): drop it like the
+                    // Windows app's disk-cache clear. No reload - the
+                    // dashboard already shows the new account.
+                    self.clearBrowserCache(reload: false)
                     Settings.lastUserId = id
                 }
             }
@@ -390,7 +397,11 @@ final class WebController: NSObject, ObservableObject {
             if let expires = cookie.expiresDate, expires <= now { return false }
             return true
         }
-        return applicable.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        // Longest path first, like CookieJar.header (RFC 6265 section 5.4).
+        return applicable
+            .sorted { $0.path.count > $1.path.count }
+            .map { "\($0.name)=\($0.value)" }
+            .joined(separator: "; ")
     }
 
     /// Writes cookies harvested by the crawler back into WKHTTPCookieStore so
@@ -411,13 +422,16 @@ final class WebController: NSObject, ObservableObject {
 
     /// WKWebView keeps its HTTP cache in WKWebsiteDataStore, not in
     /// URLCache.shared, so only the WebKit data types are removed here.
-    func clearBrowserCache() {
+    /// `reload` is off for callers that only need the cached responses gone
+    /// (an account switch), not a page refresh.
+    func clearBrowserCache(reload: Bool = true) {
         let types: Set<String> = [
             WKWebsiteDataTypeDiskCache,
             WKWebsiteDataTypeMemoryCache,
             WKWebsiteDataTypeOfflineWebApplicationCache
         ]
         WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: .distantPast) { [weak self] in
+            guard reload else { return }
             DispatchQueue.main.async {
                 self?.webView.reload()
             }
@@ -790,10 +804,11 @@ extension WebController: WKUIDelegate {
     nonisolated func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction,
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = navigationAction.request.url {
-            Task { @MainActor in
-                webView.load(URLRequest(url: url))
-            }
+        // Load the original request, not just its URL: a form popup may be a
+        // POST whose body would otherwise be dropped.
+        guard navigationAction.request.url != nil else { return nil }
+        Task { @MainActor in
+            webView.load(navigationAction.request)
         }
         return nil
     }

@@ -474,7 +474,8 @@ internal sealed class SiteCrawler
             string mime = response.Content.Headers.ContentType?.MediaType?.ToLowerInvariant() ?? "";
             if (mime.Length == 0)
             {
-                mime = GuessMime(url);
+                // The body came from the final hop, so its URL names the type.
+                mime = GuessMime(current);
             }
             if (!ShouldCache(url, mime))
             {
@@ -660,8 +661,10 @@ internal sealed class SiteCrawler
         {
             return;
         }
-        string host = uri.Host.ToLowerInvariant();
-        if (host != "elms.sti.edu" && !host.EndsWith(".sti.edu"))
+        // Uri already normalizes DNS names to lowercase.
+        string host = uri.Host;
+        if (!host.Equals("elms.sti.edu", StringComparison.OrdinalIgnoreCase)
+            && !host.EndsWith(".sti.edu", StringComparison.OrdinalIgnoreCase))
         {
             return;
         }
@@ -671,8 +674,10 @@ internal sealed class SiteCrawler
         {
             return;
         }
-        string lower = url.ToLowerInvariant();
-        if (lower.Contains("select_language") || lower.Contains("/account/configure"))
+        // Case-insensitive comparisons instead of one lowercase copy of the
+        // whole URL for two checks.
+        if (url.Contains("select_language", StringComparison.OrdinalIgnoreCase)
+            || url.Contains("/account/configure", StringComparison.OrdinalIgnoreCase))
         {
             return;
         }

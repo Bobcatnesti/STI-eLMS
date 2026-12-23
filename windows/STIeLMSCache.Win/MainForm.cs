@@ -248,9 +248,7 @@ public sealed class MainForm : Form
                 ShowDebugLogDialog();
                 return true;
         }
-        if (command >= SysCacheItemBase
-            && command < SysCacheItemBase + CacheItems.Length * 16
-            && (command - SysCacheItemBase) % 16 == 0)
+        if (IsCacheItemCommand(command))
         {
             int i = (command - SysCacheItemBase) / 16;
             string key = CacheItems[i].Key;
@@ -497,11 +495,10 @@ public sealed class MainForm : Form
         string m = (mime ?? "").ToLowerInvariant();
         if (m.Contains("html") || m.Contains("xml") || m.Contains("json"))
         {
-            string path = url.ToLowerInvariant();
-            if (Uri.TryCreate(url, UriKind.Absolute, out Uri? uri))
-            {
-                path = uri.AbsolutePath.ToLowerInvariant();
-            }
+            // One lowercase string, from the path when the URL parses.
+            string path = Uri.TryCreate(url, UriKind.Absolute, out Uri? uri)
+                ? uri.AbsolutePath.ToLowerInvariant()
+                : url.ToLowerInvariant();
             if (path.Contains("/inbox") || path.Contains("/message"))
             {
                 return "cache_messages";
@@ -1140,6 +1137,13 @@ public sealed class MainForm : Form
             {
                 return;
             }
+            // Every response below is built from the environment; it exists
+            // once the WebView is up, which is the only time this event fires.
+            CoreWebView2Environment? environment = _environment;
+            if (environment == null)
+            {
+                return;
+            }
             // TODO(F31): the store lookups below run on the UI thread; using
             // e.GetDeferral() would let them run on a worker instead.
             string url = e.Request.Uri;
@@ -1147,7 +1151,7 @@ public sealed class MainForm : Form
                 && e.ResourceContext == CoreWebView2WebResourceContext.Image
                 && !OfflineStore.Instance.Has(url))
             {
-                e.Response = _environment!.CreateWebResourceResponse(null, 204, "No Content", "");
+                e.Response = environment.CreateWebResourceResponse(null, 204, "No Content", "");
                 return;
             }
             if (AppSettings.CacheFirst || !SiteCrawler.HasInternet())
@@ -1155,14 +1159,9 @@ public sealed class MainForm : Form
                 var cached = OfflineStore.Instance.Open(url);
                 if (cached != null)
                 {
-                    if (_environment == null)
-                    {
-                        cached.Value.Stream.Dispose();
-                        return;
-                    }
                     try
                     {
-                        e.Response = _environment.CreateWebResourceResponse(
+                        e.Response = environment.CreateWebResourceResponse(
                             cached.Value.Stream, 200, "OK",
                             "Content-Type: " + cached.Value.Mime + "\r\n");
                     }
@@ -1409,7 +1408,9 @@ public sealed class MainForm : Form
     }
 
     private static string FormatMb(int mb) =>
-        mb >= 1000 ? (mb / 1000.0).ToString("0.0") + " GB" : mb + " MB";
+        mb >= 1000
+            ? (mb / 1000.0).ToString("0.0", CultureInfo.InvariantCulture) + " GB"
+            : mb + " MB";
 
     private void ShowDebugLogDialog()
     {
@@ -1421,13 +1422,16 @@ public sealed class MainForm : Form
             StartPosition = FormStartPosition.CenterParent,
             ShowInTaskbar = false
         };
+        // Monospace font owned here: controls do not dispose the Fonts they
+        // are given, so the dialog would leak one GDI handle per open.
+        using var logFont = new Font("Consolas", 9);
         var box = new TextBox
         {
             Multiline = true,
             ReadOnly = true,
             ScrollBars = ScrollBars.Both,
             Dock = DockStyle.Fill,
-            Font = new Font("Consolas", 9),
+            Font = logFont,
             WordWrap = false,
             Text = BuildDebugText()
         };
@@ -1459,9 +1463,19 @@ public sealed class MainForm : Form
                 FileName = "debug-log.txt",
                 Filter = "Text files (*.txt)|*.txt|All files (*.*)|*.*"
             };
-            if (saveDialog.ShowDialog(dialog) == DialogResult.OK)
+            if (saveDialog.ShowDialog(dialog) != DialogResult.OK)
+            {
+                return;
+            }
+            try
             {
                 File.WriteAllText(saveDialog.FileName, box.Text);
+            }
+            catch (Exception ex)
+            {
+                // A locked or unwritable path must not take down the app.
+                MessageBox.Show(dialog, "Could not save the log:\n\n" + ex.Message,
+                    "STI eLMS", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         };
         buttons.Controls.Add(close);
@@ -1716,9 +1730,7 @@ public sealed class MainForm : Form
                 SysWifiOnly => AppSettings.WifiOnly,
                 SysAutoCrawl => AppSettings.AutoCrawl,
                 SysDebugLogging => AppSettings.DebugEnabled,
-                >= SysCacheItemBase and < SysCacheItemBase + 16 * 16 =>
-                    IsCacheItemChecked(command),
-                _ => false
+                _ => IsCacheItemCommand(command) && IsCacheItemChecked(command)
             };
             if (command == SysStopCaching)
             {
@@ -1726,6 +1738,12 @@ public sealed class MainForm : Form
             }
         }
     }
+
+    /// <summary>True for a "What to cache" command id (one per item, 16 apart).</summary>
+    private static bool IsCacheItemCommand(int command) =>
+        command >= SysCacheItemBase
+        && command < SysCacheItemBase + CacheItems.Length * 16
+        && (command - SysCacheItemBase) % 16 == 0;
 
     private static bool IsCacheItemChecked(int command)
     {

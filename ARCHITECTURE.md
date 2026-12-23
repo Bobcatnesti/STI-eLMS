@@ -42,8 +42,9 @@ Every app is a single WebView (plus menus) pointed at `https://elms.sti.edu/`.
   restarts, so the Entra ID login is done once per device.
 - **Host policy.** STI hosts (`elms.sti.edu`, `*.sti.edu`) and the Microsoft
   login hosts stay inside the app. Everything else opens in the system
-  browser. Only `http`, `https` (and `mailto` on Windows) are considered
-  openable; anything else is ignored. When nothing can open a link, a dialog
+  browser. Only `http`/`https` links (plus `mailto` on Windows, and
+  `mailto`/`tel`/`sms` on the other platforms) are considered openable;
+  anything else is ignored. When nothing can open a link, a dialog
   shows the URL with **Copy link** and, for web links, **Open inside the app** -
   never automatically.
 - **Popups fold into the same view.** `target="_blank"` / `window.open()`
@@ -62,16 +63,20 @@ logged-in session and feeds the offline store.
 
 - **Start.** Manual ("Cache site") or automatic on the dashboard after login
   (`auto_crawl`, default on; Android also checks charging/battery >= 15%).
-  "Wi-Fi only" pauses the crawl on non-allowed transports; a manual start
-  ignores it (explicit user consent).
+  "Wi-Fi only" pauses the crawl on non-allowed transports; only Android lets
+  a manual start ignore it (explicit user consent) - Windows, Linux and the
+  Apple apps enforce it on manual starts too.
 - **Frontier.** A priority queue ordered by content category - course
   content first, then messages, notifications, to-do, calendar, files,
   finished courses, rest - deduplicated by a canonical URL hash.
-- **Fetch rules.** `https` only; same-site (`*.sti.edu`) only; session cookies
-  attached only to `*.sti.edu` requests; a politeness delay (750 ms) between
-  requests; 30 s back-off on HTTP 429/503 with at most 3 tries per URL;
+- **Fetch rules.** Same-site (`*.sti.edu`) only; Android and Linux crawl
+  `https` only, while Windows and Apple also accept `http` links; session
+  cookies attached only to `*.sti.edu` requests; a politeness delay (750 ms)
+  between requests; 30 s back-off on HTTP 429/503 (Linux and Apple drop a URL
+  after 3 rate-limit retries, Android and Windows requeue it without an
+  attempt cap);
   logout/delete URLs skipped; `20000` pages / `100000` seen URLs caps
-  (`4000`/`15000` with a longer delay on weak hardware).
+  (`4000`/`15000` with a longer delay on Android and Apple low-memory devices).
 - **Session expiry.** A fetch that ends on a Microsoft login page or a
   `/log_in` URL stops the crawl. eLMS allows one active session per account,
   so logging in elsewhere kicks this app - the cache is kept and a later
@@ -93,16 +98,18 @@ One implementation per platform, same on-disk format:
   ```
 
   The trailing encoding column is optional, so old six-column indexes still
-  load.
+  load. `size` is the stored (post-compression) byte count on Android and
+  Windows, but the plain byte count on Linux and Apple; only Linux uses it to
+  bound decompression.
 - **Payloads.** Files are named by the SHA-1 of their stored bytes. Identical
   responses from different URLs are stored once; a file is deleted only when
   no index entry references it.
-- **Encoding.** `0` raw, `1` gzip (legacy), `2` zstd + the trained eLMS
-  dictionary. Text-like payloads (HTML, CSS, JS, JSON, XML, SVG) are
-  compressed when that actually shrinks them; already-compressed types
-  (images, video, audio, PDF, ZIP) are stored as-is. Apple's Compression
-  framework has no dictionary API, so the Apple apps write gzip and cannot
-  read encoding 2.
+- **Encoding.** `0` raw, `1` legacy compressed (gzip on Android, Windows and
+  Linux; zlib on Apple), `2` zstd + the trained eLMS dictionary. Text-like
+  payloads (HTML, CSS, JS, JSON, XML, SVG) are compressed when that actually
+  shrinks them; already-compressed types (images, video, audio, PDF, ZIP) are
+  stored as-is. Apple's Compression framework has no dictionary API, so the
+  Apple apps write encoding 1 with its zlib codec and cannot read encoding 2.
 - **Dictionary.** `assets/elms-dict.zstd`, trained on eLMS text. How each app
   finds it is described in its platform guide. Measured on 400 real eLMS
   pages, on a holdout of 100 unseen pages: zstd with the dictionary was 90.4%
@@ -116,9 +123,12 @@ One implementation per platform, same on-disk format:
   timer, only when something new needs the space. After an account switch all
   entries are *demoted* (keep class `-1`) instead of deleted, so the previous
   account's data goes first.
-- **Concurrency.** The store is guarded by one lock (Java `synchronized`,
-  C# `lock`, GLib mutex, Swift lock/serial queue) and is safe to use from crawl
-  workers and the UI thread.
+- **Concurrency.** The store is safe to use from crawl workers and the UI
+  thread. Linux uses one GLib mutex and Apple one `NSLock`; Android uses a
+  `synchronized` monitor with a `ConcurrentHashMap` index; Windows uses two
+  locks - `_lock` for the in-memory index (never held during file I/O) and
+  `_ioLock` for payload and index-file writes, always taken `_ioLock` then
+  `_lock`.
 
 ## Settings
 
@@ -129,15 +139,15 @@ or UserDefaults):
 | --- | --- |
 | `cache_first` | Prefer cached content over the network. |
 | `block_images` | Data saver: block images while browsing. |
-| `wifi_only` | Pause automatic crawls on non-Wi-Fi transports. |
+| `wifi_only` | Pause crawls on non-allowed transports; Android exempts manual starts. |
 | `auto_crawl` | Start caching automatically on the dashboard. |
 | `cache_limit_mb` | Offline store limit, 100 - 8000. |
 | `debug_log` | Enable debug logging. |
 | `cache_enrolled`, `cache_finished`, `cache_messages`, `cache_notifications`, `cache_todo`, `cache_calendar`, `cache_files`, `cache_other_pages`, `cache_images`, `cache_styles`, `cache_scripts`, `cache_docs`, `cache_pdf`, `cache_video`, `cache_audio`, `cache_large_files` | Per-category toggles for the crawler; everything is on by default except finished courses (and video on some platforms). |
 
 The menu that edits them is platform-specific: a floating button on Android,
-the window system menu on Windows, a toolbar menu on Linux, a floating menu on
-iOS and a toolbar plus floating menu on macOS.
+the window system menu on Windows, a toolbar menu on Linux, and a floating
+menu on iOS and macOS.
 
 ## Where the data lives
 
@@ -170,8 +180,8 @@ WebView navigation
 start (manual / auto) -> snapshot cookies -> queue seeds from current page
   -> worker: pop highest-priority URL -> fetch with session
        -> store payload + index entry (dedupe by content hash)
-       -> extract links -> filter https/same-site/seen -> enqueue
-  -> stop: user, caps reached, 3 failed retries, or login redirect
+       -> extract links -> filter http(s)/same-site/seen -> enqueue
+  -> stop: user, caps reached, or login redirect
 ```
 
 ### Offline fallback
@@ -197,8 +207,8 @@ API limit, not a bug - see the platform guides.
 | Store file | `OfflineStore.java` | `OfflineStore.cs` | `offline_store.c` | `OfflineStore.swift` |
 | Crawler | `SiteCrawler.java` | `SiteCrawler.cs` | `site_crawler.c` | `SiteCrawler.swift` |
 | Background crawl | `CrawlService.java` | tray icon | worker threads | none (foreground) |
-| Settings | `MainActivity` prefs | `Program.cs` | `settings.c` | `Settings.swift` |
-| Compression | zstd + dict | zstd + dict | zstd + dict | gzip |
+| Settings | `MainActivity` prefs | `AppSettings.cs` | `settings.c` | `Settings.swift` |
+| Compression | zstd + dict | zstd + dict | zstd + dict | zlib (no dict) |
 | Tests | `tools/storecheck` | `tests/StoreCheck` | `tests/*.c`, `make check` | none checked in |
 
 Details, class lists and quirks are in `android/DEVELOPMENT.md`,
@@ -223,7 +233,8 @@ Details, class lists and quirks are in `android/DEVELOPMENT.md`,
 - **Honest platform limits.** Linux and Apple cannot intercept HTTPS
   requests, so their offline serving is documented as best-effort instead of
   being faked. The documentation follows the same rule.
-- **Security boundaries.** HTTPS-only crawling, cookies scoped to `*.sti.edu`
+- **Security boundaries.** Same-site crawling (Android and Linux `https` only;
+  Windows and Apple also follow `http` links), cookies scoped to `*.sti.edu`
   even across redirects, and no automatic in-app opening of external links.
 
 ## Vocabulary

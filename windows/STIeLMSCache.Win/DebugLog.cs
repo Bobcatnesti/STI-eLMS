@@ -13,7 +13,10 @@ internal static class DebugLog
     private static readonly object Lock = new();
     private static readonly Queue<string> Lines = new();
 
-    public static bool Enabled { get; set; }
+    // volatile: set from the UI thread, read from crawler and worker threads.
+    private static volatile bool _enabled;
+
+    public static bool Enabled { get => _enabled; set => _enabled = value; }
 
     public static void D(string message) => Add("D", message);
     public static void W(string message) => Add("W", message);

@@ -2,8 +2,8 @@
 # GUI smoke test for the Linux app: run it for ~10 seconds on a private
 # Xvfb display inside a private D-Bus session (like a real desktop), capture
 # the window tree and stderr, then make sure nothing is left running.
-# Does not touch the real HOME. Needs xvfb, x11-utils, dbus, procps and
-# util-linux (setsid).
+# Does not touch the real HOME. Needs xvfb, x11-utils, dbus, procps,
+# util-linux (setsid) and coreutils (timeout).
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
@@ -31,7 +31,7 @@ export XDG_RUNTIME_DIR=$HOME/run
 mkdir -p "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
 
-for tool in xvfb-run dbus-run-session xwininfo pgrep pkill ps setsid; do
+for tool in xvfb-run dbus-run-session xwininfo pgrep pkill ps setsid timeout; do
     if ! command -v "$tool" > /dev/null 2>&1; then
         echo "FAIL: missing required tool: $tool" >&2
         exit 1

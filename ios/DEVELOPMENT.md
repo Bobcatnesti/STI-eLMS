@@ -33,6 +33,7 @@ ios/
     Settings.swift             shared with macos/  (UserDefaults keys + AppModel)
     SiteCrawler.swift          shared with macos/  (BFS crawler + CookieJar)
     Info.plist                 iOS-specific (file sharing, orientations)
+    PrivacyInfo.xcprivacy      privacy manifest (compiled into the app)
     Assets.xcassets            AppIcon
 ```
 
@@ -41,7 +42,7 @@ Facts from `project.yml`:
 - `SWIFT_VERSION: "5.9"`, `deploymentTarget.iOS: "15.0"`, `bundleIdPrefix: ph.sti`.
 - The single target `STIeLMSCache` is an iOS application whose sources are the whole `STIeLMSCache` folder except `Info.plist`, so a new Swift file is picked up by `xcodegen generate` without editing `project.yml`.
 - `INFOPLIST_FILE: STIeLMSCache/Info.plist`, `GENERATE_INFOPLIST_FILE: NO`, `MARKETING_VERSION: "1.0"`, `CURRENT_PROJECT_VERSION: "1"`, `ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon`.
-- Two inline TODOs: add a `PrivacyInfo.xcprivacy` privacy manifest before App Store submission (A16), and check API availability against the iOS 15 target with a real compiler (A23).
+- One inline TODO: check API availability against the iOS 15 target with a real compiler (A23). The privacy manifest (`PrivacyInfo.xcprivacy`, A16) is checked in and compiled like any other source in the folder.
 
 `Info.plist` sets the display name, `UIFileSharingEnabled` and `LSSupportsOpeningDocumentsInPlace` (so Documents is visible in the Files app), an empty launch screen and all four orientations.
 
@@ -67,13 +68,14 @@ There is no background-task handling: the crawler runs while the app is in the f
 | `WebView.swift` | iOS-specific | `WebController` (WKWebView owner), `WebView` representable, navigation/UI/download delegates, cookie helpers, theme scripts, `InAppNavigation`, `DownloadDestinations`. |
 | `DebugLogView.swift` | iOS-specific | Debug log sheet with Share (`ShareSheet`, a `UIActivityViewController` wrapper) and Save. |
 | `Info.plist` | iOS-specific | Display name, file sharing, orientations. |
+| `PrivacyInfo.xcprivacy` | iOS-specific | Privacy manifest: no tracking or collected data; declares the UserDefaults and file-timestamp API reasons. |
 | `Settings.swift` | shared | `CacheItem`, `Settings` (UserDefaults keys), `AppModel` (observable mirror + usage scan). |
 | `NetworkMonitor.swift` | shared | `NWPathMonitor` wrapper with main-thread published flags and a locked snapshot for worker threads. |
 | `DebugLog.swift` | shared | Thread-safe 300-line ring buffer and the state/settings report. |
 | `OfflineStore.swift` | shared | `OfflineEntry` and the disk store: index parsing, put/read/evict/remove/demote, preview files. |
 | `SiteCrawler.swift` | shared | `SiteCrawler` (priority queues, workers, fetch, link extraction) and `CookieJar`. |
 
-The five shared files are kept byte-for-byte identical between `ios/STIeLMSCache/` and `macos/STIeLMSCache/`. The other files (`STIeLMSCacheApp`, `ContentView`, `WebView`, `DebugLogView`, `Info.plist`) are platform-specific. Any change to a shared file must be applied to both copies; any iOS-only behavior belongs in the platform-specific files.
+The five shared files are kept byte-for-byte identical between `ios/STIeLMSCache/` and `macos/STIeLMSCache/`. The other files (`STIeLMSCacheApp`, `ContentView`, `WebView`, `DebugLogView`, `Info.plist`, `PrivacyInfo.xcprivacy`) are platform-specific. Any change to a shared file must be applied to both copies; any iOS-only behavior belongs in the platform-specific files.
 
 ## 5. Data flow
 
@@ -84,7 +86,7 @@ The five shared files are kept byte-for-byte identical between `ios/STIeLMSCache
 - The crawler's User-Agent comes from the web view: `navigator.userAgent` is evaluated at startup; `WebController.fallbackUserAgent` is used until that returns.
 - Login goes through Entra ID inside the web view. `WebController.isInternal(_:)` keeps navigation in-app for hosts under `sti.edu`, `neolms.com`, `microsoftonline.com`, `microsoftonline-p.com`, `microsoft.com`, `live.com`, `office.com`, `msauth.net`, `msftauth.net` and `windows.net` (host equal to the suffix or a subdomain).
 - Anything else is cancelled in the web view and handed to the system opener (`UIApplication.shared.open`). If no app handles it, a `UIAlertController` offers Copy Link, optionally "Open in App" for http(s) links, and Cancel. "Open in App" goes through `InAppNavigation`, a lock-guarded one-shot allowance that the navigation delegate consumes.
-- `target="_blank"` navigations are loaded in the same web view by `WKUIDelegate.createWebViewWith`, which returns `nil`; one cookie jar is kept for the whole session.
+- `target="_blank"` navigations are loaded in the same web view by `WKUIDelegate.createWebViewWith` (with the same cache policy as other in-app loads), which returns `nil`; one cookie jar is kept for the whole session.
 - The session check used before crawling evaluates `loginCheckScript`: if `a[href="/log_in/form"]` exists the portal is anonymous and the result is "loggedout"; otherwise "loggedin". Evaluation errors count as logged in, and the crawler stops itself if the session turns out to be expired.
 - Account detection: after a dashboard page finishes loading, `userIdScript` extracts a numeric id from `/user/(show|information|enrolled|completed)/<id>` markup. If `Settings.lastUserId` is non-empty and different, `accountNotice` is set, `OfflineStore.demoteAll(keepClass: -1)` runs on a utility queue, and only then is `lastUserId` updated. Old entries stay readable but are evicted first.
 
@@ -94,7 +96,7 @@ The five shared files are kept byte-for-byte identical between `ios/STIeLMSCache
 
 Navigation policy (`decidePolicyFor navigationAction`):
 
-- For main-frame, non-`file:` navigations it records `lastRequestedURL`, and `lastRemoteURL` only for real LMS URLs (`isSTIURL`: `sti.edu` or a subdomain). Login hosts are deliberately not remembered as crawl seeds.
+- For main-frame navigations the app actually loads (internal hosts, or the one-shot "Open in App" path - not `file:` previews and not links handed to the system opener) it records `lastRequestedURL`, and `lastRemoteURL` only for real LMS URLs (`isSTIURL`: `sti.edu` or a subdomain). Login hosts are deliberately not remembered as crawl seeds.
 - `file:` URLs (offline previews) are allowed.
 - External URLs get the system-opener treatment described above; non-http(s) schemes are ignored after a debug log line (`isSafeExternalScheme` allows http, https, mailto, tel and sms).
 - A link marked `shouldPerformDownload` returns `.download` instead of navigating.
@@ -151,7 +153,7 @@ The disk preview is a single HTML file: relative styles, scripts and images are 
 Index format: one line per URL, tab-separated `url \t file \t mime \t time \t size \t keepClass [\t encoding]`. Lines written by this app always include the trailing encoding column; old lines without it are read as encoding 0. `time` is milliseconds since the epoch, `size` is the plain (uncompressed) byte count.
 
 - Payload files are named by the SHA-1 of their stored bytes (40 hex characters, validated by `isPayloadName`), so identical payloads are stored once and shared; `fileRefs` counts references and a file is deleted only when the last reference is released.
-- `encoding`: 0 = raw, 1 = zlib via the Compression framework (written by this app for textual MIME types when the result is smaller), 2 = zstd with the trained eLMS dictionary (written by the Linux app). `read(_:)` returns plain bytes for 0 and 1 and `nil` for 2, because Apple's Compression framework exposes no dictionary API.
+- `encoding`: 0 = raw, 1 = zlib via the Compression framework (written by this app for textual MIME types when the result is smaller), 2 = zstd with the trained eLMS dictionary (written by the Linux, Android and Windows apps). `read(_:)` returns plain bytes for 0 and 1 and `nil` for 2, because Apple's Compression framework exposes no dictionary API.
 - `limitBytes` is `cache_limit_mb` clamped to 1...1 000 000, multiplied by 1 MiB. Default is 500 MB; the slider writes 100...8000 MB.
 - `put` rejects a response larger than the whole limit (checked against the uncompressed size), compresses and hashes outside the lock, writes the payload file outside the lock (atomic write), then under the lock updates references, replaces any old entry, tracks `totalSize`, evicts if needed, appends the index line, and compacts the index when an eviction happened.
 - Eviction: entries older than the 30-day TTL sort first (nothing is deleted on a timer; the TTL only reorders), then lower `keepClass`, then older `time`. A put-driven eviction targets `limit - min(limit / 20, 32 MiB)` (slack so it does not re-sort on every put); `applyLimit()` (cache-limit change) evicts to the exact limit.
@@ -159,7 +161,7 @@ Index format: one line per URL, tab-separated `url \t file \t mime \t time \t si
 - `has`, `count`, `bytes`, `mimeOf`, `fileURL` (only for encoding 0), `read`, `visitEntries` (visitor runs under the lock and must not call back into the store), `removeMatching` (compacts the index; returns freed bytes), `demoteAll` (rewrites every keep class, used on account change), `clear`, `applyLimit`.
 - Offline previews: `previewFileURL(for:)` tries the exact URL then the fragment-stripped one, writes the plain bytes to a temp file with a MIME-derived extension, replaces older previews of the same URL and prunes the directory to at most 32 files. Preview maintenance is serialized on a private queue; all preview files are deleted at launch and when the cache is cleared.
 
-The on-disk format matches the Android, Windows and Linux apps, so the same directory contents can be read by the other implementations - except encoding 2, which only the Linux app can decode.
+The index and payload layout match the Android, Windows and Linux apps. The compressed encodings are not fully interchangeable: encoding 2 (zstd + dictionary) is written by the Linux, Android and Windows apps, and the encoding 1 written here (Compression framework zlib) is not gzip, so the gzip decoders in the Android and Windows apps do not accept it.
 
 ## 7. Settings and menu surface
 
@@ -226,11 +228,11 @@ Menu (`CacheMenu` in `ContentView.swift`), from the floating slider button at th
 - `handleFailure` sets the offline panel even when the device is online for error codes outside its offline list; the panel text ("You're offline") may not match the real cause.
 - The crawler only runs in the foreground; iOS suspends it in the background, and there is no background task or URLSession background configuration.
 - Cookie attributes are lost in the initial snapshot: cookies taken from `WKHTTPCookieStore` become host-scoped (`path=/`, no expiry) in the crawler's jar. Only cookies learned from `Set-Cookie` keep domain, path, expiry and secure flag.
-- Encoding 2 (zstd + eLMS dictionary, written by the Linux app) cannot be read on Apple platforms; such entries show as unreadable until evicted or re-crawled.
+- Encoding 2 (zstd + eLMS dictionary, written by the Linux, Android and Windows apps) cannot be read on Apple platforms; such entries show as unreadable until evicted or re-crawled.
 - `URLSession` downloads a full body before the MIME/size filters run (A4).
 - The "What to cache" usage labels bucket finished-course pages under Enrolled course (`Settings.cacheKeyFor` does not know about completion), while the crawler's `keepClass` does rank them lower for eviction.
 - Wi-Fi-only defaults to on and requires Wi-Fi or wired Ethernet; the path monitor's first update is asynchronous, hence the `retryAutoCrawl` path.
 - Shared-file duplication is a maintenance hazard: a fix applied only to the iOS copy silently diverges from macOS (and vice versa).
-- The app is compiled unsigned in CI, but there is no test suite and no privacy manifest yet (A16).
+- The app is compiled unsigned in CI and there is no test suite.
 - The offline index is loaded lazily and orphan payload files are swept at load; a payload written concurrently but not yet indexed may be swept and is then rewritten by `put`.
 - `cache_finished` is off by default while all other categories are on.

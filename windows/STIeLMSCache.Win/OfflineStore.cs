@@ -178,6 +178,11 @@ internal sealed class OfflineStore
                     // A failed read is retried by the next store call.
                     return;
                 }
+                catch (UnauthorizedAccessException)
+                {
+                    // Same for an index this process may not read.
+                    return;
+                }
             }
             lock (_lock)
             {
@@ -536,7 +541,10 @@ internal sealed class OfflineStore
     private List<string> EvictIfNeeded()
     {
         var victims = new List<string>();
-        if (_totalSize <= LimitBytes)
+        // One snapshot: the property takes the settings lock and the loop
+        // below would otherwise re-read it once per victim.
+        long limit = LimitBytes;
+        if (_totalSize <= limit)
         {
             return victims;
         }
@@ -545,11 +553,11 @@ internal sealed class OfflineStore
         // victim with a linear scan (no allocation, O(n)) beats sorting the
         // whole index (O(n log n) plus a full copy of it). A lowered limit
         // can need thousands of victims: after a few scans, sort the rest.
-        while (_totalSize > LimitBytes)
+        while (_totalSize > limit)
         {
             if (victims.Count >= 32)
             {
-                EvictBySort(victims, now);
+                EvictBySort(victims, now, limit);
                 break;
             }
             KeyValuePair<string, OfflineEntry>? best = null;
@@ -590,7 +598,7 @@ internal sealed class OfflineStore
     }
 
     /// <summary>One sort for a large overflow; the caller holds _lock.</summary>
-    private void EvictBySort(List<string> victims, long now)
+    private void EvictBySort(List<string> victims, long now, long limit)
     {
         foreach (KeyValuePair<string, OfflineEntry> victim in _index
                      .OrderBy(kv => now - kv.Value.Time > TtlMs ? 0 : 1)
@@ -598,7 +606,7 @@ internal sealed class OfflineStore
                      .ThenBy(kv => kv.Value.Time)
                      .ToList())
         {
-            if (_totalSize <= LimitBytes)
+            if (_totalSize <= limit)
             {
                 break;
             }
@@ -817,20 +825,14 @@ internal sealed class OfflineStore
     public void DemoteAll(int keepClass)
     {
         EnsureLoaded();
+        // Entries never escape the store, and every KeepClass read happens
+        // under _lock, so the class is updated in place instead of rebuilding
+        // one OfflineEntry (plus a key list) per entry.
         lock (_lock)
         {
-            foreach (string key in _index.Keys.ToList())
+            foreach (OfflineEntry entry in _index.Values)
             {
-                OfflineEntry old = _index[key];
-                _index[key] = new OfflineEntry
-                {
-                    File = old.File,
-                    Mime = old.Mime,
-                    Time = old.Time,
-                    Size = old.Size,
-                    KeepClass = keepClass,
-                    Encoding = old.Encoding
-                };
+                entry.KeepClass = keepClass;
             }
         }
         CompactIndex();

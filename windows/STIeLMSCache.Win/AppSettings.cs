@@ -45,6 +45,12 @@ internal static class AppSettings
     {
         lock (Lock)
         {
+            if (_path.Length == 0)
+            {
+                // Init failed (no profile directory): keep the values in
+                // memory instead of writing a stray ".tmp" next to the exe.
+                return;
+            }
             try
             {
                 var lines = new List<string>();

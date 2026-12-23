@@ -71,7 +71,11 @@ struct SiteCrawler {
     gint in_flight;
     gint processed;
     gboolean running;
-    gboolean prune_requested;
+    /* Tasks with seq <= prune_seq were queued before the last "What to
+     * cache" change and are re-checked when a worker pops them. New tasks
+     * have a higher seq, so the check stops once the old queue is drained
+     * instead of running for every pop until the crawl ends. */
+    guint64 prune_seq;
     gchar *stop_reason;
     gint workers_left;
     gint worker_count;
@@ -360,23 +364,29 @@ gboolean site_crawler_default_for(const gchar *key) {
     return !(g_strcmp0(key, "cache_finished") == 0 || g_strcmp0(key, "cache_video") == 0);
 }
 
+/* One key with the same default the menu uses (site_crawler_default_for), so
+ * the crawler and the "What to cache" checks cannot drift apart. */
+static gboolean crawl_setting(const gchar *key) {
+    return settings_get_bool(key, site_crawler_default_for(key));
+}
+
 static void crawl_config_from_settings(CrawlConfig *config) {
-    config->enrolled = settings_get_bool("cache_enrolled", TRUE);
-    config->finished = settings_get_bool("cache_finished", site_crawler_default_for("cache_finished"));
-    config->messages = settings_get_bool("cache_messages", TRUE);
-    config->notifications = settings_get_bool("cache_notifications", TRUE);
-    config->todo = settings_get_bool("cache_todo", TRUE);
-    config->calendar = settings_get_bool("cache_calendar", TRUE);
-    config->files = settings_get_bool("cache_files", TRUE);
-    config->other_pages = settings_get_bool("cache_other_pages", TRUE);
-    config->images = settings_get_bool("cache_images", TRUE);
-    config->styles = settings_get_bool("cache_styles", TRUE);
-    config->scripts = settings_get_bool("cache_scripts", TRUE);
-    config->docs = settings_get_bool("cache_docs", TRUE);
-    config->pdf = settings_get_bool("cache_pdf", TRUE);
-    config->video = settings_get_bool("cache_video", site_crawler_default_for("cache_video"));
-    config->audio = settings_get_bool("cache_audio", TRUE);
-    config->large_files = settings_get_bool("cache_large_files", TRUE);
+    config->enrolled = crawl_setting("cache_enrolled");
+    config->finished = crawl_setting("cache_finished");
+    config->messages = crawl_setting("cache_messages");
+    config->notifications = crawl_setting("cache_notifications");
+    config->todo = crawl_setting("cache_todo");
+    config->calendar = crawl_setting("cache_calendar");
+    config->files = crawl_setting("cache_files");
+    config->other_pages = crawl_setting("cache_other_pages");
+    config->images = crawl_setting("cache_images");
+    config->styles = crawl_setting("cache_styles");
+    config->scripts = crawl_setting("cache_scripts");
+    config->docs = crawl_setting("cache_docs");
+    config->pdf = crawl_setting("cache_pdf");
+    config->video = crawl_setting("cache_video");
+    config->audio = crawl_setting("cache_audio");
+    config->large_files = crawl_setting("cache_large_files");
 }
 
 /* --------------------------------------------------------------- network */
@@ -987,7 +997,7 @@ static gboolean take_task(SiteCrawler *crawler, CrawlTask *out) {
         }
         if (crawler->queue.size > 0) {
             task_heap_pop(&crawler->queue, out);
-            if (crawler->prune_requested) {
+            if (out->seq <= crawler->prune_seq) {
                 /* "What to cache" changed: drop disabled types lazily here on
                  * the worker instead of walking the heap on the main thread. */
                 CrawlConfig config;
@@ -1266,9 +1276,11 @@ void site_crawler_prune_queue(SiteCrawler *crawler) {
         return;
     }
     /* The queue is filtered lazily by the workers when they pop a task, so
-     * the GTK main thread never walks the heap while holding the lock. */
+     * the GTK main thread never walks the heap while holding the lock. The
+     * sequence marks exactly the tasks queued at this point: everything
+     * enqueued later is left alone. */
     g_mutex_lock(&crawler->lock);
-    crawler->prune_requested = TRUE;
+    crawler->prune_seq = crawler->sequence;
     g_cond_broadcast(&crawler->cond);
     g_mutex_unlock(&crawler->lock);
     debug_log_d("queue prune requested");

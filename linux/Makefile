@@ -25,6 +25,8 @@ CHECK_LAST_SEED  ?= 3
 CHECK_OPS        ?= 2000
 CHECK_ROUNDS     ?= 2
 CHECK_THREADS    ?= 4
+# Same warning policy as the app build, so the tests stay warning-clean too.
+CHECK_CFLAGS     ?= -O1 -g -Wall -Wextra -Wno-unused-parameter
 GLIB_CFLAGS      := $(shell pkg-config --cflags glib-2.0)
 GLIB_LIBS        := $(shell pkg-config --libs glib-2.0)
 
@@ -47,9 +49,9 @@ sti-elms: $(SRC) $(HDR) | check-deps
 
 check: sti-elms
 	mkdir -p $(CHECK_DIR)
-	$(CC) -O1 -g -I src tests/store_stress.c src/offline_store.c \
+	$(CC) $(CHECK_CFLAGS) -I src tests/store_stress.c src/offline_store.c \
 		$(GLIB_CFLAGS) $(GLIB_LIBS) -lz -lzstd -o $(CHECK_DIR)/store_stress
-	$(CC) -O1 -g -I src tests/store_threads.c src/offline_store.c \
+	$(CC) $(CHECK_CFLAGS) -I src tests/store_threads.c src/offline_store.c \
 		$(GLIB_CFLAGS) $(GLIB_LIBS) -lz -lzstd -o $(CHECK_DIR)/store_threads
 	STI_ELMS_DICT=$(ELMS_DICT) bash tests/run_stress.sh $(CHECK_DIR)/store_stress \
 		$(CHECK_FIRST_SEED) $(CHECK_LAST_SEED) $(CHECK_OPS) $(CHECK_ROUNDS) \

@@ -75,7 +75,7 @@ and usage commands. The short version:
 
 | Platform | Build |
 | --- | --- |
-| Android | `cd android` then `gradlew assembleDebug` (JDK 17+, Android SDK) |
+| Android | `cd android` then `.\gradlew assembleDebug` on Windows or `./gradlew assembleDebug` on macOS/Linux (JDK 17+, Android SDK) |
 | Windows | `dotnet build windows/STIeLMSCache.Win -c Release` (.NET 8 SDK) |
 | Linux | `cd linux` then `make` (GTK3, WebKitGTK 4.1, libsoup 3, libzstd) |
 | iOS / macOS | `cd ios` (or `macos`), `xcodegen generate`, build in Xcode |

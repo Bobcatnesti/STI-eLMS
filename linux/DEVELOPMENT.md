@@ -65,7 +65,7 @@ Makefile facts:
 
 **`OfflineStore` (offline_store.c)** is opaque outside the store. Internals: `GMutex lock`; atomic `ref_count`; `dir` and `index_path`; `GHashTable *index` mapping URL to `OfflineEntry { file, mime, time, size, keep_class, encoding }`; `GHashTable *file_refs` mapping payload file name to reference count; `total_size`; `max_bytes`; lazy-load flag `loaded`; `appends_since_compact`; `puts_in_flight`; immutable `ZSTD_CDict`/`ZSTD_DDict`.
 
-**`SiteCrawler` (site_crawler.c)**: `OfflineStore *store` (owns a reference), `start_url`, `user_agent`, `cookie_provider`, `require_wifi`, a copied `SiteCrawlerListener`, atomic `ref_count`, `GMutex lock` + `GCond cond`, a binary-heap `TaskHeap`, `seen` (64-bit hashes), `completed_ids`, counters (`cached`, `in_flight`, `processed`, `workers_left`), `running`, `stop_reason`, `prune_requested`, compiled `GRegex`es.
+**`SiteCrawler` (site_crawler.c)**: `OfflineStore *store` (owns a reference), `start_url`, `user_agent`, `cookie_provider`, `require_wifi`, a copied `SiteCrawlerListener`, atomic `ref_count`, `GMutex lock` + `GCond cond`, a binary-heap `TaskHeap`, `seen` (64-bit hashes), `completed_ids`, counters (`cached`, `in_flight`, `processed`, `workers_left`), `running`, `stop_reason`, the `sequence` counter and `prune_seq` watermark, compiled `GRegex`es.
 
 **Settings (settings.c)** is process-global: `GMutex settings_lock`, `GHashTable *settings_values`, `gchar *settings_path`. `settings_init` is idempotent via a function-static flag.
 
@@ -108,7 +108,7 @@ Makefile facts:
 - Hard limits: `CRAWL_MAX_PAGES` 20000 cached pages stops the crawl; `CRAWL_MAX_SEEN` 100000 seen URLs silently drops new links.
 - Stop: `site_crawler_stop` clears `running` and broadcasts, waking sleeps and queue waits. The last worker calls `finish_crawl`, which chooses a reason (`stop_reason`, "Finished" when queue and in-flight are empty, "Page limit reached", or "Stopped") and invokes the listener.
 - Listener callbacks run on worker threads. `main.c`'s `crawler_progress`/`crawler_finished` only copy the data and `g_idle_add` it; the idle handlers update the status line only if `crawl_generation` still matches. Progress is throttled to one report per second unless 5 new pages were cached or the paused state changed.
-- `site_crawler_prune_queue` only sets `prune_requested`; workers filter popped tasks against current settings, so the GTK thread never walks the heap.
+- `site_crawler_prune_queue` only sets `prune_seq` to the current task sequence; workers re-check tasks with `seq <= prune_seq` against current settings when they pop them, so the GTK thread never walks the heap and the check stops once the old queue is drained.
 
 ### 5.4 Serving from cache / offline fallback
 
@@ -139,7 +139,7 @@ Makefile facts:
 - Limit: `offline_store_new` uses 500 MB when the limit is <= 0; `offline_store_set_limit` clamps <= 0 to 1 byte and evicts/compacts immediately.
 - `offline_store_visit_entries` and the `offline_store_remove_matching` filter run with the store locked: callbacks must be quick and must not call back into the store. `remove_matching` returns the freed plain bytes and compacts when anything matched.
 - `offline_store_demote_all` rewrites every keep class and compacts to persist it. `offline_store_clear` unlinks every referenced payload once through `file_refs`, empties the index, unlinks `index.tsv`, and sweeps leftovers (skipped while a put is in flight).
-- Dictionary lookup: `$STI_ELMS_DICT` if it is a regular file, then `/usr/share/sti-elms/elms-dict.zstd`, `/usr/local/share/sti-elms/elms-dict.zstd`, `/app/share/sti-elms/elms-dict.zstd` (Flatpak). Both CDict and DDict must be created, otherwise the store keeps gzip. They are immutable and shared; each thread reuses its own `ZSTD_CCtx`/`ZSTD_DCtx` in `GPrivate` (freed at thread exit), because a level-19 context allocates a multi-MB workspace.
+- Dictionary lookup: `$STI_ELMS_DICT` if it is a regular file, then `/usr/share/sti-elms/elms-dict.zstd`, `/usr/local/share/sti-elms/elms-dict.zstd`, `/app/share/sti-elms/elms-dict.zstd` (Flatpak). An explicitly empty `$STI_ELMS_DICT` disables the dictionary entirely - that is how `make check` runs the gzip-fallback test even on a machine with the app installed - while a non-empty value that is not a readable file logs a warning and falls through to the installed paths. Both CDict and DDict must be created, otherwise the store keeps gzip. They are immutable and shared; each thread reuses its own `ZSTD_CCtx`/`ZSTD_DCtx` in `GPrivate` (freed at thread exit), because a level-19 context allocates a multi-MB workspace.
 - Ownership: `offline_store_ref`/`offline_store_free` use `g_atomic_ref_count`; the store is destroyed by the last reference. The UI, every crawler and the delete/clear workers each hold one.
 
 ## 7. Settings and menu surface
@@ -179,7 +179,7 @@ Threads: the GTK main thread; 1-2 crawler workers per crawler; short-lived `cach
 | Lock | Protects |
 | --- | --- |
 | `OfflineStore::lock` | `index`, `file_refs`, `total_size`, `max_bytes`, `loaded`, `appends_since_compact`, `puts_in_flight` (the dictionary pointers are immutable after creation) |
-| `SiteCrawler::lock` + `cond` | Queue, `seen`, `completed_ids`, counters, `running`, `stop_reason`, `workers_left`, `prune_requested` |
+| `SiteCrawler::lock` + `cond` | Queue, `seen`, `completed_ids`, counters, `running`, `stop_reason`, `workers_left`, `sequence`/`prune_seq` |
 | `AppState::cookie_lock` | The `SoupCookie*` snapshot read by crawler workers through `crawler_cookie_provider` |
 | `settings_lock` | Settings hash table and file writes |
 | `debug_lock` | The 300-line log queue |
@@ -223,7 +223,7 @@ Dependency installation and the basic commands are in `linux/PLATFORM_GUIDE.md`.
 
 - `all` (default): builds `sti-elms`.
 - `check-deps`: version checks; it is an order-only prerequisite of the link, so it runs first without forcing an LTO relink every time.
-- `check`: builds `tests/.check/store_stress` and `store_threads`, runs the stress test over seeds 1-3 (2000 ops, 2 rounds), one gzip-fallback run with `STI_ELMS_DICT=`, the threaded test (4 threads, 2000 ops) and the GUI smoke test. Override with `CHECK_FIRST_SEED`, `CHECK_LAST_SEED`, `CHECK_OPS`, `CHECK_ROUNDS`, `CHECK_THREADS`.
+- `check`: builds `tests/.check/store_stress` and `store_threads` with `CHECK_CFLAGS` (default `-O1 -g -Wall -Wextra -Wno-unused-parameter`), runs the stress test over seeds 1-3 (2000 ops, 2 rounds), one gzip-fallback run with `STI_ELMS_DICT=` (empty disables the dictionary), the threaded test (4 threads, 2000 ops) and the GUI smoke test. Override with `CHECK_FIRST_SEED`, `CHECK_LAST_SEED`, `CHECK_OPS`, `CHECK_ROUNDS`, `CHECK_THREADS`, `CHECK_CFLAGS`.
 - `clean`: removes the binary and `tests/.check`.
 - `install`: binary, desktop file, icon and dictionary.
 
@@ -232,7 +232,7 @@ Tests:
 - `tests/store_stress.c` is a model-checked stress test of the store: put/update/evict/reload/clear plus remove-matching, entry visits, TTL ordering, legacy 6-column and gzip indexes, compression/dedupe, tombstones after eviction, demotion, and index compaction. It is not part of the default build.
 - `tests/store_threads.c` runs concurrent put/read/has/set_limit/clear on private URLs plus a few shared ones, with a barrier periodically cross-checking count, bytes, content and MIME against per-thread models.
 - `tests/run_stress.sh <binary> <first> <last> <ops> <rounds> <log>` runs one seed per invocation and exits non-zero if any seed failed.
-- `tests/gui_smoke.sh` needs `xvfb-run`, `dbus-run-session`, `xwininfo`, `pgrep`/`pkill`, `ps` and `setsid`, plus a built `./sti-elms`. It uses a private HOME and Xvfb display, runs the app for 10 s in its own session, expects the timeout wrapper to report 124 (app survived), asserts "STI eLMS" is in the window tree, prints stderr, and kills only leftovers belonging to the app's own session.
+- `tests/gui_smoke.sh` needs `xvfb-run`, `dbus-run-session`, `xwininfo`, `pgrep`/`pkill`, `ps`, `setsid` (util-linux) and `timeout` (coreutils), plus a built `./sti-elms`. It uses a private HOME and Xvfb display, runs the app for 10 s in its own session, expects the timeout wrapper to report 124 (app survived), asserts "STI eLMS" is in the window tree, prints stderr, and kills only leftovers belonging to the app's own session.
 - ASan/UBSan builds are documented in `linux/PLATFORM_GUIDE.md`. ThreadSanitizer is not useful with stock GLib: it cannot see GLib's futex-based `GMutex` and reports false races.
 
 Packaging: `packaging/linux/build-deb.sh <version> <binary>` stages `/usr/bin/sti-elms`, the desktop file, icon and dictionary, and writes a `sti-elms_<version>_<arch>.deb` whose Depends are GLib >= 2.74, GTK >= 3.24, WebKitGTK 4.1 >= 2.40, libsoup >= 3.4 and libzstd. `packaging/linux/ph.sti.elmscache.yml` is the Flatpak manifest (runtime `org.gnome.Platform` 46): it builds `make -C linux` and installs the binary, desktop file, icon and dictionary under `/app`; finish args include network, IPC, Wayland/X11, PulseAudio, DRI, `xdg-download` and notifications.
@@ -263,7 +263,6 @@ CI: `.github/workflows/build-release.yml` has a `linux` matrix on `ubuntu-latest
 - Session-expiry detection is URL-based: a redirect off `sti.edu` to a non-login host is not stored but does not stop the crawl.
 - After 3 rate-limit retries a URL is dropped silently (debug log only).
 - `CRAWL_MAX_SEEN` is global and silent: once 100000 canonical URLs were enqueued, new links are ignored even if the page limit is far away.
-- `prune_requested` is set but never cleared, so after the first "What to cache" change every popped task keeps re-running the settings check and MIME guess.
 - TTL is not a timer: 30-day-old entries stay on disk until space is needed.
 - `offline_store_put` returning FALSE can mean "rejected" or "stored but immediately evicted"; the crawler only counts TRUE.
 - Menu usage labels walk the whole index under the store lock each time the menu opens; a huge cache makes that visible.

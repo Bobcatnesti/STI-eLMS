@@ -79,15 +79,18 @@ runs the desktop store check; the Apple jobs assert both slices with `lipo`.
 
 ### Versioning
 
-Versions are derived from the CI run number, not from a file in the repo:
+Most versions are derived from the CI run number rather than a file in the
+repo:
 
 - Release tag: `v0.1.<run_number>`.
 - Windows MSI ProductVersion: `0.1.<run_number>` - it must increase every
   release or the MSI refuses to install over a newer one ("A newer version is
   already installed").
 - Linux `.deb`: `1.0.<run_number>`.
-- Android: `versionCode`/`versionName` from the Gradle config.
-- Flatpak: metadata in `packaging/linux/ph.sti.elmscache.yml`.
+- Android is the exception: `versionCode`/`versionName` are fixed in
+  `android/app/build.gradle.kts` and do not follow the run number.
+- Flatpak has no version of its own: `packaging/linux/ph.sti.elmscache.yml`
+  carries none, and the bundle is identified only by its release file name.
 
 When building an MSI by hand, pass `-Version` and `-Arch` (`x64`, `x86` or
 `arm64`) to `packaging/windows/build-msi.ps1`.
@@ -115,7 +118,7 @@ Apple has no checked-in tests yet.
 3. Old `encoding 2` entries were compressed with the old dictionary. A
    mismatched dictionary can make them unreadable - clear the cache first, or
    keep the old dictionary until the cache has turned over.
-4. Apple apps are unaffected (gzip only).
+4. Apple apps are unaffected (no dictionary compression).
 
 ### Regenerate icons
 
@@ -128,9 +131,9 @@ Apple has no checked-in tests yet.
 
 The settings key must be identical on every platform. Touch:
 
-- Android: `strings.xml`, the menu in `MainActivity.java`, classification in
-  `SiteCrawler.java`.
-- Windows: the system menu in `Program.cs`, `SiteCrawler.cs`.
+- Android: the menu labels in `MainActivity.java` (`addCacheItem`), and
+  classification in `SiteCrawler.java`.
+- Windows: the system menu in `MainForm.cs`, `SiteCrawler.cs`.
 - Linux: `settings.c/h`, the menu in `main.c`, `site_crawler.c`.
 - Apple: `Settings.swift` and `SiteCrawler.swift` - in **both** `ios/` and
   `macos/`, byte-for-byte identical.
@@ -188,7 +191,7 @@ When eLMS changes markup or login flow:
 | Linux build fails | Missing dev packages, or GLib < 2.74 / WebKitGTK < 2.40 / libsoup < 3.4 |
 | Apple build fails | It has never been compiled on Windows - fix the compiler errors in Xcode |
 | Android APK won't install | Enable "install unknown apps" for the file manager/browser used |
-| Cache shows smaller sizes than the original files | The index stores the size of the stored (compressed) bytes |
+| Cache shows smaller sizes than the original files | On Android and Windows the index stores the size of the stored (compressed) bytes; Linux and the Apple apps store the plain size |
 | Release is missing an artifact | A manual run used `allow_partial_release`; check the individual build job |
 
 ## Known limitations
@@ -211,7 +214,7 @@ The detailed per-platform list lives in each `<platform>/DEVELOPMENT.md`
 | --- | --- |
 | Android | Low-severity crawler/store items (see TODOs F-15..F-42); menu size scan walks the whole index on the UI thread |
 | Windows | Store lookups run on the UI thread while intercepting (F31); stale index lines until compaction; the cache-limit dialog clamps hand-edited values to 100 MB |
-| Linux | No request interception (best-effort offline); heuristic session detection; `CRAWL_MAX_SEEN` cap is silent; `prune_requested` is never cleared |
+| Linux | No request interception (best-effort offline); heuristic session detection; `CRAWL_MAX_SEEN` cap is silent |
 | iOS / macOS | Compiled unsigned in CI, no tests; best-effort offline; encoding 2 unreadable; downloads buffered before size checks; shared sources duplicated by hand |
 
 ## Auditing

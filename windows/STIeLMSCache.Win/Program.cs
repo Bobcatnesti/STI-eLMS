@@ -45,7 +45,20 @@ internal static class Program
             e.SetObserved();
         };
 
-        Application.Run(new MainForm());
+        try
+        {
+            Application.Run(new MainForm());
+        }
+        finally
+        {
+            // Disposing the mutex while owning it would abandon it; release it
+            // so the next launch takes it cleanly instead of through the
+            // AbandonedMutexException path reserved for a crashed instance.
+            if (owned)
+            {
+                mutex.ReleaseMutex();
+            }
+        }
     }
 
     private static void ReportFatal(Exception? error, bool terminating)

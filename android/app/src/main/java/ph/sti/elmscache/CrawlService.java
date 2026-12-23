@@ -190,11 +190,12 @@ public class CrawlService extends Service {
 
     private String storageLine(int queued) {
         OfflineStore store = OfflineStore.getInstance(this);
-        long usedMb = store.bytes() / (1024 * 1024);
+        long used = store.bytes();
+        long usedMb = used / (1024 * 1024);
         long limitMb = Math.max(1, store.limitBytes() / (1024 * 1024));
         long entries = Math.max(1, store.count());
-        long avgBytes = store.bytes() / entries;
-        long estMb = Math.min(limitMb, (store.bytes() + queued * avgBytes) / (1024 * 1024));
+        long avgBytes = used / entries;
+        long estMb = Math.min(limitMb, (used + queued * avgBytes) / (1024 * 1024));
         return "Storage " + usedMb + " / " + limitMb + " MB \u00b7 est. " + estMb + " MB";
     }
 

@@ -244,8 +244,9 @@ url \t file \t mime \t time \t size \t keepClass \t encoding
 ```
 
 `file` is the payload name, `time` is Unix milliseconds, `size` is the stored (post-compression) byte
-count, and `encoding` is `0` raw, `1` legacy gzip or `2` zstd with the shared dictionary. Older
-6-column lines parse as raw with keep class 0; unknown encoding codes also mean raw. Payload file
+count, and `encoding` is `0` raw, `1` legacy gzip or `2` zstd with the shared dictionary. Older lines
+with five or six columns parse with a missing keep class as 0 and a missing encoding as raw; unknown
+encoding codes also mean raw. Payload file
 names are the lowercase hex SHA-1 of the stored bytes, so identical payloads share one file.
 
 Textual MIME types (`text/`, html, xml, json, javascript, css, svg) are compressed with zstd level 3
@@ -285,14 +286,16 @@ account switches, `ApplyLimit` from the cache-limit dialog, and `Clear` from the
 
 `tests/StoreCheck` exercises the real `OfflineStore.cs` against a temp directory: zstd round trip and
 reload, legacy gzip, dedupe, raw binaries, the old 6-column index, eviction with shared files,
-self-eviction, deferred compaction, missing or corrupt payloads, `RemoveMatching`, TTL-first eviction
-and concurrent writers plus a reader.
+self-eviction, deferred compaction, missing or corrupt payloads, `RemoveMatching`, `DemoteAll` (the
+index is rewritten with the new keep class), `ApplyLimit` evicting the lowest keep classes first
+(through the sort path on a large overflow), TTL-first eviction and concurrent writers plus a reader.
 
 ## 7. Settings and menu surface
 
 Settings are stored as `key=value` lines in `%LOCALAPPDATA%\STI eLMS Cache\settings.conf`, the same
 keys as the Android app. `Save` writes a temp file and swaps it in (`File.Replace` or `File.Move`), so a
 crash cannot truncate the file; failures are logged and the value stays in memory for the session.
+When `Init` failed (no profile directory), values stay in memory and nothing is written to disk.
 
 | Key | Property | Default | Consumer |
 | --- | --- | --- | --- |

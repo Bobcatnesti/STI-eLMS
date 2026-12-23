@@ -851,6 +851,8 @@ public class MainActivity extends Activity {
                 Toast.makeText(this, "Storage permission is needed to save the file", Toast.LENGTH_SHORT).show();
             }
             pendingDownloadUrl = null;
+            pendingDownloadDisposition = null;
+            pendingDownloadMime = null;
         }
     }
 
@@ -859,7 +861,7 @@ public class MainActivity extends Activity {
         layout.setOrientation(LinearLayout.VERTICAL);
         layout.setGravity(Gravity.CENTER);
         layout.setBackgroundColor(0xFFFFFFFF);
-        int pad = (int) (24 * getResources().getDisplayMetrics().density);
+        int pad = dp(24);
         layout.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
@@ -934,6 +936,7 @@ public class MainActivity extends Activity {
         button.postDelayed(fadeMenuButton, 4000);
     }
 
+    @SuppressWarnings("deprecation") // NetworkInfo: the only API on 21-22, kept for minSdk 21.
     private boolean isOnline() {
         // shouldInterceptRequest asks for every resource: memoize briefly.
         long now = System.currentTimeMillis();
@@ -941,6 +944,9 @@ public class MainActivity extends Activity {
             return networkOnline;
         }
         ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) {
+            return false;
+        }
         NetworkInfo info = cm.getActiveNetworkInfo();
         boolean online = info != null && info.isConnected();
         networkOnline = online;
@@ -1207,8 +1213,11 @@ public class MainActivity extends Activity {
                             + " wifi-only=" + prefs.getBoolean("wifi_only", true)
                             + " auto-crawl=" + prefs.getBoolean("auto_crawl", true)
                             + " limit=" + prefs.getInt("cache_limit_mb", 500) + "MB");
-                    DebugLog.d("store before crawl: " + offlineStore.count() + " entries, "
-                            + offlineStore.bytes() / (1024 * 1024) + " MB");
+                    if (DebugLog.isEnabled()) {
+                        // Reading the store can parse the index: only when logging.
+                        DebugLog.d("store before crawl: " + offlineStore.count() + " entries, "
+                                + offlineStore.bytes() / (1024 * 1024) + " MB");
+                    }
                     if (CrawlService.start(this, startUrl, requireWifi)) {
                         Toast.makeText(this, "Caching site", Toast.LENGTH_SHORT).show();
                     }

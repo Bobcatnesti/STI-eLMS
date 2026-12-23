@@ -499,16 +499,6 @@ extension WebController: WKNavigationDelegate {
             decisionHandler(.allow)
             return
         }
-        if navigationAction.targetFrame?.isMainFrame != false, !url.isFileURL {
-            Task { @MainActor in
-                self.lastRequestedURL = url
-                // Only remember real LMS pages: a login page (Entra, /log_in)
-                // is not a useful crawl seed (A2-07).
-                if Self.isSTIURL(url) {
-                    self.lastRemoteURL = url
-                }
-            }
-        }
         // Locally previewed offline pages.
         if url.isFileURL {
             decisionHandler(.allow)
@@ -518,6 +508,7 @@ extension WebController: WKNavigationDelegate {
             // The user chose "Open in App" after the system opener failed:
             // let exactly that navigation through.
             if navigationAction.targetFrame?.isMainFrame != false, InAppNavigation.consume(url) {
+                rememberRequest(url)
                 decisionHandler(.allow)
                 return
             }
@@ -531,12 +522,30 @@ extension WebController: WKNavigationDelegate {
             }
             return
         }
+        if navigationAction.targetFrame?.isMainFrame != false {
+            rememberRequest(url)
+        }
         // A link marked for download must not navigate the web view.
         if navigationAction.shouldPerformDownload {
             decisionHandler(.download)
             return
         }
         decisionHandler(.allow)
+    }
+
+    /// Records the page the web view is about to load: reload() and the
+    /// offline fallback target it. External links handed to the system opener
+    /// are not recorded - they are never loaded here, and a later retry must
+    /// not pull them into the app silently.
+    private nonisolated func rememberRequest(_ url: URL) {
+        Task { @MainActor in
+            self.lastRequestedURL = url
+            // Only remember real LMS pages: a login page (Entra, /log_in)
+            // is not a useful crawl seed (A2-07).
+            if Self.isSTIURL(url) {
+                self.lastRemoteURL = url
+            }
+        }
     }
 
     nonisolated func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
@@ -780,7 +789,8 @@ extension WebController: WKUIDelegate {
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
         if let url = navigationAction.request.url {
             Task { @MainActor in
-                webView.load(URLRequest(url: url))
+                // Same cache policy as every other in-app load.
+                webView.load(self.request(for: url))
             }
         }
         return nil

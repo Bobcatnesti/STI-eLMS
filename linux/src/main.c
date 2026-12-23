@@ -55,7 +55,6 @@ static const CacheItem CACHE_ITEMS[] = {
 #define CACHE_ITEM_COUNT G_N_ELEMENTS(CACHE_ITEMS)
 
 typedef struct {
-    GtkApplication *gtk_app;
     GtkWidget *window;
     GtkWidget *offline_bar;
     GtkWidget *status_label;
@@ -1837,6 +1836,19 @@ static void report_engine_unavailable(void) {
     gtk_widget_destroy(dialog);
 }
 
+/* Startup failed before a window existed: drop everything on_activate created
+ * (on_window_destroy never runs) and quit. */
+static void abort_activation(GtkApplication *gtk_app) {
+    if (app.store != NULL) {
+        offline_store_free(app.store);
+        app.store = NULL;
+    }
+    g_clear_pointer(&app.offline_render_dir, g_free);
+    g_clear_object(&app.context);
+    g_clear_object(&app.data_manager);
+    g_application_quit(G_APPLICATION(gtk_app));
+}
+
 static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
     if (app.window != NULL) {
         gtk_window_present(GTK_WINDOW(app.window));
@@ -1852,8 +1864,6 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
         gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
             GTK_STYLE_PROVIDER(app.chrome_css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
-
-    app.gtk_app = gtk_app;
 
     gchar *data_dir = g_build_filename(g_get_user_data_dir(), "STIeLMSCache", NULL);
     gchar *cache_dir = g_build_filename(g_get_user_cache_dir(), "STIeLMSCache", NULL);
@@ -1876,10 +1886,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
         : NULL;
     if (app.context == NULL) {
         report_engine_unavailable();
-        offline_store_free(app.store);
-        app.store = NULL;
-        g_clear_object(&app.data_manager);
-        g_application_quit(G_APPLICATION(gtk_app));
+        abort_activation(gtk_app);
         g_free(data_dir);
         g_free(cache_dir);
         return;
@@ -1892,11 +1899,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
         /* g_object_new normally cannot fail, but a broken engine install must
          * end in a message with guidance, not in a NULL dereference below. */
         report_engine_unavailable();
-        offline_store_free(app.store);
-        app.store = NULL;
-        g_clear_object(&app.context);
-        g_clear_object(&app.data_manager);
-        g_application_quit(G_APPLICATION(gtk_app));
+        abort_activation(gtk_app);
         g_free(data_dir);
         g_free(cache_dir);
         return;

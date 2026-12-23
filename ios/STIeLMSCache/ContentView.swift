@@ -111,8 +111,9 @@ struct ContentView: View {
         // Set synchronously: the flags only flip in async callbacks, so a
         // double tap could otherwise start two crawlers.
         crawlPending = true
-        // TODO(A11): these closures capture the view's state wrappers; audit
-        // for retain cycles if the crawler can outlive the view.
+        // The crawler retains these closures (and through them the view's
+        // state wrappers), but onFinished always runs when a crawl ends and
+        // clears `crawler` below, so the cycle does not outlive the crawl.
         // Never crawl the anonymous portal: require an eLMS session first.
         web.isLoggedOut { loggedOut in
             if loggedOut {
@@ -267,6 +268,7 @@ struct CacheMenu: View {
                 .font(.system(size: 16, weight: .semibold))
                 .padding(10)
                 .background(.ultraThinMaterial, in: Circle())
+                .accessibilityLabel("Cache settings")
         }
         .padding()
         .alert(pendingDeletion?.label ?? "Delete cached content",

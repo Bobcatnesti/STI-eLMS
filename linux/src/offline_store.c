@@ -5,6 +5,7 @@
 #include <glib/gstdio.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
 #include <zstd.h>
@@ -218,10 +219,15 @@ static GBytes *gzip_decompress(const gchar *data, gsize length, gsize max_length
 }
 
 /* Locates the trained eLMS dictionary: $STI_ELMS_DICT wins, then the paths
- * the Linux packages install it to. NULL when none exists (gzip fallback). */
+ * the Linux packages install it to. An explicitly empty $STI_ELMS_DICT
+ * disables it (that is how make check runs the gzip-fallback test even on a
+ * machine with the app installed). NULL when none exists. */
 static gchar *find_dictionary_path(void) {
     const gchar *env = g_getenv(DICT_ENV);
-    if (env != NULL && *env != '\0') {
+    if (env != NULL) {
+        if (*env == '\0') {
+            return NULL; /* explicitly disabled */
+        }
         if (g_file_test(env, G_FILE_TEST_IS_REGULAR)) {
             return g_strdup(env);
         }
@@ -621,10 +627,21 @@ gchar *offline_store_mime_of(OfflineStore *store, const gchar *url) {
     return mime;
 }
 
-/* Reads a whole open file description. NULL on a read error. */
+/* Reads a whole open file description. NULL on a read error. The size of a
+ * regular file is known up front, so the buffer is allocated once instead of
+ * growing by doubling and copying the data already read. */
 static gchar *read_fd(gint fd, gsize *out_length) {
-    gsize size = 0;
     gsize capacity = 64 * 1024;
+    GStatBuf stat_buf;
+    if (fstat(fd, &stat_buf) == 0 && S_ISREG(stat_buf.st_mode)) {
+        /* The cast can wrap on 32-bit for a >4 GB file: only trust it when
+         * the result is still positive. */
+        gsize hint = (gsize)stat_buf.st_size;
+        if (hint > 0) {
+            capacity = hint;
+        }
+    }
+    gsize size = 0;
     gchar *buffer = g_malloc(capacity);
     for (;;) {
         if (size == capacity) {

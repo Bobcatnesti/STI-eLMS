@@ -7,7 +7,8 @@
  * bytes, 1 for gzip (legacy, still readable) and 2 for zstd compressed with
  * the trained eLMS dictionary; read() always returns the plain bytes. The
  * dictionary is looked up once per store from $STI_ELMS_DICT or the installed
- * path (/usr/share/sti-elms/elms-dict.zstd); without it textual payloads fall
+ * path (/usr/share/sti-elms/elms-dict.zstd); an explicitly empty
+ * $STI_ELMS_DICT disables it. Without it textual payloads fall
  * back to gzip. File names are the SHA1 of the stored bytes, so identical
  * content is stored once and shared.
  * Thread-safe: the crawler writes from worker threads while the UI reads.
@@ -39,6 +40,9 @@ gint offline_store_count(OfflineStore *store);
 gint64 offline_store_bytes(OfflineStore *store);
 gchar *offline_store_mime_of(OfflineStore *store, const gchar *url);
 GBytes *offline_store_read(OfflineStore *store, const gchar *url);
+/* TRUE when the entry is in the store afterwards. FALSE means the payload was
+ * rejected (too big, write error) or was evicted again immediately by its own
+ * eviction pass: the two cases are not distinguished. */
 gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *mime,
                            GBytes *data, gint keep_class);
 

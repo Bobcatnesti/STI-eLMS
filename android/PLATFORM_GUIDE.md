@@ -1,6 +1,6 @@
 # Android app (primary target)
 
-Native WebView wrapper, no third-party runtime dependencies.
+Native WebView wrapper; the only third-party runtime dependency is zstd-jni.
 
 - Package: `ph.sti.elmscache`
 - minSdk 21 (Android 5.0), targetSdk 34, compileSdk 35
@@ -13,7 +13,7 @@ Requires JDK 17+ and the Android SDK (`local.properties` points at it).
 
 ```powershell
 $env:JAVA_HOME = "C:\Program Files\Eclipse Adoptium\jdk-21.0.13.10002-hotspot"
-gradle assembleDebug  # or assembleRelease (minified, signed with the debug key)
+.\gradlew assembleDebug  # or assembleRelease (minified, signed with the debug key)
 ```
 
 Output: `app/build/outputs/apk/debug/app-debug.apk` and

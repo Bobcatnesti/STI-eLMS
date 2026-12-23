@@ -50,10 +50,10 @@ preview is showing), and stores pages/assets in
 content-addressed SHA1 file names: identical payloads are stored once and
 shared, and text pages are compressed at rest (encoding 1 via the Compression
 framework; 0 is raw and the column is absent on old index lines) - the same
-format as the Android, Windows and Linux apps. The Linux app also writes encoding 2 (zstd + a trained eLMS
-dictionary); Apple's Compression framework has no dictionary API, so the
-Apple apps keep gzip and cannot read encoding 2 (TODO when a system API
-exists).
+format as the Android, Windows and Linux apps. The Linux, Android and Windows
+apps also write encoding 2 (zstd + a trained eLMS dictionary); Apple's
+Compression framework has no dictionary API, so the Apple apps keep encoding 1
+(zlib) and cannot read encoding 2 (TODO when a system API exists).
 When the cache exceeds the limit,
 entries with the lowest keep class (finished courses first, then other pages,
 files, calendar, to-do, notifications, messages, enrolled courses) are evicted.
@@ -123,7 +123,8 @@ Everything is enabled by default except "Finished course", matching Windows.
 
 ## Not verified here
 
-This project was written on Windows and has never been compiled. On a Mac:
+This project was written on Windows and has never been compiled on this
+machine (CI builds it unsigned on macOS runners). On a Mac:
 
 1. `xcodegen generate`, then build in Xcode and fix anything the compiler flags.
 2. Log in through Entra ID and confirm the session persists across launches.

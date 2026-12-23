@@ -53,6 +53,8 @@ internal static class Program
             MissingPayloadLineIsDropped();
             CorruptCompressedPayloadIsRefused();
             RemoveMatchingPrunesSharedFiles();
+            DemoteAllRewritesKeepClass();
+            ApplyLimitEvictsByPriority();
             TtlEvictsExpiredFirst();
             ConcurrentWritersAndReader();
         }
@@ -372,6 +374,60 @@ internal static class Program
         Check(store.Bytes == other.Length, "byte total matches the remaining entry");
     }
 
+    private static void DemoteAllRewritesKeepClass()
+    {
+        Console.WriteLine("-- demote all entries");
+        string dir = NewDir("demote");
+        var store = new OfflineStore(dir);
+        byte[] page = Encoding.UTF8.GetBytes(HtmlPage(4 * 1024));
+        const string urlA = "https://elms.sti.edu/demote/a";
+        const string urlB = "https://elms.sti.edu/demote/b";
+        store.Put(urlA, "text/html", page, 7);
+        store.Put(urlB, "text/html", page, 7);
+        Check(IndexKeepClassColumn(dir, urlA) == "7", "keep class stored");
+
+        store.DemoteAll(-1);
+        Check(IndexKeepClassColumn(dir, urlA) == "-1", "index rewritten with the new class");
+        Check(IndexKeepClassColumn(dir, urlB) == "-1", "every entry demoted");
+
+        var reloaded = new OfflineStore(dir);
+        Check(reloaded.Count == 2, "demoted entries reload");
+        Check(reloaded.Read(urlA)!.SequenceEqual(page), "demoted entry still reads identical bytes");
+    }
+
+    private static void ApplyLimitEvictsByPriority()
+    {
+        Console.WriteLine("-- apply limit evicts lowest keep class first");
+        AppSettings.CacheLimitMb = 500; // store freely first
+        try
+        {
+            string dir = NewDir("applylimit");
+            var store = new OfflineStore(dir);
+            const int entries = 64;
+            for (int i = 0; i < entries; i++)
+            {
+                store.Put("https://elms.sti.edu/p/" + i, "application/octet-stream",
+                    RandomBytes(64 * 1024, seed: 200 + i), i % 8);
+            }
+            Check(store.Bytes == entries * 64L * 1024, "all entries stored first");
+
+            AppSettings.CacheLimitMb = 1; // 1 MB = 16 payloads
+            store.ApplyLimit();
+            Check(store.Bytes <= 1024L * 1024, $"store fits the limit ({store.Bytes} bytes)");
+            // Eviction takes the lowest keep class first: with 64 entries of
+            // classes 0-7 and room for 16, exactly the class 6 and 7 survive.
+            bool classesKept = Enumerable.Range(0, entries).All(i =>
+                store.Has("https://elms.sti.edu/p/" + i) == (i % 8 >= 6));
+            Check(classesKept, "only the highest keep classes survive");
+            var reloaded = new OfflineStore(dir);
+            Check(reloaded.Count == 16, $"reload matches the survivors ({reloaded.Count})");
+        }
+        finally
+        {
+            AppSettings.CacheLimitMb = 500;
+        }
+    }
+
     private static void TtlEvictsExpiredFirst()
     {
         Console.WriteLine("-- 30-day TTL: expired entries evicted first");
@@ -510,6 +566,19 @@ internal static class Program
             if (parts.Length >= 2 && parts[0] == url)
             {
                 return parts.Length > 6 ? parts[6] : "0";
+            }
+        }
+        return null;
+    }
+
+    private static string? IndexKeepClassColumn(string dir, string url)
+    {
+        foreach (string line in File.ReadLines(Path.Combine(dir, "index.tsv")))
+        {
+            string[] parts = line.Split('\t');
+            if (parts.Length >= 2 && parts[0] == url)
+            {
+                return parts.Length > 5 ? parts[5] : "0";
             }
         }
         return null;

@@ -4,8 +4,6 @@ options:
   deploymentTarget:
     iOS: "15.0"
   createIntermediateGroups: true
-  # TODO(A16): add a PrivacyInfo.xcprivacy privacy manifest before App Store
-  # submission.
   # TODO(A23): API availability has never been checked by a compiler; build
   # against the iOS 15 deployment target on a Mac and fix any warnings.
 settings:

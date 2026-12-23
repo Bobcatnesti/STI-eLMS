@@ -11,16 +11,19 @@ WebKitGTK development packages.
 - Fedora: `sudo dnf install gcc make pkgconf gtk3-devel webkit2gtk4.1-devel libsoup3-devel libzstd-devel`
 - Arch: `sudo pacman -S base-devel pkgconf gtk3 webkit2gtk-4.1 libsoup3 zstd`
 
-Minimum versions (checked by `make check-deps` and declared in the .deb):
+Minimum versions (all declared in the .deb):
 
-- GLib >= 2.74 (`G_APPLICATION_DEFAULT_FLAGS`)
-- WebKitGTK 4.1 >= 2.40 (`webkit_web_view_evaluate_javascript`)
+- GLib >= 2.74 (`G_APPLICATION_DEFAULT_FLAGS`) - checked by `make check-deps`
+- WebKitGTK 4.1 >= 2.40 (`webkit_web_view_evaluate_javascript`) - checked by
+  `make check-deps`
 - libsoup 3 >= 3.4 (`SoupMessage::restarted` re-scopes the Cookie header
   after redirects; older versions would silently leak the session cookie to
-  a redirect target)
-- GTK 3 >= 3.24
+  a redirect target) - checked by `make check-deps`
+- GTK 3 >= 3.24 - enforced by the .deb dependency only; `make check-deps`
+  does not check it (it covers webkit2gtk-4.1, glib-2.0, libsoup-3.0 and
+  libzstd)
 
-For the test scripts: `sudo apt install xvfb x11-utils dbus procps` (plus a
+For the test scripts: `sudo apt install xvfb x11-utils dbus procps util-linux coreutils` (plus a
 compiler and `pkg-config`).
 
 ## Build, run, install
@@ -116,7 +119,8 @@ Textual payloads are compressed with zstd level 19 and the trained eLMS
 dictionary (`elms-dict.zstd`). `make install` puts it in
 `$(PREFIX)/share/sti-elms/`; the app also looks in `/usr/share/sti-elms/`,
 `/usr/local/share/sti-elms/` and `/app/share/sti-elms/` (Flatpak), and
-`STI_ELMS_DICT=/path/to/elms-dict.zstd` overrides all of them. Without the
+`STI_ELMS_DICT=/path/to/elms-dict.zstd` overrides all of them. An explicitly
+empty `STI_ELMS_DICT=` disables the dictionary instead. Without the
 dictionary the store falls back to gzip, and old gzip entries stay readable
 either way.
 
@@ -135,10 +139,11 @@ and a status message says so.
 
 `make check` builds and runs everything below in one command: the stress
 test over seeds 1-3 with the dictionary (`assets/elms-dict.zstd`, when
-present), one gzip-fallback run, the threaded test and the GUI smoke test.
-Seeds, ops, rounds and thread count can be overridden (`CHECK_FIRST_SEED`,
-`CHECK_LAST_SEED`, `CHECK_OPS`, `CHECK_ROUNDS`, `CHECK_THREADS`). The GUI
-part needs the test tools listed above.
+present), one gzip-fallback run (`STI_ELMS_DICT=` disables the dictionary),
+the threaded test and the GUI smoke test. Seeds, ops, rounds and thread
+count can be overridden (`CHECK_FIRST_SEED`, `CHECK_LAST_SEED`, `CHECK_OPS`,
+`CHECK_ROUNDS`, `CHECK_THREADS`). The GUI part needs the test tools listed
+above.
 
 `tests/store_stress.c` is a model-checked stress test of the offline store
 (put/update/evict/reload/clear plus remove-matching, entry visits and TTL
@@ -177,8 +182,9 @@ cc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I src \
 a private D-Bus session, asserts the main window appeared and the app survived
 the full 10 s, prints stderr, checks for leftover processes in the app's own
 session (killing only those), and always cleans up its temporary files and
-HOME (needs `xvfb-run`, `dbus-run-session`, `xwininfo`, `setsid` and
-`pgrep`/`pkill`; build the app first). It exits non-zero on failure.
+HOME (needs `xvfb-run`, `dbus-run-session`, `xwininfo`, `setsid`, `pgrep`/`pkill`,
+`ps` and `timeout` from coreutils; build the app first). It exits non-zero on
+failure.
 
 ## Audit notes
 

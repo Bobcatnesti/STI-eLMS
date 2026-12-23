@@ -44,6 +44,7 @@ Files under `macos/STIeLMSCache/`:
 | `WebView.swift` | `WebController` (WKWebView owner), navigation/UI/download delegates, `WebView` representable | No |
 | `DebugLogView.swift` | Debug log sheet with Share and Save | No |
 | `Info.plist` | Bundle metadata | No |
+| `PrivacyInfo.xcprivacy` | Privacy manifest (no tracking or collected data; UserDefaults and file-timestamp API reasons) | No |
 | `SiteCrawler.swift` | Breadth-first crawler and `CookieJar` | Yes |
 | `OfflineStore.swift` | TSV index + content-addressed payload store | Yes |
 | `Settings.swift` | `Settings`, `CacheItem`, `AppModel` | Yes |
@@ -53,8 +54,8 @@ Files under `macos/STIeLMSCache/`:
 **Duplication rule:** the five shared Swift files are kept byte-for-byte
 identical between `ios/` and `macos/`. Every fix to them must be applied to
 both copies - there is no shared framework or symlink. The macOS-specific
-files (`ContentView`, `WebView`, `DebugLogView`, the app entry point and
-`Info.plist`) are where platform behavior belongs.
+files (`ContentView`, `WebView`, `DebugLogView`, the app entry point,
+`Info.plist` and `PrivacyInfo.xcprivacy`) are where platform behavior belongs.
 
 `Info.plist` only carries the usual bundle keys (display name "STI eLMS",
 `NSHighResolutionCapable`, `NSPrincipalClass` = `NSApplication`,
@@ -71,21 +72,22 @@ means replacing the macOS PNGs by hand.
 ## 3. Entry point and lifecycle
 
 `STIeLMSCacheApp` (`@main struct ... : App`) is the only entry point. Its
-`init()` runs before any scene is created and does four things:
+`init()` runs before any scene is created and does three things:
 
-1. `OfflineStore.shared.clearPreviewFiles()` - drop preview temp files left by
-   a previous run.
-2. `_ = NetworkMonitor.shared` - start the path monitor immediately. Its first
+1. `_ = NetworkMonitor.shared` - start the path monitor immediately. Its first
    update is asynchronous, and a crawl started before that update would
    otherwise be rejected as offline (the `A2-03` fix).
-3. `DispatchQueue.global(qos: .utility).async { OfflineStore.shared.preload() }`
-   - parse `index.tsv` on a worker instead of on the main thread during the
-     first menu body update.
-4. `DebugLog.enabled = Settings.debugEnabled` - mirror the saved preference
+2. `DispatchQueue.global(qos: .utility).async { ... }` - drop preview temp
+   files left by a previous run (`OfflineStore.shared.clearPreviewFiles()`)
+   and parse `index.tsv` (`preload()`) on a worker instead of doing that disk
+   work on the main thread during the first menu body update.
+3. `DebugLog.enabled = Settings.debugEnabled` - mirror the saved preference
    into the log singleton.
 
 `body` is a single `WindowGroup("STI eLMS")` containing `ContentView`, with
-`.frame(minWidth: 480, minHeight: 640)`. There is no `NSApplicationDelegate`;
+`.frame(minWidth: 480, idealWidth: 1024, minHeight: 640, idealHeight: 768)`
+(the ideal size is the initial window size; the minimum keeps the overlays
+usable when the window is shrunk). There is no `NSApplicationDelegate`;
 `Info.plist` names `NSApplication` as the principal class and SwiftUI owns the
 menu bar. The app has no explicit termination handler - the preview directory
 is cleaned at the next launch, and WebKit's data store persists on its own.
@@ -156,7 +158,9 @@ and immediately loads `https://elms.sti.edu/`.
    from `Settings.lastUserId`, `accountNotice` shows the "New account - old
    cached pages will be replaced" alert and `OfflineStore.demoteAll(keepClass:
    -1)` runs on a utility queue. Old entries are demoted, not deleted: they
-   stay readable until eviction replaces them.
+   stay readable until eviction replaces them. WebKit's HTTP cache is then
+   cleared without a reload (`clearBrowserCache(reload: false)`), so cache-first
+   cannot serve the old account's pages, and `lastUserId` is saved.
 5. Cookies live in `WKWebsiteDataStore.default().httpCookieStore`. The
    crawler's jar is seeded from a cookie-header snapshot and every
    `Set-Cookie` the crawler learns is written back into both the jar and the
@@ -181,8 +185,10 @@ and immediately loads `https://elms.sti.edu/`.
   `name (1).ext`, `name (2).ext`, ... `DownloadDestinations` reserves each
   chosen path until the download finishes or fails. The status capsule shows
   a sticky "Downloading ..." message and a 4-second finished/failed message.
-- **`target="_blank"`:** `WKUIDelegate.createWebViewWith` loads the URL in the
-  same web view and returns nil, keeping one cookie jar.
+- **`target="_blank"`:** `WKUIDelegate.createWebViewWith` loads the original
+  request (not just its URL: a form popup may be a POST whose body would
+  otherwise be dropped) in the same web view and returns nil, keeping one
+  cookie jar.
 - **Theme chrome:** a MutationObserver (150 ms debounce) recomputes the page
   background luminance and posts only on change; `didFinish` re-runs the same
   probe as a fallback. The window's `NSAppearance` switches between `darkAqua`
@@ -195,7 +201,8 @@ and immediately loads `https://elms.sti.edu/`.
   buttons with `.borderless` style and shortcuts Command-[, Command-],
   Shift-Command-H and Command-R (tooltips show them). Back/Forward are
   disabled from `canGoBack`/`canGoForward`, refreshed on commit, finish and
-  failure.
+  failure. Two-finger trackpad swipes navigate back/forward as well
+  (`allowsBackForwardNavigationGestures`).
 - **Crashes:** if the WebContent process terminates, the web view reloads; on
   the third consecutive termination the counter resets and an alert
   ("Browser engine stopped") explains that the engine is part of macOS.
@@ -304,9 +311,9 @@ temporary directory), with `index.tsv` inside it.
   the eviction priority; the optional seventh is the encoding.
 - **Encodings:** 0 = raw, 1 = compressed at rest (zlib through Apple's
   Compression framework - what this app writes for textual MIME types when it
-  shrinks the payload), 2 = zstd + eLMS dictionary (written by the Linux app,
-  **not readable here**: Apple's Compression framework exposes no dictionary
-  API; `read` returns nil for code 2).
+  shrinks the payload), 2 = zstd + eLMS dictionary (written by the Linux,
+  Android and Windows apps, **not readable here**: Apple's Compression
+  framework exposes no dictionary API; `read` returns nil for code 2).
 - **Payload files** are named by the SHA1 of the stored bytes (validated as 40
   hex characters before any path is used). Identical content is stored once
   and shared; `fileRefs` counts references and only the last reference deletes
@@ -362,7 +369,8 @@ Clear cache; Debug logging; Debug log....
 Unchecking a "What to cache" entry prompts a destructive confirmation when
 that category has stored data, and deletes it off the main thread
 (`removeMatching`), reporting "Freed X". The cache-limit sheet is a slider from
-100 to 8000 MB in steps of 100, 420 points wide; OK calls
+100 to 8000 MB in steps of 100, 420 points wide, with the value shown in GB
+above 1024 MB (1024-based, like the store's MiB accounting); OK calls
 `AppModel.setCacheLimit`, which evicts on a utility queue.
 
 The debug log sheet is at least 560x420 points, monospaced and selectable.
@@ -392,7 +400,8 @@ Close uses the cancel action.
   hard clamp, 30-day eviction TTL, 32 preview files, eviction slack
   `min(limit/20, 32 MiB)`.
 - **UI limits:** 300 debug lines, 2 s usage-scan memoization, 150 ms theme
-  debounce, 4 s auto-clearing download messages, 480x640 minimum window.
+  debounce, 4 s auto-clearing download messages, 480x640 minimum window
+  (1024x768 ideal).
 - **Memory:** the index is held in a dictionary, `seen` is a set of 64-bit
   hashes, and each queue is a FIFO with a head index - all deliberate choices
   to keep long crawls cheap.
@@ -464,16 +473,17 @@ Open the first time. CI does not run any tests.
 
 ## 11. Gotchas and known limitations
 
-- **No build on Windows** and, as of this repo state, no recorded successful
-  compile; expect compiler fixes on first Mac build.
+- **No local build on Windows or this machine:** CI compiles it on macOS
+  runners, but nobody has built it locally here; expect compiler fixes on the
+  first local Mac build.
 - **Duplicated sources:** a fix in only one of `ios/` or `macos/` silently
   drifts the platforms apart.
 - **Best-effort offline serving:** WKWebView cannot intercept `https`
   subresources, so a cached preview is one HTML file without its relative
   assets. Only exact-URL (or fragment-stripped) previews work.
-- **Encoding 2 is unreadable:** zstd + dictionary pages written by the Linux
-  app return nil on Apple platforms; there is a TODO for when a system
-  dictionary API exists.
+- **Encoding 2 is unreadable:** zstd + dictionary pages written by the Linux,
+  Android and Windows apps return nil on Apple platforms; there is a TODO for
+  when a system dictionary API exists.
 - **Huge downloads are buffered:** `URLSession` completes the response body
   before the MIME/size checks run, so an oversized file is downloaded once
   and then discarded (TODO `A4`).
@@ -496,8 +506,7 @@ Open the first time. CI does not run any tests.
   AppKit share button.
 - **No sandbox entitlement** is checked in; the app relies on hardened
   runtime plus automatic signing. Add an App Sandbox entitlement before any
-  Mac App Store submission, along with the `PrivacyInfo.xcprivacy` TODO in
-  `project.yml`.
+  Mac App Store submission (the privacy manifest is already checked in).
 - **The "You're offline" panel is also shown for non-network failures**
   (when none of the offline/fallback conditions match), because `handleFailure`
   sets `isOffline` in that branch too - the label is broader than the actual
