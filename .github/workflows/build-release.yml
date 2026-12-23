@@ -159,16 +159,17 @@ jobs:
         with:
           persist-credentials: false
       - name: Install GTK + WebKitGTK + test tools
-        # Step timeout so a hung apt (mirror stall, dpkg lock) fails fast
-        # instead of eating the whole 30-minute job budget; retries cover
-        # the transient cases.
-        timeout-minutes: 10
+        # Bounded step timeout so a hung apt fails fast instead of eating the
+        # whole 30-minute job budget, but generous enough for a slow mirror
+        # (the webkit dev packages are ~100 MB). Retries resume from apt's
+        # package cache.
+        timeout-minutes: 20
         run: |
           export DEBIAN_FRONTEND=noninteractive
           for attempt in 1 2 3; do
             # In an if-condition so bash -e does not abort the retry on failure.
-            if sudo apt-get update &&
-              sudo apt-get install -y -o DPkg::Lock::Timeout=120 \
+            if sudo apt-get update -o Acquire::Retries=3 &&
+              sudo apt-get install -y -o DPkg::Lock::Timeout=120 -o Acquire::Retries=3 \
                 build-essential libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev \
                 libzstd-dev xvfb x11-utils dbus; then
               exit 0
