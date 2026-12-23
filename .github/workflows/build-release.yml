@@ -196,7 +196,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - run: brew install xcodegen || (sleep 10 && brew install xcodegen)
+      - run: for i in 1 2 3; do brew install xcodegen && break; sleep 10; done; brew list xcodegen
       - run: cd ios && xcodegen generate
       - name: Build for simulator (universal, no signing)
         run: |
@@ -251,7 +251,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - run: brew install xcodegen || (sleep 10 && brew install xcodegen)
+      - run: for i in 1 2 3; do brew install xcodegen && break; sleep 10; done; brew list xcodegen
       - run: cd macos && xcodegen generate
       - name: Build
         run: |
@@ -415,15 +415,34 @@ jobs:
               echo "## Changes" >> release-notes.md
               git log --pretty='- %s (%h)' HEAD >> release-notes.md
             fi
-            cat >> release-notes.md <<'EOF'
+            # Every release asset link lives in one list: the table below is
+            # generated from it, so a renamed asset cannot drift.
+            asset() {
+              printf '[%s](https://github.com/%s/releases/download/%s/STIeLMS-%s-%s)' \
+                "$1" "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$RELEASE_TAG" "$2"
+            }
+            APK=$(asset Universal android-universal.apk)
+            WIN_X64="$(asset EXE windows-x64-setup.exe) $(asset MSI windows-x64.msi) $(asset ZIP windows-x64.zip)"
+            WIN_ARM64="$(asset EXE windows-arm64-setup.exe) $(asset MSI windows-arm64.msi) $(asset ZIP windows-arm64.zip)"
+            WIN_X86="$(asset EXE windows-x86-setup.exe) $(asset MSI windows-x86.msi) $(asset ZIP windows-x86.zip)"
+            LIN_X64="$(asset DEB linux-amd64.deb) $(asset Binary linux-x86_64)"
+            LIN_ARM64="$(asset DEB linux-arm64.deb) $(asset Binary linux-arm64)"
+            FLAT_X64=$(asset Bundle x86_64.flatpak)
+            FLAT_ARM64=$(asset Bundle aarch64.flatpak)
+            IOS_SIM=$(asset Simulator ios-simulator.zip)
+            IOS_IPA=$(asset IPA ios-unsigned.ipa)
+            MAC_DMG=$(asset 'DMG (universal)' macos.dmg)
+            cat >> release-notes.md <<EOF
 
             | Architecture | Windows | Ubuntu | Flatpak | Android | iOS | macOS |
             | --- | --- | --- | --- | --- | --- | --- |
-            | x86-64 (64-bit) | [EXE](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64-setup.exe) [MSI](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64.msi) [ZIP](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x64.zip) | [DEB](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-amd64.deb) [Binary](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-x86_64) | [Bundle](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-x86_64.flatpak) | [Universal](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-universal.apk) [Debug](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-universal-debug.apk) | [Simulator](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-simulator.zip) | [DMG (universal)](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-macos.dmg) |
-            | ARM64 | [EXE](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-arm64-setup.exe) [MSI](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-arm64.msi) [ZIP](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-arm64.zip) | [DEB](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-arm64.deb) [Binary](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-linux-arm64) | [Bundle](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-aarch64.flatpak) | [Universal](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-universal.apk) | [IPA](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-unsigned.ipa) [Simulator](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-ios-simulator.zip) | [DMG (universal)](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-macos.dmg) |
-            | ARMv7 (32-bit) | - | - | - | [Universal](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-universal.apk) | - | - |
+            | x86-64 (64-bit) | $WIN_X64 | $LIN_X64 | $FLAT_X64 | $APK $(asset Debug android-universal-debug.apk) | $IOS_SIM | $MAC_DMG |
+            | ARM64 | $WIN_ARM64 | $LIN_ARM64 | $FLAT_ARM64 | $APK | $IOS_IPA $IOS_SIM | $MAC_DMG |
+            | ARMv7 (32-bit) | - | - | - | $APK | - | - |
             | RISC-V (64-bit) | - | - | - | - | - | - |
-            | x86 (32-bit) | [EXE](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x86-setup.exe) [MSI](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x86.msi) [ZIP](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-windows-x86.zip) | - | - | [Universal](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/STIeLMS-${{ env.RELEASE_TAG }}-android-universal.apk) | - | - |
+            | x86 (32-bit) | $WIN_X86 | - | - | $APK | - | - |
+            EOF
+            cat >> release-notes.md <<'EOF'
 
             **Notes**
             - **Android**: Android 5.0+. One universal APK bundles the zstd-jni native libraries for `armeabi-v7a`, `arm64-v8a`, `x86` and `x86_64`; RISC-V has no zstd-jni build, so it is not supported. Allow "install unknown apps".
