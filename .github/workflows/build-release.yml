@@ -6,6 +6,8 @@ on:
     # Docs-only pushes cannot change an artifact; skip the whole pipeline.
     paths-ignore:
       - '**.md'
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       allow_partial_release:
@@ -18,8 +20,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  # A newer commit supersedes stale PR/feature builds, but never cancel a
+  # main-branch build that may publish a release.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   RELEASE_TAG: v0.1.${{ github.run_number }}${{ github.run_attempt != '1' && format('.{0}', github.run_attempt) || '' }}
@@ -42,7 +46,9 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug assembleRelease
+          VERSION="${RELEASE_TAG#v}"
+          VERSION_CODE=$((GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT))
+          ./gradlew -PappVersionCode="$VERSION_CODE" -PappVersionName="$VERSION" assembleDebug assembleRelease
       # The release page calls this APK universal: prove every bundled ABI.
       - name: Verify universal APK contains every bundled ABI
         working-directory: android
@@ -104,7 +110,8 @@ jobs:
         shell: pwsh
         run: |
           $v = "0.1.${{ github.run_number }}"
-          ./packaging/windows/build-msi.ps1 -Version $v -Arch ${{ matrix.arch }}
+          $appVersion = "${{ env.RELEASE_TAG }}".TrimStart('v')
+          ./packaging/windows/build-msi.ps1 -Version $v -AppVersion $appVersion -Arch ${{ matrix.arch }}
           $dir = "out/windows-msi-${{ matrix.arch }}"
           New-Item -ItemType Directory -Force $dir | Out-Null
           if ("${{ matrix.arch }}" -eq "x64") {
@@ -191,11 +198,20 @@ jobs:
             sleep 15
           done
           exit 1
-      - run: make -C linux
+      - name: Verify release checksum generator
+        run: bash packaging/release/test-release-scripts.sh
+      - name: Build Linux app with release version
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          make -C linux APP_VERSION="$VERSION"
       - name: Run Linux test suite
-        run: make -C linux check
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          make -C linux check APP_VERSION="$VERSION"
       - name: Build .deb installer
-        run: bash packaging/linux/build-deb.sh "1.0.${{ github.run_number }}" linux/sti-elms
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          bash packaging/linux/build-deb.sh "$VERSION" linux/sti-elms
       - name: Verify binary architecture and .deb architecture
         run: |
           file linux/sti-elms
@@ -230,10 +246,13 @@ jobs:
       - name: Build for simulator (universal, no signing)
         run: |
           cd ios
+          VERSION="0.1.${GITHUB_RUN_NUMBER}"
           xcodebuild -project STIeLMSCache.xcodeproj -scheme STIeLMSCache \
             -configuration Release -sdk iphonesimulator \
             -destination 'generic/platform=iOS Simulator' \
             ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            STI_ELMS_RELEASE_TAG="$RELEASE_TAG" \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO
       - name: Verify universal simulator binary
         run: |
@@ -251,9 +270,12 @@ jobs:
       - name: Build unsigned device app
         run: |
           cd ios
+          VERSION="0.1.${GITHUB_RUN_NUMBER}"
           xcodebuild -project STIeLMSCache.xcodeproj -scheme STIeLMSCache \
             -configuration Release -sdk iphoneos \
             -destination 'generic/platform=iOS' \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            STI_ELMS_RELEASE_TAG="$RELEASE_TAG" \
             -derivedDataPath build-device \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
       - name: Package unsigned .ipa (sideload with AltStore/Sideloadly)
@@ -285,9 +307,12 @@ jobs:
       - name: Build
         run: |
           cd macos
+          VERSION="0.1.${GITHUB_RUN_NUMBER}"
           xcodebuild -project STIeLMSCache.xcodeproj -scheme STIeLMSCache \
             -configuration Release -destination 'platform=macOS' \
             ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            STI_ELMS_RELEASE_TAG="$RELEASE_TAG" \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
       - name: Verify universal macOS binary
@@ -338,6 +363,8 @@ jobs:
         run: flatpak install --user -y flathub org.gnome.Platform//46 org.gnome.Sdk//46
       - name: Build
         run: |
+          VERSION="${RELEASE_TAG#v}"
+          sed -i "s/APP_VERSION: \"0.0.0-dev\"/APP_VERSION: \"$VERSION\"/" packaging/linux/ph.sti.elmscache.yml
           mkdir -p out
           flatpak-builder --user --force-clean --repo=out/flatpak-repo \
             build-flatpak packaging/linux/ph.sti.elmscache.yml
@@ -356,6 +383,8 @@ jobs:
     # Publish only when every build job succeeded. A manual run can opt into a
     # partial release; missing artifacts are then skipped.
     if: |
+      github.ref == 'refs/heads/main' &&
+      github.event_name != 'pull_request' &&
       always() && !cancelled() &&
       (inputs.allow_partial_release ||
        (!contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')))
@@ -430,57 +459,38 @@ jobs:
             exit 1
           fi
           ls -la dist
-      - name: Write release notes
+      - name: Generate release notes and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-            cat > release-notes.md <<'EOF'
-            Automatic build of `${{ github.sha }}` on `${{ github.ref_name }}`.
+          # Keep checksums beside the downloads, excluding the checksum file itself.
+          bash packaging/release/write-checksums.sh dist
+          VERSION="${RELEASE_TAG#v}"
+          prev=$(git tag --sort=-v:refname --list 'v0.1.*' | grep -Fvx "$RELEASE_TAG" | head -n1 || true)
 
-            EOF
-            prev=$(git tag --sort=-v:refname --list 'v0.1.*' | head -n1)
+          # GitHub's generator groups merged PRs and credits contributors. Fall
+          # back to the commit range if this release has no generated summary.
+          if [ -n "$prev" ]; then
+            generated=$(gh api --method POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+              -f tag_name="$RELEASE_TAG" -f target_commitish="$GITHUB_SHA" \
+              -f previous_tag_name="$prev" --jq '.body' 2>/dev/null || true)
+          else
+            generated=$(gh api --method POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+              -f tag_name="$RELEASE_TAG" -f target_commitish="$GITHUB_SHA" \
+              --jq '.body' 2>/dev/null || true)
+          fi
+          if [ -z "$generated" ]; then
             if [ -n "$prev" ]; then
-              echo "## Changes since $prev" >> release-notes.md
-              git log --pretty='- %s (%h)' "$prev..HEAD" >> release-notes.md
+              generated=$(git log --pretty='- %s (%h)' "$prev..HEAD")
             else
-              echo "## Changes" >> release-notes.md
-              git log --pretty='- %s (%h)' HEAD >> release-notes.md
+              generated=$(git log --pretty='- %s (%h)' HEAD)
             fi
-            # Every release asset link lives in one list: the table below is
-            # generated from it, so a renamed asset cannot drift.
-            asset() {
-              printf '[%s](https://github.com/%s/releases/download/%s/STIeLMS-%s-%s)' \
-                "$1" "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$RELEASE_TAG" "$2"
-            }
-            APK=$(asset Universal android-universal.apk)
-            WIN_X64="$(asset EXE windows-x64-setup.exe) $(asset MSI windows-x64.msi) $(asset ZIP windows-x64.zip)"
-            WIN_ARM64="$(asset EXE windows-arm64-setup.exe) $(asset MSI windows-arm64.msi) $(asset ZIP windows-arm64.zip)"
-            WIN_X86="$(asset EXE windows-x86-setup.exe) $(asset MSI windows-x86.msi) $(asset ZIP windows-x86.zip)"
-            LIN_X64="$(asset DEB linux-amd64.deb) $(asset Binary linux-x86_64)"
-            LIN_ARM64="$(asset DEB linux-arm64.deb) $(asset Binary linux-arm64)"
-            FLAT_X64=$(asset Bundle x86_64.flatpak)
-            FLAT_ARM64=$(asset Bundle aarch64.flatpak)
-            IOS_SIM=$(asset Simulator ios-simulator.zip)
-            IOS_IPA=$(asset IPA ios-unsigned.ipa)
-            MAC_DMG=$(asset 'DMG (universal)' macos.dmg)
-            cat >> release-notes.md <<EOF
+          fi
 
-            | Architecture | Windows | Ubuntu | Flatpak | Android | iOS | macOS |
-            | --- | --- | --- | --- | --- | --- | --- |
-            | x86-64 (64-bit) | $WIN_X64 | $LIN_X64 | $FLAT_X64 | $APK $(asset Debug android-universal-debug.apk) | $IOS_SIM | $MAC_DMG |
-            | ARM64 | $WIN_ARM64 | $LIN_ARM64 | $FLAT_ARM64 | $APK | $IOS_IPA $IOS_SIM | $MAC_DMG |
-            | ARMv7 (32-bit) | - | - | - | $APK | - | - |
-            | RISC-V (64-bit) | - | - | - | - | - | - |
-            | x86 (32-bit) | $WIN_X86 | - | - | $APK | - | - |
-            EOF
-            cat >> release-notes.md <<'EOF'
-
-            **Notes**
-            - **Android**: Android 5.0+. One universal APK bundles the zstd-jni native libraries for `armeabi-v7a`, `arm64-v8a`, `x86` and `x86_64`; RISC-V has no zstd-jni build, so it is not supported. Allow "install unknown apps".
-            - **Windows**: Windows 10/11. Separate x64, x86 and ARM64 MSI/setup installers; the MSI installs to Program Files with a Start-menu shortcut. WebView2 runtime is preinstalled on 10/11.
-            - **Linux**: x86-64 and ARM64 `.deb`/raw binaries; install the `.deb` (Debian/Ubuntu) or `chmod +x` the binary; needs GTK3 + WebKitGTK 4.1.
-            - **Flatpak**: x86-64 and ARM64 bundles - `flatpak install STIeLMS-<tag>-<arch>.flatpak`.
-            - **iOS**: the `.ipa` is unsigned and ARM64-only - sideload with AltStore/Sideloadly; the simulator zip is universal (arm64 + x86_64) and needs Xcode.
-            - **macOS**: universal DMG (arm64 + x86_64), unsigned - right-click → Open the first time.
-            EOF
+          # Render and test the release notes and platform download matrix as a standalone script.
+          RELEASE_VERSION="$VERSION" \
+            GENERATED_CHANGES="$generated" \
+            bash packaging/release/generate-release-notes.sh > release-notes.md
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}

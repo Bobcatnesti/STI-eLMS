@@ -10,12 +10,14 @@ CFLAGS     += $(shell pkg-config --cflags $(PKGS)) -O3 -flto -DNDEBUG -Wall -Wex
 LDFLAGS    += -flto -Wl,--gc-sections -Wl,-O1 -Wl,--as-needed -Wl,-s
 LDLIBS     += $(shell pkg-config --libs $(PKGS)) -lz -lzstd
 PREFIX     ?= /usr/local
+APP_VERSION ?= 0.0.0-dev
+CFLAGS     += -DSTI_ELMS_VERSION='"$(APP_VERSION)"'
 # Trained zstd dictionary for the offline store. realpath is empty when the
 # file is absent: the store then falls back to gzip.
 ELMS_DICT  := $(realpath ../assets/elms-dict.zstd)
 
-SRC := src/main.c src/settings.c src/debug_log.c src/offline_store.c src/site_crawler.c
-HDR := src/settings.h src/debug_log.h src/offline_store.h src/site_crawler.h
+SRC := src/main.c src/settings.c src/debug_log.c src/offline_store.c src/site_crawler.c src/update_checker.c
+HDR := src/settings.h src/debug_log.h src/offline_store.h src/site_crawler.h src/update_checker.h
 
 # make check: store stress over a few seeds, the threaded store test and the
 # GUI smoke test. Override the seeds/ops from the command line if needed.

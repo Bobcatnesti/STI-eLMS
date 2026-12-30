@@ -28,8 +28,11 @@ finish-args:
 modules:
   - name: sti-elms
     buildsystem: simple
+    build-options:
+      env:
+        APP_VERSION: "0.0.0-dev"
     build-commands:
-      - make -C linux
+      - make -C linux APP_VERSION="$APP_VERSION"
       - install -Dm755 linux/sti-elms /app/bin/sti-elms
       - install -Dm644 linux/data/ph.sti.elmscache.desktop /app/share/applications/ph.sti.elmscache.desktop
       # Flatpak only exports icons named after the app id, so install the icon

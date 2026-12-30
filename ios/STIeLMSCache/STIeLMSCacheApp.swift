@@ -1,8 +1,10 @@
 import SwiftUI
 import Foundation
+import UIKit
 
 @main
 struct STIeLMSCacheApp: App {
+    @UIApplicationDelegateAdaptor(AppLifecycleDelegate.self) private var appDelegate
     init() {
         // WKWebView keeps its HTTP cache (memory + disk) inside the default
         // WKWebsiteDataStore, not in URLCache.shared, so there is nothing to

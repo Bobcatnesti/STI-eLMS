@@ -2,6 +2,7 @@ package ph.sti.elmscache;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.Dialog;
 import android.app.AlertDialog;
 import android.app.DownloadManager;
 import android.content.ClipData;
@@ -12,6 +13,8 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
 import android.net.ConnectivityManager;
 import android.net.NetworkInfo;
 import android.net.Uri;
@@ -26,6 +29,8 @@ import android.view.MotionEvent;
 import android.view.SubMenu;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.URLUtil;
@@ -43,6 +48,7 @@ import android.widget.LinearLayout;
 import android.widget.PopupMenu;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -266,6 +272,14 @@ public class MainActivity extends Activity {
         }
 
         setContentView(root);
+        UpdateChecker.scheduleDaily(this);
+        if (Build.VERSION.SDK_INT >= 33 && !canPostNotifications()) {
+            // Re-check after the permission result, otherwise a fast GitHub
+            // response can arrive before Android 13+ lets us post notifications.
+            requestNotificationPermissionIfNeeded();
+        } else {
+            UpdateChecker.checkNow(this, false);
+        }
         configureWebView();
 
         if (savedInstanceState == null) {
@@ -854,6 +868,12 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_NOTIF) {
+            // Run after Android's permission dialog closes; otherwise an early
+            // API response can arrive before notification posting is allowed.
+            UpdateChecker.checkNow(this, false);
+            return;
+        }
         if (requestCode == REQ_WRITE && pendingDownloadUrl != null) {
             if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
                 enqueueDownload(pendingDownloadUrl, pendingDownloadDisposition, pendingDownloadMime);
@@ -975,26 +995,298 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Shows the options menu as a PopupMenu anchored to the floating button.
-     *
-     * openOptionsMenu() cannot be used here: this activity has no action bar,
-     * so the framework shows the menu in a panel window, and dismissing that
-     * panel drops its content view (PhoneWindow.closePanel). A later
-     * openOptionsMenu() prepares the menu again but skips recreating the
-     * content, so nothing is shown until the process restarts - the reported
-     * "menu only opens once". A PopupMenu has no such long-lived panel state:
-     * every tap builds a fresh menu with the same items, ids and checked
-     * states through the callbacks below.
+     * Opens a compact, bottom-anchored control panel. The floating button stays
+     * draggable, while the panel groups related controls into readable cards.
+     * MenuItem objects are still created through the existing menu callbacks,
+     * keeping the cache settings and action behavior in one place.
      */
     private void showOptionsMenu() {
-        PopupMenu popup = new PopupMenu(this, menuButton);
-        Menu menu = popup.getMenu();
-        if (!onCreateOptionsMenu(menu) || !onPrepareOptionsMenu(menu)) {
-            return;
+        PopupMenu menuHost = new PopupMenu(this, menuButton);
+        Menu menu = menuHost.getMenu();
+        if (!onCreateOptionsMenu(menu) || !onPrepareOptionsMenu(menu)) return;
+
+        cacheUsageViews.clear();
+        Dialog dialog = new Dialog(this);
+        LinearLayout sheet = new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setPadding(dp(20), dp(10), dp(20), dp(18));
+        sheet.setBackground(roundedBackground(0xFFF5F7FA, dp(26)));
+
+        View handle = new View(this);
+        handle.setBackground(roundedBackground(0xFFCBD5E1, dp(4)));
+        LinearLayout.LayoutParams handleLp = new LinearLayout.LayoutParams(dp(42), dp(5));
+        handleLp.gravity = Gravity.CENTER_HORIZONTAL;
+        handleLp.bottomMargin = dp(16);
+        sheet.addView(handle, handleLp);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout heading = new LinearLayout(this);
+        heading.setOrientation(LinearLayout.VERTICAL);
+        TextView title = menuText("STI eLMS", 21, 0xFF142B3B, true);
+        TextView subtitle = menuText("Your learning space, ready offline", 12, 0xFF617487, false);
+        heading.addView(title);
+        heading.addView(subtitle);
+        header.addView(heading, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView network = menuText(isOnline() ? "ONLINE" : "OFFLINE", 10, 0xFFFFFFFF, true);
+        network.setGravity(Gravity.CENTER);
+        network.setPadding(dp(12), dp(7), dp(12), dp(7));
+        network.setBackground(roundedBackground(
+                isOnline() ? 0xFF16856B : 0xFFB45309, dp(18)));
+        header.addView(network);
+        sheet.addView(header);
+
+        TextView hint = menuText("Changes apply immediately. Update checks use GitHub Releases.",
+                11, 0xFF718096, false);
+        hint.setPadding(0, dp(5), 0, dp(14));
+        sheet.addView(hint);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(false);
+        scroll.setClipToPadding(false);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(content, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        addMenuSectionTitle(content, "QUICK ACTIONS");
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        addMenuActionTile(actions, "↻  Refresh", "Reload eLMS", menu.findItem(1), dialog);
+        addMenuActionTile(actions, CrawlService.isRunning() ? "■  Stop caching" : "↓  Cache site",
+                CrawlService.isRunning() ? "Stop the current crawl" : "Save pages for offline use",
+                menu.findItem(CrawlService.isRunning() ? 8 : 7), dialog);
+        content.addView(actions);
+
+        addMenuSectionTitle(content, "BROWSING");
+        LinearLayout browsing = menuCard(content);
+        addMenuSwitchRow(browsing, "Cache-first mode",
+                "Prefer saved pages before using the network.", menu.findItem(3));
+        addMenuSwitchRow(browsing, "Data saver",
+                "Block images to reduce mobile data usage.", menu.findItem(4));
+        addMenuSwitchRow(browsing, "Auto-crawl dashboard",
+                "Start caching after the dashboard loads.", menu.findItem(10));
+        addMenuSwitchRow(browsing, "Wi-Fi Cache only",
+                "Limit automatic background caching to Wi-Fi.", menu.findItem(14));
+
+        addMenuSectionTitle(content, "OFFLINE CONTENT");
+        TextView manage = menuText("Manage content types  ·  16 categories     ⌄",
+                14, 0xFF163B52, true);
+        manage.setPadding(dp(16), dp(15), dp(16), dp(15));
+        manage.setBackground(roundedBackground(0xFFFFFFFF, dp(16)));
+        LinearLayout.LayoutParams manageLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        manageLp.bottomMargin = dp(8);
+        content.addView(manage, manageLp);
+
+        LinearLayout categories = new LinearLayout(this);
+        categories.setOrientation(LinearLayout.VERTICAL);
+        categories.setVisibility(View.GONE);
+        LinearLayout categoryCard = menuCard(categories);
+        addMenuSubheading(categoryCard, "Courses and activity");
+        int[] courseIds = {20, 27, 28, 29, 30, 31, 32, 33};
+        for (int id : courseIds) addCacheCategoryRow(categoryCard, menu.findItem(id));
+        addMenuSubheading(categoryCard, "Files and web assets");
+        int[] assetIds = {21, 22, 25, 23, 35, 24, 26, 34};
+        for (int id : assetIds) addCacheCategoryRow(categoryCard, menu.findItem(id));
+        content.addView(categories);
+        manage.setOnClickListener(v -> {
+            boolean show = categories.getVisibility() != View.VISIBLE;
+            categories.setVisibility(show ? View.VISIBLE : View.GONE);
+            manage.setText(show
+                    ? "Hide content types  ·  16 categories     ⌃"
+                    : "Manage content types  ·  16 categories     ⌄");
+        });
+
+        addMenuSectionTitle(content, "MAINTENANCE");
+        LinearLayout maintenance = menuCard(content);
+        addMenuActionRow(maintenance, "Cache limit", "Set offline storage size",
+                menu.findItem(16), dialog);
+        addMenuDivider(maintenance);
+        addMenuActionRow(maintenance, "Clear cache", "Remove saved pages and files",
+                menu.findItem(5), dialog);
+        addMenuDivider(maintenance);
+        addMenuActionRow(maintenance, "Debug log", "View diagnostics",
+                menu.findItem(15), dialog);
+        addMenuDivider(maintenance);
+        addMenuActionRow(maintenance, "Check for updates", "Look for a newer GitHub release",
+                menu.findItem(17), dialog);
+        addMenuDivider(maintenance);
+        addMenuActionRow(maintenance, "Hide floating button", "Bring it back with the side handle",
+                menu.findItem(11), dialog);
+
+        content.addView(new View(this), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(4)));
+        sheet.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        TextView footer = menuText("STI eLMS  ·  Independent client", 10, 0xFF94A3B8, false);
+        footer.setGravity(Gravity.CENTER);
+        footer.setPadding(0, dp(12), 0, 0);
+        sheet.addView(footer);
+
+        dialog.setContentView(sheet);
+        dialog.setCancelable(true);
+        dialog.setCanceledOnTouchOutside(true);
+        dialog.setOnDismissListener(ignored -> {
+            if (menuDialog == dialog) menuDialog = null;
+        });
+        dialog.show();
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(0x00000000));
+            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            WindowManager.LayoutParams params = window.getAttributes();
+            params.gravity = Gravity.BOTTOM;
+            params.width = ViewGroup.LayoutParams.MATCH_PARENT;
+            params.height = Math.round(getResources().getDisplayMetrics().heightPixels * 0.86f);
+            params.dimAmount = 0.42f;
+            window.setAttributes(params);
         }
-        popup.setOnMenuItemClickListener(this::onOptionsItemSelected);
-        popup.show();
+        menuDialog = dialog;
         loadCacheUsage(menu);
+    }
+
+    private GradientDrawable roundedBackground(int color, int radius) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(color);
+        shape.setCornerRadius(radius);
+        return shape;
+    }
+
+    private TextView menuText(String value, float size, int color, boolean bold) {
+        TextView text = new TextView(this);
+        text.setText(value);
+        text.setTextSize(size);
+        text.setTextColor(color);
+        if (bold) text.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        return text;
+    }
+
+    private void addMenuSectionTitle(LinearLayout parent, String title) {
+        TextView label = menuText(title, 10, 0xFF64778A, true);
+        label.setLetterSpacing(0.12f);
+        label.setPadding(dp(3), dp(18), 0, dp(8));
+        parent.addView(label);
+    }
+
+    private LinearLayout menuCard(LinearLayout parent) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(14), dp(4), dp(14), dp(4));
+        card.setBackground(roundedBackground(0xFFFFFFFF, dp(16)));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(8);
+        parent.addView(card, lp);
+        return card;
+    }
+
+    private void addMenuSubheading(LinearLayout parent, String title) {
+        TextView label = menuText(title, 12, 0xFF1C526B, true);
+        label.setPadding(0, dp(10), 0, dp(7));
+        parent.addView(label);
+    }
+
+    private void addMenuDivider(LinearLayout parent) {
+        View divider = new View(this);
+        divider.setBackgroundColor(0xFFE9EEF2);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        lp.leftMargin = dp(2);
+        lp.rightMargin = dp(2);
+        parent.addView(divider, lp);
+    }
+
+    private void addMenuSwitchRow(LinearLayout parent, String title, String subtitle,
+                                  MenuItem item) {
+        if (item == null) return;
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(dp(4), dp(10), dp(2), dp(10));
+        LinearLayout words = new LinearLayout(this);
+        words.setOrientation(LinearLayout.VERTICAL);
+        words.addView(menuText(title, 14, 0xFF1D3344, true));
+        TextView description = menuText(subtitle, 11, 0xFF718096, false);
+        description.setPadding(0, dp(3), dp(8), 0);
+        words.addView(description);
+        row.addView(words, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Switch toggle = new Switch(this);
+        toggle.setChecked(item.isChecked());
+        toggle.setOnCheckedChangeListener((button, checked) -> {
+            if (checked != item.isChecked()) onOptionsItemSelected(item);
+            button.setChecked(item.isChecked());
+        });
+        row.addView(toggle);
+        parent.addView(row);
+    }
+
+    private void addCacheCategoryRow(LinearLayout parent, MenuItem item) {
+        if (item == null) return;
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(dp(4), dp(7), dp(2), dp(7));
+        String label = cacheLabels.get(item.getItemId());
+        TextView name = menuText(label == null ? item.getTitle().toString() : label,
+                13, 0xFF33485A, false);
+        cacheUsageViews.put(item.getItemId(), name);
+        row.addView(name, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Switch toggle = new Switch(this);
+        toggle.setChecked(item.isChecked());
+        toggle.setOnCheckedChangeListener((button, checked) -> {
+            if (checked != item.isChecked()) onOptionsItemSelected(item);
+            button.setChecked(item.isChecked());
+        });
+        row.addView(toggle);
+        parent.addView(row);
+    }
+
+    private void addMenuActionTile(LinearLayout parent, String title, String subtitle,
+                                   MenuItem item, Dialog dialog) {
+        if (item == null) return;
+        LinearLayout tile = new LinearLayout(this);
+        tile.setOrientation(LinearLayout.VERTICAL);
+        tile.setPadding(dp(14), dp(13), dp(10), dp(13));
+        tile.setBackground(roundedBackground(0xFF173F56, dp(15)));
+        TextView heading = menuText(title, 13, 0xFFFFFFFF, true);
+        TextView detail = menuText(subtitle, 10, 0xFFD4E2EA, false);
+        detail.setPadding(0, dp(4), 0, 0);
+        tile.addView(heading);
+        tile.addView(detail);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp.rightMargin = dp(6);
+        parent.addView(tile, lp);
+        tile.setOnClickListener(v -> {
+            onOptionsItemSelected(item);
+            dialog.dismiss();
+        });
+    }
+
+    private void addMenuActionRow(LinearLayout parent, String title, String subtitle,
+                                  MenuItem item, Dialog dialog) {
+        if (item == null) return;
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(dp(4), dp(12), dp(4), dp(12));
+        TextView heading = menuText(title, 14, 0xFF1D3344, true);
+        TextView detail = menuText(subtitle, 11, 0xFF718096, false);
+        detail.setPadding(0, dp(3), 0, 0);
+        row.addView(heading);
+        row.addView(detail);
+        parent.addView(row);
+        row.setOnClickListener(v -> {
+            onOptionsItemSelected(item);
+            dialog.dismiss();
+        });
     }
 
     /**
@@ -1027,9 +1319,13 @@ public class MainActivity extends Activity {
                 label = String.valueOf(id);
             }
             Long bytes = usage.get(cacheKey(id));
-            item.setTitle(bytes == null || bytes == 0
-                    ? label
-                    : label + " (" + formatSize(bytes) + ")");
+            String display = bytes == null || bytes == 0
+                    ? label : label + "  ·  " + formatSize(bytes);
+            item.setTitle(display);
+            TextView usageLabel = cacheUsageViews.get(id);
+            if (usageLabel != null) {
+                usageLabel.setText(display);
+            }
         }
     }
 
@@ -1070,6 +1366,7 @@ public class MainActivity extends Activity {
         menu.add(Menu.NONE, 5, 9, "Clear cache");
         menu.add(Menu.NONE, 11, 10, "Hide menu button");
         menu.add(Menu.NONE, 15, 11, "Debug log");
+        menu.add(Menu.NONE, 17, 12, "Check for updates");
         return true;
     }
 
@@ -1219,6 +1516,9 @@ public class MainActivity extends Activity {
             case 16:
                 showCacheLimitDialog();
                 return true;
+            case 17:
+                UpdateChecker.checkNow(this, true);
+                return true;
             default:
                 return super.onOptionsItemSelected(item);
         }
@@ -1267,6 +1567,8 @@ public class MainActivity extends Activity {
     }
 
     private final Map<Integer, String> cacheLabels = new HashMap<>();
+    private final Map<Integer, TextView> cacheUsageViews = new HashMap<>();
+    private Dialog menuDialog;
 
     private void addCacheItem(SubMenu menu, int id, int order, String label) {
         menu.add(Menu.NONE, id, order, label).setCheckable(true);
@@ -1663,6 +1965,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         webViewDestroyed = true;
+        if (menuDialog != null) {
+            menuDialog.dismiss();
+            menuDialog = null;
+        }
         // Sign-in popups can outlive the activity (opened, never navigated):
         // destroy them here instead of leaking them and their renderers.
         // Their own cleanup checks this set first, so nothing is destroyed twice.

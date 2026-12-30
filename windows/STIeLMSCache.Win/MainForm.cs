@@ -55,6 +55,9 @@ public sealed class MainForm : Form
     private NotifyIcon? _trayIcon;
     private ContextMenuStrip? _trayMenu;
     private bool _exitRequested;
+    private ReleaseUpdateChecker? _releaseUpdates;
+    private NotifyIcon? _updateNoticeIcon;
+    private System.Windows.Forms.Timer? _updateNoticeTimer;
 
     public MainForm()
     {
@@ -101,6 +104,7 @@ public sealed class MainForm : Form
     private const int SysClearCache = 0x3060;
     private const int SysDebugLogging = 0x3070;
     private const int SysDebugLogDialog = 0x3080;
+    private const int SysGitHubReleases = 0x30B0;
     private const int SysAutoCrawl = 0x3090;
     private const int SysRefresh = 0x30A0;
     private const int SysCacheItemBase = 0x3100;
@@ -158,6 +162,7 @@ public sealed class MainForm : Form
 
         _sysSubMenu = CreatePopupMenu();
         AppendMenu(_sysSubMenu, MfString, (IntPtr)SysRefresh, "Refresh");
+        AppendMenu(_sysSubMenu, MfString, (IntPtr)SysGitHubReleases, "GitHub releases...");
         AppendMenu(_sysSubMenu, MfSeparator, IntPtr.Zero, "");
         AppendMenu(_sysSubMenu, MfString, (IntPtr)SysCacheSite, "Cache site");
         AppendMenu(_sysSubMenu, MfString, (IntPtr)SysStopCaching, "Stop caching");
@@ -209,6 +214,9 @@ public sealed class MainForm : Form
         {
             case SysRefresh:
                 _webView.CoreWebView2?.Reload();
+                return true;
+            case SysGitHubReleases:
+                OpenGitHubReleases();
                 return true;
             case SysCacheSite:
                 StartCrawl();
@@ -876,6 +884,10 @@ public sealed class MainForm : Form
         try
         {
             DebugLog.Enabled = AppSettings.DebugEnabled;
+            _releaseUpdates = new ReleaseUpdateChecker(
+                System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "0.0.0",
+                ShowUpdateNotification);
+            _releaseUpdates.Start();
             // Parse the offline index on a worker so the first intercepted
             // request doesn't pay for it on the UI thread.
             _ = System.Threading.Tasks.Task.Run(() =>
@@ -1689,6 +1701,7 @@ public sealed class MainForm : Form
         _trayMenu = new ContextMenuStrip();
         _trayMenu.Items.Add("Show window", null, (_, _) => RestoreFromTray());
         AddTrayCommand("Refresh", SysRefresh);
+        AddTrayCommand("GitHub releases...", SysGitHubReleases);
         _trayMenu.Items.Add(new ToolStripSeparator());
 
         AddTrayCommand("Cache site", SysCacheSite);
@@ -1792,8 +1805,97 @@ public sealed class MainForm : Form
         }
     }
 
+    private void OpenGitHubReleases()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(
+                "https://github.com/Bobcatnesti/STI-eLMS/releases")
+            {
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            DebugLog.W("could not open the GitHub releases page: " + ex.Message);
+            MessageBox.Show(this, "Could not open the GitHub releases page.",
+                "STI eLMS", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+    }
+
+    private void ShowUpdateNotification(GitHubReleaseInfo release)
+    {
+        if (IsDisposed) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(() => ShowUpdateNotification(release)); }
+            catch (InvalidOperationException) { }
+            return;
+        }
+
+        if (_updateNoticeTimer != null)
+        {
+            _updateNoticeTimer.Stop();
+            _updateNoticeTimer.Dispose();
+            _updateNoticeTimer = null;
+        }
+        if (_updateNoticeIcon != null)
+        {
+            _updateNoticeIcon.Visible = false;
+            _updateNoticeIcon.Dispose();
+            _updateNoticeIcon = null;
+        }
+
+        _updateNoticeIcon = new NotifyIcon
+        {
+            Icon = Icon ?? SystemIcons.Information,
+            Visible = true,
+            BalloonTipTitle = "STI eLMS update available",
+            BalloonTipText = release.Name + " (" + release.TagName + ") is ready on GitHub. Click to view release notes."
+        };
+        _updateNoticeIcon.BalloonTipClicked += (_, _) =>
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo(release.HtmlUrl)
+                {
+                    UseShellExecute = true
+                });
+            }
+            catch (Exception ex)
+            {
+                DebugLog.W("could not open the update page: " + ex.Message);
+            }
+        };
+        _updateNoticeIcon.ShowBalloonTip(10000);
+        _updateNoticeTimer = new System.Windows.Forms.Timer { Interval = 30000 };
+        _updateNoticeTimer.Tick += (_, _) =>
+        {
+            _updateNoticeTimer?.Stop();
+            _updateNoticeTimer?.Dispose();
+            _updateNoticeTimer = null;
+            if (_updateNoticeIcon != null)
+            {
+                _updateNoticeIcon.Visible = false;
+                _updateNoticeIcon.Dispose();
+                _updateNoticeIcon = null;
+            }
+        };
+        _updateNoticeTimer.Start();
+    }
+
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        _releaseUpdates?.Dispose();
+        _updateNoticeTimer?.Stop();
+        _updateNoticeTimer?.Dispose();
+        _updateNoticeTimer = null;
+        if (_updateNoticeIcon != null)
+        {
+            _updateNoticeIcon.Visible = false;
+            _updateNoticeIcon.Dispose();
+            _updateNoticeIcon = null;
+        }
         _themeTimer.Stop();
         _themeTimer.Dispose();
         _crawler?.Stop();
