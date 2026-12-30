@@ -1118,7 +1118,8 @@ public class MainActivity extends Activity {
         addMenuActionRow(maintenance, "Hide floating button", "Bring it back with the side handle",
                 menu.findItem(11), dialog);
 
-        scroll.addView(new View(this), new ScrollView.LayoutParams(1, dp(4)));
+        content.addView(new View(this), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(4)));
         sheet.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
