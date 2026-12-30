@@ -37,7 +37,9 @@ final class ReleaseUpdateChecker: NSObject, UNUserNotificationCenterDelegate {
                   http.statusCode == 200, let data,
                   let release = try? JSONDecoder().decode(GitHubRelease.self, from: data),
                   !release.tag_name.isEmpty else { return }
-            let current = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+            let current = Bundle.main.infoDictionary?["STIElMSReleaseTag"] as? String
+                ?? Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+                ?? "0.0.0"
             guard Self.compare(release.tag_name, current) > 0 else { return }
 
             let key = "STIeLMS.lastNotifiedRelease"
