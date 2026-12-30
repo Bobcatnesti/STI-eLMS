@@ -71,8 +71,8 @@ runs the desktop store check; the Apple jobs assert both slices with `lipo`.
 - The release body is generated in the workflow: the commit list since the
   previous `v0.1.*` tag, then an architecture-by-platform download matrix,
   then platform notes. The matrix has architecture rows and separate Windows,
-  Linux, Flatpak, Android, iOS and macOS columns. Linux raw binaries are built
-  on Ubuntu; the `.deb` packages target Debian/Ubuntu-family distributions.
+  Debian / Ubuntu, Flatpak, Android, iOS and macOS columns. Raw binaries are
+  built on Ubuntu; the `.deb` packages target Debian/Ubuntu-family distributions.
   The matrix and notes are part of the release-note generator and must be
   updated there. Its test runs in the Linux x64 CI job. The changelog needs
   full history, hence `fetch-depth: 0` on the release job's checkout.
