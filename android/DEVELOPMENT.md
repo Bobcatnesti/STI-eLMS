@@ -26,7 +26,7 @@ Toolchain facts from the Gradle files:
 | Path | Role |
 | --- | --- |
 | `android/settings.gradle.kts` | Repositories (`google()`, `mavenCentral()`, plugin portal), `FAIL_ON_PROJECT_REPOS`, single `:app` module, root name "STI eLMS Cache" |
-| `android/build.gradle.kts` | Declares AGP 9.6.0 (`apply false`) |
+| `android/build.gradle.kts` | Declares AGP 9.5.3 (`apply false`) |
 | `android/app/build.gradle.kts` | App config, zstd-jni deps, dictionary staging, storecheck runtime copy |
 | `android/gradle.properties` | Daemon JVM args, configuration/build cache |
 | `android/gradle/wrapper/` | Gradle 9.9.4 wrapper |
