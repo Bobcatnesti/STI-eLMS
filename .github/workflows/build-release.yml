@@ -2,7 +2,7 @@ name: Build & Release
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feat/**']
     # Docs-only pushes cannot change an artifact; skip the whole pipeline.
     paths-ignore:
       - '**.md'
@@ -379,6 +379,7 @@ jobs:
     # Publish only when every build job succeeded. A manual run can opt into a
     # partial release; missing artifacts are then skipped.
     if: |
+      github.ref == 'refs/heads/main' &&
       github.event_name != 'pull_request' &&
       always() && !cancelled() &&
       (inputs.allow_partial_release ||
