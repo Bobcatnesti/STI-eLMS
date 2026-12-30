@@ -42,7 +42,7 @@ assert_not_contains() {
 assert_contains "# STI eLMS $tag"
 assert_contains "**Version:** 0.9.999"
 assert_contains "**Build commit:** ${bt}deadbeef1234${bt}"
-assert_contains "| Architecture | Windows | Linux | Flatpak | Android | iOS | macOS |"
+assert_contains "| Architecture | Windows | Debian / Ubuntu | Flatpak | Android | iOS | macOS |"
 assert_contains "| x86-64 (64-bit) |"
 assert_contains "| ARM64 |"
 assert_contains "| ARMv7 (32-bit) | - | - | - |"
