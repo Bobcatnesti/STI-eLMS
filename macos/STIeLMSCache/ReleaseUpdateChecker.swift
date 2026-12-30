@@ -102,13 +102,11 @@ final class ReleaseUpdateChecker: NSObject, UNUserNotificationCenterDelegate {
 }
 
 final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
-    func application(_ application: UIApplication,
-                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+    func applicationDidFinishLaunching(_ notification: Notification) {
         ReleaseUpdateChecker.shared.start()
-        return true
     }
 
-    func applicationDidBecomeActive(_ application: UIApplication) {
+    func applicationDidBecomeActive(_ notification: Notification) {
         ReleaseUpdateChecker.shared.check()
     }
 }
