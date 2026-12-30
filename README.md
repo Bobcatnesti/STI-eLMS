@@ -64,7 +64,7 @@ Platform differences:
 | --- | --- | --- | --- |
 | Android (primary) | `android/` | Native WebView, Java, Gradle, minSdk 21 | Universal APK, tested on a phone |
 | Windows | `windows/` | .NET 8 WinForms + WebView2 | MSI + EXE installers (x64/x86/ARM64) |
-| Linux | `linux/` | GTK3 + WebKitGTK 4.1, C | `.deb`/binary + Flatpak (x86-64/ARM64) |
+| Linux | `linux/` | GTK3 + WebKitGTK 4.1, C | Ubuntu-built binary + Debian/Ubuntu-family `.deb`; Flatpak (x86-64/ARM64) |
 | iOS | `ios/` | SwiftUI + WKWebView, XcodeGen | IPA (unsigned) + universal simulator zip, built in CI |
 | macOS | `macos/` | SwiftUI + WKWebView, XcodeGen | DMG (universal), built in CI |
 
@@ -112,7 +112,8 @@ only. Credentials are **never** compiled into any app.
 Every push to `main` (except Markdown-only changes) is built by
 `.github/workflows/build-release.yml` and, when all build jobs succeed,
 published as tag `v0.1.<run_number>` with a
-universal Android APK, Windows EXE/MSI/ZIP (x64, x86 and ARM64), Linux
-`.deb`/raw binaries (x86-64 and ARM64), Flatpak bundles (x86-64 and ARM64),
+universal Android APK, Windows EXE/MSI/ZIP (x64, x86 and ARM64), Ubuntu-built Linux raw binaries and
+Debian/Ubuntu-family `.deb` packages (x86-64 and ARM64), Flatpak bundles
+(x86-64 and ARM64),
 a universal iOS simulator zip plus an unsigned ARM64 IPA, and a universal
 macOS DMG. See [MAINTENANCE.md](MAINTENANCE.md#ci-and-releases) for details.
