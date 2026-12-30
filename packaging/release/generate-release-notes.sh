@@ -32,15 +32,18 @@ MAC_DMG="$(asset Universal macos.dmg)"
 CHECKSUMS="[SHA256SUMS](https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/SHA256SUMS)"
 BT=$'\x60'
 
+# GitHub's generated notes already include a "What's Changed" heading. The
+# release template owns that heading and places the section after downloads.
+# Strip only that heading; retain PR bullets, contributor credits, and changelog.
+changes="$(printf '%s\n' "$GENERATED_CHANGES" |
+  sed -E '/^[[:space:]]*#{1,6}[[:space:]]*What.s[[:space:]]+Changed[[:space:]]*$/Id')"
+changes="$(printf '%s\n' "$changes" | sed '/^[[:space:]]*$/N;/^\n$/D')"
+
 cat <<EOF
 # STI eLMS ${RELEASE_TAG}
 
 **Version:** ${RELEASE_VERSION}
 **Build commit:** ${BT}${GITHUB_SHA}${BT}
-
-## What's changed
-
-${GENERATED_CHANGES}
 
 ## Downloads
 
@@ -67,6 +70,10 @@ ${CHECKSUMS}
 - **Flatpak:** x86-64 and ARM64 bundles. Install with ${BT}flatpak install ./STIeLMS-${RELEASE_TAG}-<arch>.flatpak${BT}.
 - **iOS:** Unsigned ARM64 IPA for sideloading with AltStore/Sideloadly. Universal simulator ZIP requires Xcode.
 - **macOS:** Unsigned universal DMG for Apple Silicon and Intel. On first launch, Control-click the app and choose Open.
+
+## What's Changed
+
+${changes}
 
 ---
 
