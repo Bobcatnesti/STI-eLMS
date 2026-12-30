@@ -868,6 +868,12 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_NOTIF) {
+            // Run after Android's permission dialog closes; otherwise an early
+            // API response can arrive before notification posting is allowed.
+            UpdateChecker.checkNow(this, false);
+            return;
+        }
         if (requestCode == REQ_WRITE && pendingDownloadUrl != null) {
             if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
                 enqueueDownload(pendingDownloadUrl, pendingDownloadDisposition, pendingDownloadMime);
@@ -1710,29 +1716,6 @@ public class MainActivity extends Activity {
     private void requestNotificationPermissionIfNeeded() {
         if (!canPostNotifications()) {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
-        }
-    }
-
-    @Override
-    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQ_NOTIF) {
-            // Run after the permission dialog closes. The checker itself
-            // silently skips notification delivery when permission is denied.
-            UpdateChecker.checkNow(this, false);
-            return;
-        }
-        if (requestCode == REQ_WRITE && pendingDownloadUrl != null) {
-            if (grantResults.length > 0
-                    && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                enqueueDownload(pendingDownloadUrl, pendingDownloadDisposition, pendingDownloadMime);
-            } else {
-                Toast.makeText(this, "Storage permission is needed to save the file",
-                        Toast.LENGTH_SHORT).show();
-            }
-            pendingDownloadUrl = null;
-            pendingDownloadDisposition = null;
-            pendingDownloadMime = null;
         }
     }
 
