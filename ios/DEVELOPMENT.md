@@ -205,7 +205,7 @@ Menu (`CacheMenu` in `ContentView.swift`), from the floating slider button at th
 
 - Build/run commands are in `ios/PLATFORM_GUIDE.md`: `cd ios`, `xcodegen generate`, open the project in Xcode, set a signing team, run on a simulator or device. macOS with Xcode 15+ is required; nothing builds on Windows.
 - There is no test target in `project.yml` and no test sources under `ios/`. Verification is manual; `ios/PLATFORM_GUIDE.md` carries a checklist (login persistence, crawl growth, toggles, offline fallback, eviction/clear, debug log Share/Save). CI compiles the unsigned simulator and device builds on a macOS runner, but no one has run the app on a Mac from this project.
-- CI: the `ios` job in `.github/workflows/build-release.yml` runs on `macos-latest`, installs XcodeGen, runs `xcodegen generate`, builds the simulator app (unsigned, universal arm64+x86_64) and an unsigned ARM64 device `.ipa`, and uploads both. It builds only - no tests run in CI.
+- CI: the `ios` job in `.github/workflows/build-release.yml` runs on `macos-26-intel`, installs XcodeGen, runs `xcodegen generate`, builds the simulator app (unsigned, universal arm64+x86_64) and an unsigned ARM64 device `.ipa`, and uploads both. It builds only - no tests run in CI.
 - `SWIFT_VERSION` is 5.9. Under Swift 6 the main-actor isolation of the WebKit delegate witnesses becomes an error; several comments in `WebView.swift` and `ContentView.swift` flag this. `project.yml` also warns that API availability has never been compiler-checked against iOS 15 (A23).
 
 ## 10. Common maintenance tasks

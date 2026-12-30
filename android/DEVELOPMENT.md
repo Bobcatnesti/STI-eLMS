@@ -18,7 +18,7 @@ There is no layout XML and no Kotlin: the UI is built in Java code. The only thi
 
 Toolchain facts from the Gradle files:
 
-- Gradle 8.9 (wrapper), Android Gradle Plugin 8.7.3.
+- Gradle 9.9.4 (wrapper), Android Gradle Plugin 9.5.3.
 - `compileSdk 35`, `minSdk 21`, `targetSdk 34`, namespace/applicationId `ph.sti.elmscache`, versionCode 1, versionName "1.0".
 - Java 17 source/target compatibility; `android/PLATFORM_GUIDE.md` lists the JDK/SDK requirements, CI builds with Temurin JDK 21.
 - `gradle.properties` enables the configuration cache and build cache and gives the Gradle daemon 2 GB of heap.
@@ -26,10 +26,10 @@ Toolchain facts from the Gradle files:
 | Path | Role |
 | --- | --- |
 | `android/settings.gradle.kts` | Repositories (`google()`, `mavenCentral()`, plugin portal), `FAIL_ON_PROJECT_REPOS`, single `:app` module, root name "STI eLMS Cache" |
-| `android/build.gradle.kts` | Declares AGP 8.7.3 (`apply false`) |
+| `android/build.gradle.kts` | Declares AGP 9.5.3 (`apply false`) |
 | `android/app/build.gradle.kts` | App config, zstd-jni deps, dictionary staging, storecheck runtime copy |
 | `android/gradle.properties` | Daemon JVM args, configuration/build cache |
-| `android/gradle/wrapper/` | Gradle 8.9 wrapper |
+| `android/gradle/wrapper/` | Gradle 9.9.4 wrapper |
 | `android/app/src/main/AndroidManifest.xml` | Permissions, `MainActivity`, `CrawlService` |
 | `android/app/src/main/java/ph/sti/elmscache/MainActivity.java` | Activity, WebView, menu, downloads, theme bridge |
 | `.../OfflineStore.java` | TSV index + payload store |
@@ -294,7 +294,7 @@ Main-thread cost to watch: none of the per-category scans run on the UI thread a
 
 ## 9. Build, test and CI
 
-- Build/install commands are in `android/PLATFORM_GUIDE.md` (`.\gradlew assembleDebug` / `assembleRelease` from `android/`, JDK 17+ and an Android SDK configured in the git-ignored `local.properties`). The Gradle 8.9 wrapper (`gradlew`) is checked in.
+- Build/install commands are in `android/PLATFORM_GUIDE.md` (`.\gradlew assembleDebug` / `assembleRelease` from `android/`, JDK 17+ and an Android SDK configured in the git-ignored `local.properties`). The Gradle 9.9.4 wrapper (`gradlew`) is checked in.
 - Release builds enable R8 minification and resource shrinking, and are intentionally signed with the debug key (personal-use APK). `proguard-rules.pro` keeps `ph.sti.elmscache.**` and `com.github.luben.zstd.**`.
 - There are no app unit or instrumentation tests. `android/tools/storecheck` holds the desktop-JVM checks: `run.ps1` compiles the real `OfflineStore.java` plus `OfflineStoreCheck.java` against small Android stubs with `javac`, then runs it on the desktop JVM with the repo dictionary (`-Delms.assets.dir=<repo>/assets`) and the full zstd-jni jar (staged by `gradlew :app:copyStoreCheckRuntime` into `app/build/storecheck-libs` when missing). It checks zstd round trips and reload, legacy code-1 entries (gzip, zlib and raw deflate), content dedupe, raw binary storage, old 6-column index lines, CRLF index lines, a cache limit applied before the first read, streamed text/binary payloads and oversized-stream rejection, shared-file eviction and removal, and concurrent writers plus a reader. The same script then compiles the real `DebugLog.java` against the tiny `android.util.Log` stub and runs `DebugLogCheck`: disabling clears the buffer, writes stay out while disabled, re-enabling starts empty, and 305 writes keep only the newest 300 lines. It needs PowerShell and a JDK and is not part of the Gradle build.
 - CI: `.github/workflows/build-release.yml` runs an Android job on `ubuntu-latest` with Temurin JDK 21 and the Gradle action, executes `./gradlew assembleDebug assembleRelease` in `android/`, uploads `android/app/build/outputs/apk/**/*.apk`, and the release job publishes them as `STIeLMS-<tag>-android-universal.apk` / `-android-universal-debug.apk`. The APK is universal because the zstd-jni AAR bundles `armeabi-v7a`, `arm64-v8a`, `x86` and `x86_64` native libraries (there is no RISC-V build); the job verifies those four ABIs and runs the storecheck with PowerShell 7.

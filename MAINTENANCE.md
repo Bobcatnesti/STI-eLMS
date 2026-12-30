@@ -49,8 +49,8 @@ and publishes a GitHub release when every build job succeeds:
 | `android` | ubuntu-latest | debug + release universal APKs |
 | `windows` (matrix: x64, x86, arm64) | windows-latest / windows-11-arm | per-arch publish, MSI + setup EXE |
 | `linux` (matrix: x64, arm64) | ubuntu-latest / ubuntu-24.04-arm | raw binary + `.deb` |
-| `ios` | macos-latest | universal simulator zip + unsigned ARM64 device IPA |
-| `macos` | macos-latest | universal (arm64+x86_64) DMG |
+| `ios` | macos-26-intel | universal simulator zip + unsigned ARM64 device IPA |
+| `macos` | macos-26-intel | universal (arm64+x86_64) DMG |
 | `flatpak` (matrix: x86_64, aarch64) | ubuntu-latest / ubuntu-24.04-arm | `.flatpak` bundles |
 | `release` | ubuntu-latest | downloads all artifacts, renames them to `STIeLMS-<tag>-<asset>` names (e.g. `windows-x64.msi`, `linux-arm64.deb`, `android-universal.apk`, `macos.dmg`, `x86_64.flatpak`) and publishes the release |
 

@@ -166,9 +166,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Cache apt packages
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
-          path: ~/apt-archives
+          # Cache only downloaded .deb payloads. apt creates root-owned
+          # lock and partial/ entries; archiving those as the runner user
+          # fails with permission errors during the post-job save.
+          path: ~/apt-archives/*.deb
           # Same package set every run: restoring the .debs turns the slow
           # webkit download into a local install. A workflow edit misses the
           # exact key but restore-keys still reuses the old packages.
@@ -235,7 +238,7 @@ jobs:
 
   ios:
     name: iOS app (unsigned)
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
@@ -296,7 +299,7 @@ jobs:
 
   macos:
     name: macOS app + DMG
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7

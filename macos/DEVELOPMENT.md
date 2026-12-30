@@ -437,7 +437,7 @@ availability has never been checked by a compiler against the macOS 12
 deployment target.
 
 CI (`.github/workflows/build-release.yml`, job `macos`) runs on
-`macos-latest`:
+`macos-26-intel`:
 
 1. install XcodeGen, `xcodegen generate`;
 2. `xcodebuild -project STIeLMSCache.xcodeproj -scheme STIeLMSCache
