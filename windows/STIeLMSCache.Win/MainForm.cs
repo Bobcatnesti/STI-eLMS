@@ -884,7 +884,9 @@ public sealed class MainForm : Form
         try
         {
             DebugLog.Enabled = AppSettings.DebugEnabled;
-            _releaseUpdates = new ReleaseUpdateChecker(Application.ProductVersion, ShowUpdateNotification);
+            _releaseUpdates = new ReleaseUpdateChecker(
+                System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "0.0.0",
+                ShowUpdateNotification);
             _releaseUpdates.Start();
             // Parse the offline index on a worker so the first intercepted
             // request doesn't pay for it on the UI thread.
