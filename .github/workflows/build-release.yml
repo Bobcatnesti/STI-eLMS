@@ -28,7 +28,8 @@ concurrency:
 env:
   RELEASE_TAG: v0.1.${{ github.run_number }}${{ github.run_attempt != '1' && format('.{0}', github.run_attempt) || '' }}
 
-jobs:  windows:
+jobs:
+windows:
     name: Windows ${{ matrix.arch }} app + MSI
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
