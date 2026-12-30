@@ -28,49 +28,7 @@ concurrency:
 env:
   RELEASE_TAG: v0.1.${{ github.run_number }}${{ github.run_attempt != '1' && format('.{0}', github.run_attempt) || '' }}
 
-jobs:
-  android:
-    name: Android APK
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: 21
-      - uses: gradle/actions/setup-gradle@v6
-      - name: Build debug + release APKs
-        working-directory: android
-        run: |
-          chmod +x gradlew
-          VERSION="${RELEASE_TAG#v}"
-          VERSION_CODE=$((GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT))
-          ./gradlew -PappVersionCode="$VERSION_CODE" -PappVersionName="$VERSION" assembleDebug assembleRelease
-      # The release page calls this APK universal: prove every bundled ABI.
-      - name: Verify universal APK contains every bundled ABI
-        working-directory: android
-        run: |
-          apk=app/build/outputs/apk/release/app-release.apk
-          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
-            if ! unzip -l "$apk" | grep -q "lib/$abi/"; then
-              echo "::error::$apk is missing lib/$abi"
-              exit 1
-            fi
-          done
-      - name: Offline store check (desktop JVM)
-        shell: pwsh
-        run: ./android/tools/storecheck/run.ps1
-      - uses: actions/upload-artifact@v7
-        with:
-          name: android
-          path: android/app/build/outputs/apk/**/*.apk
-          retention-days: 7
-          if-no-files-found: error
-
-  windows:
+jobs:  windows:
     name: Windows ${{ matrix.arch }} app + MSI
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -236,6 +194,89 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  flatpak:
+    name: Flatpak ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+            artifact: flatpak
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            artifact: flatpak-arm64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install flatpak tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub \
+            https://flathub.org/repo/flathub.flatpakrepo
+      - name: Install runtime and SDK
+        run: flatpak install --user -y flathub org.gnome.Platform//46 org.gnome.Sdk//46
+      - name: Build
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          sed -i "s/APP_VERSION: \"0.0.0-dev\"/APP_VERSION: \"$VERSION\"/" packaging/linux/ph.sti.elmscache.yml
+          mkdir -p out
+          flatpak-builder --user --force-clean --repo=out/flatpak-repo \
+            build-flatpak packaging/linux/ph.sti.elmscache.yml
+      - name: Bundle
+        run: flatpak build-bundle out/flatpak-repo STIeLMS.flatpak ph.sti.elmscache
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: STIeLMS.flatpak
+          retention-days: 7
+          if-no-files-found: error
+
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Build debug + release APKs
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          VERSION="${RELEASE_TAG#v}"
+          VERSION_CODE=$((GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT))
+          ./gradlew -PappVersionCode="$VERSION_CODE" -PappVersionName="$VERSION" assembleDebug assembleRelease
+      # The release page calls this APK universal: prove every bundled ABI.
+      - name: Verify universal APK contains every bundled ABI
+        working-directory: android
+        run: |
+          apk=app/build/outputs/apk/release/app-release.apk
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            if ! unzip -l "$apk" | grep -q "lib/$abi/"; then
+              echo "::error::$apk is missing lib/$abi"
+              exit 1
+            fi
+          done
+      - name: Offline store check (desktop JVM)
+        shell: pwsh
+        run: ./android/tools/storecheck/run.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android
+          path: android/app/build/outputs/apk/**/*.apk
+          retention-days: 7
+          if-no-files-found: error
+
   ios:
     name: iOS app (unsigned)
     runs-on: macos-26-intel
@@ -335,48 +376,6 @@ jobs:
         with:
           name: macos
           path: macos/STIeLMS.dmg
-          retention-days: 7
-          if-no-files-found: error
-
-  flatpak:
-    name: Flatpak ${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-latest
-            arch: x86_64
-            artifact: flatpak
-          - runner: ubuntu-24.04-arm
-            arch: aarch64
-            artifact: flatpak-arm64
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Install flatpak tooling
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y flatpak flatpak-builder
-          flatpak remote-add --user --if-not-exists flathub \
-            https://flathub.org/repo/flathub.flatpakrepo
-      - name: Install runtime and SDK
-        run: flatpak install --user -y flathub org.gnome.Platform//46 org.gnome.Sdk//46
-      - name: Build
-        run: |
-          VERSION="${RELEASE_TAG#v}"
-          sed -i "s/APP_VERSION: \"0.0.0-dev\"/APP_VERSION: \"$VERSION\"/" packaging/linux/ph.sti.elmscache.yml
-          mkdir -p out
-          flatpak-builder --user --force-clean --repo=out/flatpak-repo \
-            build-flatpak packaging/linux/ph.sti.elmscache.yml
-      - name: Bundle
-        run: flatpak build-bundle out/flatpak-repo STIeLMS.flatpak ph.sti.elmscache
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.artifact }}
-          path: STIeLMS.flatpak
           retention-days: 7
           if-no-files-found: error
 
