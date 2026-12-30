@@ -18,7 +18,7 @@ There is no layout XML and no Kotlin: the UI is built in Java code. The only thi
 
 Toolchain facts from the Gradle files:
 
-- Gradle 9.9.4 (wrapper), Android Gradle Plugin 9.5.3.
+- Gradle 9.9.4 (wrapper), Android Gradle Plugin 9.6.0.
 - `compileSdk 35`, `minSdk 21`, `targetSdk 34`, namespace/applicationId `ph.sti.elmscache`, versionCode 1, versionName "1.0".
 - Java 17 source/target compatibility; `android/PLATFORM_GUIDE.md` lists the JDK/SDK requirements, CI builds with Temurin JDK 21.
 - `gradle.properties` enables the configuration cache and build cache and gives the Gradle daemon 2 GB of heap.
