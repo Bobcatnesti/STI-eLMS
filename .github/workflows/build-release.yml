@@ -460,7 +460,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # Keep checksums beside the downloads, excluding the checksum file itself.
-          (cd dist && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\\n' | sort | xargs -r sha256sum > SHA256SUMS)
+          (cd dist && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort | xargs -r sha256sum > SHA256SUMS)
           VERSION="${RELEASE_TAG#v}"
           prev=$(git tag --sort=-v:refname --list 'v0.1.*' | grep -Fvx "$RELEASE_TAG" | head -n1 || true)
 
