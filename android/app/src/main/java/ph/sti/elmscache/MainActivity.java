@@ -273,9 +273,12 @@ public class MainActivity extends Activity {
 
         setContentView(root);
         UpdateChecker.scheduleDaily(this);
-        UpdateChecker.checkNow(this, false);
         if (Build.VERSION.SDK_INT >= 33 && !canPostNotifications()) {
+            // Re-check after the permission result, otherwise a fast GitHub
+            // response can arrive before Android 13+ lets us post notifications.
             requestNotificationPermissionIfNeeded();
+        } else {
+            UpdateChecker.checkNow(this, false);
         }
         configureWebView();
 
@@ -1710,6 +1713,29 @@ public class MainActivity extends Activity {
         }
     }
 
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_NOTIF) {
+            // Run after the permission dialog closes. The checker itself
+            // silently skips notification delivery when permission is denied.
+            UpdateChecker.checkNow(this, false);
+            return;
+        }
+        if (requestCode == REQ_WRITE && pendingDownloadUrl != null) {
+            if (grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                enqueueDownload(pendingDownloadUrl, pendingDownloadDisposition, pendingDownloadMime);
+            } else {
+                Toast.makeText(this, "Storage permission is needed to save the file",
+                        Toast.LENGTH_SHORT).show();
+            }
+            pendingDownloadUrl = null;
+            pendingDownloadDisposition = null;
+            pendingDownloadMime = null;
+        }
+    }
+
     private void showCacheLimitDialog() {
         int currentMb = prefs.getInt("cache_limit_mb", DEFAULT_LIMIT_MB);
         LinearLayout layout = new LinearLayout(this);
@@ -1955,6 +1981,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         webViewDestroyed = true;
+        if (menuDialog != null) {
+            menuDialog.dismiss();
+            menuDialog = null;
+        }
         // Sign-in popups can outlive the activity (opened, never navigated):
         // destroy them here instead of leaking them and their renderers.
         // Their own cleanup checks this set first, so nothing is destroyed twice.
