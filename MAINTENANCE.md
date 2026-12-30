@@ -44,15 +44,14 @@ the GTK GUI is only smoke-tested there.
 changes at least one non-Markdown file (and manually via `workflow_dispatch`),
 and publishes a GitHub release when every build job succeeds:
 
-| Job | Runner | Produces |
+| Platform / CI job | Runner | Produces |
 | --- | --- | --- |
-| `android` | ubuntu-latest | debug + release universal APKs |
-| `windows` (matrix: x64, x86, arm64) | windows-latest / windows-11-arm | per-arch publish, MSI + setup EXE |
-| `linux` (matrix: x64, arm64) | ubuntu-latest / ubuntu-24.04-arm | raw binary + `.deb` |
-| `ios` | macos-26-intel | universal simulator zip + unsigned ARM64 device IPA |
-| `macos` | macos-26-intel | universal (arm64+x86_64) DMG |
-| `flatpak` (matrix: x86_64, aarch64) | ubuntu-latest / ubuntu-24.04-arm | `.flatpak` bundles |
-| `release` | ubuntu-latest | downloads all artifacts, renames them to `STIeLMS-<tag>-<asset>` names (e.g. `windows-x64.msi`, `linux-arm64.deb`, `android-universal.apk`, `macos.dmg`, `x86_64.flatpak`) and publishes the release |
+| Android (`android`) | ubuntu-latest | Debug + release universal APKs (armeabi-v7a, arm64-v8a, x86, x86_64) |
+| Windows (`windows`, matrix: x64, x86, arm64) | windows-latest / windows-11-arm | Per-architecture publish, MSI + setup EXE |
+| Linux (`linux`, matrix: x64, arm64) | ubuntu-latest / ubuntu-24.04-arm | Ubuntu-built raw binary + Debian/Ubuntu-family `.deb` package |
+| Flatpak (`flatpak`, matrix: x86_64, aarch64) | ubuntu-latest / ubuntu-24.04-arm | `.flatpak` bundles |
+| Apple (iOS + macOS; jobs: `ios`, `macos`) | macos-26-intel | iOS: universal simulator ZIP + unsigned ARM64 device IPA; macOS: universal ARM64 + x86_64 DMG |
+| Release (`release`) | ubuntu-latest | Downloads all artifacts, renames them to `STIeLMS-<tag>-<asset>` names (e.g. `windows-x64.msi`, `linux-arm64.deb`, `android-universal.apk`, `macos.dmg`, `x86_64.flatpak`) and publishes the release |
 
 The ARM64 legs cost Actions minutes on a private repository; they are what
 makes the ARM64 Windows/Linux/Flatpak installers real builds instead of
@@ -70,9 +69,11 @@ runs the desktop store check; the Apple jobs assert both slices with `lipo`.
   missing artifacts are then skipped, so check the run before trusting such a
   release.
 - The release body is generated in the workflow: the commit list since the
-  previous `v0.1.*` tag, then a download table, then platform notes (Android
-  5.0+, MSI behavior, unsigned Apple artifacts). The table and notes are part
-  of the workflow file and must be updated there. The changelog needs full
+  previous `v0.1.*` tag, then a platform download table, then platform notes.
+  The table distinguishes Ubuntu-built Linux binaries and Debian/Ubuntu-family
+  `.deb` packages from Flatpak, and groups iOS/macOS downloads under Apple.
+  The table and notes are part of the release-note generator and must be
+  updated there. The changelog needs full
   history, hence `fetch-depth: 0` on the release job's checkout.
 - Apple has no test suite, so only its builds are checked. The Android store
   check runs in CI (`run.ps1` works with PowerShell 7 on Linux). Run anything
