@@ -17,6 +17,9 @@ param(
     # MSI ProductVersion. CI passes 0.1.<run_number> so every release is
     # newer than the previous one (the MSI refuses downgrades).
     [string]$Version = "0.1.0",
+    # Assembly/file version used by the running app's release checker. This
+    # may carry a fourth retry component even though MSI ProductVersion may not.
+    [string]$AppVersion = "",
     # MSI platform. x64 is the historical default; arm64 and x86 produce
     # packages for those architectures from the same sources.
     [ValidateSet("x64", "arm64", "x86")]
@@ -24,6 +27,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ([string]::IsNullOrWhiteSpace($AppVersion)) {
+    $AppVersion = $Version
+}
 
 # MSI ProductVersion: major.minor.build, the first two fields max 255 and
 # the build field max 65535. Fail early instead of producing a broken MSI.
@@ -73,6 +79,7 @@ if ($running) {
 Write-Host "Publishing single-file $Arch exe..."
 & $dotnet publish $project -c Release -r $rid --self-contained false `
     -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+    -p:Version=$AppVersion `
     -o $publishDir
 if ($LASTEXITCODE -ne 0) {
     throw "dotnet publish failed with exit code $LASTEXITCODE"
