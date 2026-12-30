@@ -49,7 +49,7 @@ cat <<EOF
 
 Choose the installer for your operating system and architecture. The Android APK is a universal build.
 
-| Architecture | Windows | Linux | Flatpak | Android | iOS | macOS |
+| Architecture | Windows | Debian / Ubuntu | Flatpak | Android | iOS | macOS |
 | --- | --- | --- | --- | --- | --- | --- |
 | x86-64 (64-bit) | ${WIN_X64} | ${LIN_X64} | ${FLAT_X64} | ${APK} ${ANDROID_DEBUG_APK} | ${IOS_SIM} | ${MAC_DMG} |
 | ARM64 | ${WIN_ARM64} | ${LIN_ARM64} | ${FLAT_ARM64} | ${APK} | ${IOS_IPA} ${IOS_SIM} | ${MAC_DMG} |
