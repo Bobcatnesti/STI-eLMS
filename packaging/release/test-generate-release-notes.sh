@@ -32,16 +32,24 @@ assert_once() {
   fi
 }
 
+assert_not_contains() {
+  if grep -Fq -- "$1" <<< "$notes"; then
+    echo "Unexpected release-note content: $1" >&2
+    exit 1
+  fi
+}
+
 assert_contains "# STI eLMS $tag"
 assert_contains "**Version:** 0.9.999"
 assert_contains "**Build commit:** ${bt}deadbeef1234${bt}"
-assert_contains "| Platform | Architectures / targets | Release downloads |"
-assert_contains "| Windows | x64, x86, ARM64 |"
-assert_contains "| Linux (Ubuntu build; Debian/Ubuntu .deb) | x86_64, ARM64 |"
-assert_contains "| Flatpak | x86_64, AArch64 |"
+assert_contains "| Architecture | Windows | Debian / Ubuntu | Flatpak | Android | iOS | macOS |"
+assert_contains "| x86-64 (64-bit) |"
+assert_contains "| ARM64 |"
+assert_contains "| ARMv7 (32-bit) | - | - | - |"
+assert_contains "| x86 (32-bit) |"
+assert_not_contains "| Platform | Architectures / targets | Release downloads |"
+assert_contains "Raw binaries are built on Ubuntu"
 assert_contains "The .deb packages target Debian/Ubuntu-family distributions"
-assert_contains "| Android | armeabi-v7a, arm64-v8a, x86, x86_64 |"
-assert_contains "| Apple (iOS / macOS) | iOS device: ARM64; iOS Simulator: ARM64 + x86_64; macOS: ARM64 + x86_64 |"
 assert_contains "[Setup EXE](https://github.com/$repo/releases/download/$tag/STIeLMS-$tag-windows-x64-setup.exe)"
 assert_contains "[Debug APK](https://github.com/$repo/releases/download/$tag/STIeLMS-$tag-android-universal-debug.apk)"
 assert_contains "[Unsigned iOS IPA](https://github.com/$repo/releases/download/$tag/STIeLMS-$tag-ios-unsigned.ipa)"
