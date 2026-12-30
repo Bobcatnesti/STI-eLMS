@@ -17,6 +17,7 @@
 #include "offline_store.h"
 #include "settings.h"
 #include "site_crawler.h"
+#include "update_checker.h"
 
 static const gchar *HOME_URL = "https://elms.sti.edu/";
 
@@ -2022,7 +2023,9 @@ int main(int argc, char *argv[]) {
     GtkApplication *gtk_app = gtk_application_new("ph.sti.elmscache",
                                                  G_APPLICATION_DEFAULT_FLAGS);
     g_signal_connect(gtk_app, "activate", G_CALLBACK(on_activate), NULL);
+    update_checker_register(G_APPLICATION(gtk_app));
     int status = g_application_run(G_APPLICATION(gtk_app), argc, argv);
+    update_checker_shutdown();
     g_object_unref(gtk_app);
     return status;
 }
