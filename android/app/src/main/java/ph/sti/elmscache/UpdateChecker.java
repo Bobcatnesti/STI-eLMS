@@ -9,6 +9,8 @@ import android.app.job.JobScheduler;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.Manifest;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -47,13 +49,16 @@ public final class UpdateChecker {
         JobScheduler scheduler =
                 (JobScheduler) context.getSystemService(Context.JOB_SCHEDULER_SERVICE);
         if (scheduler == null) return;
-        JobInfo job = new JobInfo.Builder(JOB_ID,
+        JobInfo.Builder builder = new JobInfo.Builder(JOB_ID,
                 new ComponentName(context, UpdateCheckJobService.class))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .setPersisted(true)
-                .setPeriodic(CHECK_INTERVAL_MS, 2L * 60L * 60L * 1000L)
-                .build();
-        scheduler.schedule(job);
+                .setPersisted(true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            builder.setPeriodic(CHECK_INTERVAL_MS, 2L * 60L * 60L * 1000L);
+        } else {
+            builder.setPeriodic(CHECK_INTERVAL_MS);
+        }
+        scheduler.schedule(builder.build());
     }
 
     public static void checkNow(Context context, boolean userInitiated) {
@@ -100,9 +105,10 @@ public final class UpdateChecker {
                     String lastNotified = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
                             .getString("last_update_notified", "");
                     if (!latestTag.equals(lastNotified)) {
-                        postUpdateNotification(context, latestTag, releaseName, releaseUrl);
-                        context.getSharedPreferences("settings", Context.MODE_PRIVATE)
-                                .edit().putString("last_update_notified", latestTag).apply();
+                        if (postUpdateNotification(context, latestTag, releaseName, releaseUrl)) {
+                            context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+                                    .edit().putString("last_update_notified", latestTag).apply();
+                        }
                     }
                 }
             } catch (Exception e) {
@@ -130,11 +136,16 @@ public final class UpdateChecker {
         worker.start();
     }
 
-    private static void postUpdateNotification(Context context, String tag,
-                                               String releaseName, String releaseUrl) {
+    private static boolean postUpdateNotification(Context context, String tag,
+                                                  String releaseName, String releaseUrl) {
+        if (Build.VERSION.SDK_INT >= 33
+                && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+            return false;
+        }
         NotificationManager manager =
                 (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (manager == null) return;
+        if (manager == null) return false;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel channel = new NotificationChannel(CHANNEL_ID,
                     "App updates", NotificationManager.IMPORTANCE_DEFAULT);
@@ -157,7 +168,13 @@ public final class UpdateChecker {
                         displayName + " is available on GitHub. Tap to see what's changed and download the right build."))
                 .setContentIntent(pending)
                 .setAutoCancel(true);
-        manager.notify(NOTIFICATION_ID, builder.build());
+        try {
+            manager.notify(NOTIFICATION_ID, builder.build());
+            return true;
+        } catch (SecurityException e) {
+            DebugLog.d("update notification permission unavailable: " + e.getMessage());
+            return false;
+        }
     }
 
     /** Numeric comparison for tags such as v0.1.42 and app versions such as 0.1.42. */
