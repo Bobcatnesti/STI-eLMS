@@ -11,7 +11,7 @@ LDFLAGS    += -flto -Wl,--gc-sections -Wl,-O1 -Wl,--as-needed -Wl,-s
 LDLIBS     += $(shell pkg-config --libs $(PKGS)) -lz -lzstd
 PREFIX     ?= /usr/local
 APP_VERSION ?= 0.0.0-dev
-CFLAGS     += -DSTI_ELMS_VERSION=\\\"$(APP_VERSION)\\\"
+CFLAGS     += -DSTI_ELMS_VERSION='"$(APP_VERSION)"'
 # Trained zstd dictionary for the offline store. realpath is empty when the
 # file is absent: the store then falls back to gzip.
 ELMS_DICT  := $(realpath ../assets/elms-dict.zstd)
