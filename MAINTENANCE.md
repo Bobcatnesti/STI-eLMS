@@ -50,8 +50,7 @@ and publishes a GitHub release when every build job succeeds:
 | Windows (`windows`, matrix: x64, x86, arm64) | windows-latest / windows-11-arm | Per-architecture publish, MSI + setup EXE |
 | Linux (`linux`, matrix: x64, arm64) | ubuntu-latest / ubuntu-24.04-arm | Ubuntu-built raw binary + Debian/Ubuntu-family `.deb` package |
 | Flatpak (`flatpak`, matrix: x86_64, aarch64) | ubuntu-latest / ubuntu-24.04-arm | `.flatpak` bundles |
-| Apple - iOS (`ios`) | macos-26-intel | Universal simulator ZIP + unsigned ARM64 device IPA |
-| Apple - macOS (`macos`) | macos-26-intel | Universal (ARM64 + x86_64) DMG |
+| Apple (iOS + macOS; jobs: `ios`, `macos`) | macos-26-intel | iOS: universal simulator ZIP + unsigned ARM64 device IPA; macOS: universal ARM64 + x86_64 DMG |
 | Release (`release`) | ubuntu-latest | Downloads all artifacts, renames them to `STIeLMS-<tag>-<asset>` names (e.g. `windows-x64.msi`, `linux-arm64.deb`, `android-universal.apk`, `macos.dmg`, `x86_64.flatpak`) and publishes the release |
 
 The ARM64 legs cost Actions minutes on a private repository; they are what
