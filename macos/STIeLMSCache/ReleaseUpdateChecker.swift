@@ -3,8 +3,7 @@ import UserNotifications
 import AppKit
 
 /// Checks GitHub Releases on launch and whenever the app returns to the foreground.
-/// iOS suspends ordinary app timers in the background, so foreground checks are
-/// the reliable fallback; local notifications are delivered when permission exists.
+/// Checks are repeated while the app runs and immediately when it becomes active.
 final class ReleaseUpdateChecker: NSObject, UNUserNotificationCenterDelegate {
     static let shared = ReleaseUpdateChecker()
     private let repository = "Bobcatnesti/STI-eLMS"
