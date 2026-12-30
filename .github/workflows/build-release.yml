@@ -6,6 +6,8 @@ on:
     # Docs-only pushes cannot change an artifact; skip the whole pipeline.
     paths-ignore:
       - '**.md'
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       allow_partial_release:
@@ -42,7 +44,9 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug assembleRelease
+          VERSION="${RELEASE_TAG#v}"
+          VERSION_CODE=$((GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT))
+          ./gradlew -PappVersionCode="$VERSION_CODE" -PappVersionName="$VERSION" assembleDebug assembleRelease
       # The release page calls this APK universal: prove every bundled ABI.
       - name: Verify universal APK contains every bundled ABI
         working-directory: android
@@ -104,7 +108,8 @@ jobs:
         shell: pwsh
         run: |
           $v = "0.1.${{ github.run_number }}"
-          ./packaging/windows/build-msi.ps1 -Version $v -Arch ${{ matrix.arch }}
+          $appVersion = "${{ env.RELEASE_TAG }}".TrimStart('v')
+          ./packaging/windows/build-msi.ps1 -Version $v -AppVersion $appVersion -Arch ${{ matrix.arch }}
           $dir = "out/windows-msi-${{ matrix.arch }}"
           New-Item -ItemType Directory -Force $dir | Out-Null
           if ("${{ matrix.arch }}" -eq "x64") {
@@ -191,11 +196,18 @@ jobs:
             sleep 15
           done
           exit 1
-      - run: make -C linux
+      - name: Build Linux app with release version
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          make -C linux APP_VERSION="$VERSION"
       - name: Run Linux test suite
-        run: make -C linux check
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          make -C linux check APP_VERSION="$VERSION"
       - name: Build .deb installer
-        run: bash packaging/linux/build-deb.sh "1.0.${{ github.run_number }}" linux/sti-elms
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          bash packaging/linux/build-deb.sh "$VERSION" linux/sti-elms
       - name: Verify binary architecture and .deb architecture
         run: |
           file linux/sti-elms
@@ -230,10 +242,13 @@ jobs:
       - name: Build for simulator (universal, no signing)
         run: |
           cd ios
+          VERSION="0.1.${GITHUB_RUN_NUMBER}"
           xcodebuild -project STIeLMSCache.xcodeproj -scheme STIeLMSCache \
             -configuration Release -sdk iphonesimulator \
             -destination 'generic/platform=iOS Simulator' \
             ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            STI_ELMS_RELEASE_TAG="$RELEASE_TAG" \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO
       - name: Verify universal simulator binary
         run: |
@@ -251,9 +266,12 @@ jobs:
       - name: Build unsigned device app
         run: |
           cd ios
+          VERSION="0.1.${GITHUB_RUN_NUMBER}"
           xcodebuild -project STIeLMSCache.xcodeproj -scheme STIeLMSCache \
             -configuration Release -sdk iphoneos \
             -destination 'generic/platform=iOS' \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            STI_ELMS_RELEASE_TAG="$RELEASE_TAG" \
             -derivedDataPath build-device \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
       - name: Package unsigned .ipa (sideload with AltStore/Sideloadly)
@@ -285,9 +303,12 @@ jobs:
       - name: Build
         run: |
           cd macos
+          VERSION="0.1.${GITHUB_RUN_NUMBER}"
           xcodebuild -project STIeLMSCache.xcodeproj -scheme STIeLMSCache \
             -configuration Release -destination 'platform=macOS' \
             ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            STI_ELMS_RELEASE_TAG="$RELEASE_TAG" \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
       - name: Verify universal macOS binary
@@ -356,6 +377,7 @@ jobs:
     # Publish only when every build job succeeded. A manual run can opt into a
     # partial release; missing artifacts are then skipped.
     if: |
+      github.event_name != 'pull_request' &&
       always() && !cancelled() &&
       (inputs.allow_partial_release ||
        (!contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')))
