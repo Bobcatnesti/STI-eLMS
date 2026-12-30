@@ -7,8 +7,8 @@ plugins {
 // the app itself uses the Android AAR with the device ABIs.
 val storeCheckRuntime by configurations.creating
 
-// 1.5.7-12 is the newest release whose AAR still supports compileSdk 35
-// (later ones require 37, which this AGP 8.7.3 project cannot target).
+// 1.5.7-12 is the newest release whose AAR supports this app's compileSdk 35;
+// later releases require compileSdk 37, which this project does not target yet.
 val zstdJniVersion = "1.5.7-12"
 
 dependencies {
