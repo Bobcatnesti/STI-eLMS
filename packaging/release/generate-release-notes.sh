@@ -29,7 +29,7 @@ FLAT_ARM64="$(asset Flatpak aarch64.flatpak)"
 IOS_SIM="$(asset Simulator ios-simulator.zip)"
 IOS_IPA="$(asset "Unsigned IPA" ios-unsigned.ipa)"
 MAC_DMG="$(asset Universal macos.dmg)"
-CHECKSUMS="$(asset SHA256SUMS SHA256SUMS)"
+CHECKSUMS="[SHA256SUMS](https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/SHA256SUMS)"
 BT=$'\x60'
 
 cat <<EOF
