@@ -28,7 +28,7 @@ internal sealed class ReleaseUpdateChecker : IDisposable
     private readonly string _statePath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "STI eLMS Cache", "last-update-notified.txt");
-    private Timer? _timer;
+    private System.Threading.Timer? _timer;
     private int _checking;
     private bool _disposed;
 
@@ -50,7 +50,7 @@ internal sealed class ReleaseUpdateChecker : IDisposable
     public void Start()
     {
         if (_disposed) return;
-        _timer ??= new Timer(async _ => await CheckAsync().ConfigureAwait(false),
+        _timer ??= new System.Threading.Timer(async _ => await CheckAsync().ConfigureAwait(false),
             null, TimeSpan.Zero, TimeSpan.FromHours(12));
     }
 
