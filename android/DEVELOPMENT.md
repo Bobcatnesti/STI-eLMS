@@ -1,332 +1,189 @@
-# Android wrapper - code and maintenance guide
+# Android code guide
 
-This document is the developer-facing guide to the Android wrapper: how the code is organized, how a request flows from the WebView to the offline store, and where to touch things when maintaining it. Build, install and user-facing behavior notes live in `android/PLATFORM_GUIDE.md`; the commands are not repeated here.
+Primary target. Single-Activity Java app (`ph.sti.elmscache`), `WebView` on `https://elms.sti.edu/`, Entra ID login in-app (session in WebView cookie jar). No layout XML, no Kotlin; UI built in Java. Sole third-party runtime dep: zstd-jni. Build/usage: [PLATFORM_GUIDE.md](PLATFORM_GUIDE.md). Shared design/store format: [../ARCHITECTURE.md](../ARCHITECTURE.md).
 
-## 1. What this platform is
+## 1. Components
 
-Android is the primary target of the repo (see the root `README.md`). The wrapper is a native, single-Activity Java app (package `ph.sti.elmscache`) around a `WebView` that loads `https://elms.sti.edu/`. It keeps the Microsoft Entra ID login inside the app so the session stays in the WebView cookie jar, and adds an offline layer on top:
+| Class | Threads | Role |
+| --- | --- | --- |
+| `MainActivity` | UI | WebView host, URL policy, floating menu, downloads, theme bridge, crawl triggers |
+| `OfflineStore` | callers (WebView IO, crawl workers, UI bg) | TSV index + content-addressed payloads, zstd-dict/legacy/raw, keep-class eviction |
+| `SiteCrawler` | `site-crawler` + worker pool | Crawl with WebView cookies (`HttpURLConnection`, `CookieManager`) |
+| `CrawlService` | service main | `dataSync` foreground service; current crawler in static volatile field |
+| `DebugLog` | any (synchronized) | 300-line ring buffer + logcat tag `STIeLMS`; disabling clears |
 
-- `MainActivity` - the only Activity: WebView host, navigation policy, floating menu, downloads, theme bridge.
-- `OfflineStore` - content-addressed disk cache with a TSV index, zstd (dictionary) / legacy compressed / raw payloads and keep-class eviction.
-- `SiteCrawler` - breadth-first crawler that fills the store using the logged-in WebView cookies.
-- `CrawlService` - a `dataSync` foreground service that keeps a crawl alive while the app is in the background.
-- `DebugLog` - a 300-line in-app ring buffer mirrored to logcat; turning debug logging off clears it.
+## 2. Build layout
 
-There is no layout XML and no Kotlin: the UI is built in Java code. The only third-party runtime dependency is zstd-jni.
+- Gradle 9.9.4 (checked-in wrapper), AGP 9.5.3, versionCode 1, versionName "1.0", Java 17 source/target; CI Temurin JDK 21. `gradle.properties`: configuration + build cache, 2 GB daemon heap.
+- `settings.gradle.kts`: `google()`, `mavenCentral()`, plugin portal; `FAIL_ON_PROJECT_REPOS`; module `:app`; root "STI eLMS Cache". `build.gradle.kts`: AGP `apply false`.
+- `app/build.gradle.kts`: `stage<Variant>ElmsDictionary` copies `../assets/elms-dict.zstd` (repo root) into generated per-variant assets; `storeCheckRuntime` config + `copyStoreCheckRuntime` stage full zstd-jni jar to `app/build/storecheck-libs` (app uses the AAR).
+- `app/src/main/res/`: launcher icons + `app_name` only. `app/proguard-rules.pro`: keeps `ph.sti.elmscache.**`, `com.github.luben.zstd.**`.
+- Manifest: perms `INTERNET`, `ACCESS_NETWORK_STATE`, `POST_NOTIFICATIONS`, `POST_PROMOTED_NOTIFICATIONS` (API 36+, app-op; Live Update chip), `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `WRITE_EXTERNAL_STORAGE` (`maxSdkVersion 28`). `allowBackup=false`, `usesCleartextTraffic=false`. `MainActivity`: exported, `singleTop`, `configChanges` orientation/screenSize/keyboard, `adjustResize`. `CrawlService`: not exported, `foregroundServiceType=dataSync` (TODO: dataSync time limit).
 
-## 2. Stack and project layout
+## 3. Lifecycle
 
-Toolchain facts from the Gradle files:
+`MainActivity.onCreate` order:
 
-- Gradle 9.9.4 (wrapper), Android Gradle Plugin 9.5.3.
-- `compileSdk 35`, `minSdk 21`, `targetSdk 34`, namespace/applicationId `ph.sti.elmscache`, versionCode 1, versionName "1.0".
-- Java 17 source/target compatibility; `android/PLATFORM_GUIDE.md` lists the JDK/SDK requirements, CI builds with Temurin JDK 21.
-- `gradle.properties` enables the configuration cache and build cache and gives the Gradle daemon 2 GB of heap.
+1. Read `SharedPreferences("settings")`; `DebugLog.setEnabled`.
+2. Create WebView in try/catch; `RuntimeException` (engine missing/disabled) -> `buildWebViewUnavailableView()`, return before touching `CookieManager`.
+3. WebView debugging in debug builds only.
+4. Get singleton `OfflineStore`, warm on `store-preload` (`store.count()`); after the WebView check so a broken engine never loads the dictionary.
+5. Build views: WebView, progress bar, offline view, floating button, side handle.
+6. `configureWebView()`; restore `savedInstanceState` else load `HOME_URL`.
 
-| Path | Role |
-| --- | --- |
-| `android/settings.gradle.kts` | Repositories (`google()`, `mavenCentral()`, plugin portal), `FAIL_ON_PROJECT_REPOS`, single `:app` module, root name "STI eLMS Cache" |
-| `android/build.gradle.kts` | Declares AGP 9.5.3 (`apply false`) |
-| `android/app/build.gradle.kts` | App config, zstd-jni deps, dictionary staging, storecheck runtime copy |
-| `android/gradle.properties` | Daemon JVM args, configuration/build cache |
-| `android/gradle/wrapper/` | Gradle 9.9.4 wrapper |
-| `android/app/src/main/AndroidManifest.xml` | Permissions, `MainActivity`, `CrawlService` |
-| `android/app/src/main/java/ph/sti/elmscache/MainActivity.java` | Activity, WebView, menu, downloads, theme bridge |
-| `.../OfflineStore.java` | TSV index + payload store |
-| `.../SiteCrawler.java` | Breadth-first crawler |
-| `.../CrawlService.java` | Foreground crawl service |
-| `.../DebugLog.java` | In-app log ring buffer |
-| `android/app/src/main/res/` | Launcher icons and `app_name` only |
-| `android/app/proguard-rules.pro` | Keeps app and zstd-jni classes in the minified release build |
-| `android/tools/storecheck/` | Desktop-JVM checks of `OfflineStore` and `DebugLog` |
-| `assets/elms-dict.zstd` (repo root) | Trained zstd dictionary, staged into the APK at build time |
+- Button: 44 dp `TextView` "⋮", edge-snap, position `menu_x`/`menu_y` (clamped to screen), fade to 0.35 after 4 s idle; hidden (`menu_hidden`) -> 8x64 dp right-edge handle.
+- `onPause`: `CrawlService` hidden (delay x3), flush cookies, `RENDERER_PRIORITY_BOUND` (26+), `webView.onPause()`, `pauseTimers()`. `onResume` reverses.
+- `onTrimMemory`: `freeMemory()` at >= `RUNNING_LOW`; `clearHistory()` at >= `RUNNING_CRITICAL` (ignore `UI_HIDDEN`). `onLowMemory`: `freeMemory()`.
+- Back: WebView history first. `saveState` on save. `onDestroy`: set `webViewDestroyed`, destroy popups and WebView. No recreation on rotation.
+- `CrawlService`: started, `onBind` null, `START_NOT_STICKY`; `onTrimMemory` forwards to crawler (ignore `UI_HIDDEN`); `onDestroy` stops crawler.
 
-Two build details are easy to miss:
+## 4. WebView
 
-- `app/build.gradle.kts` registers `stage<Variant>ElmsDictionary`, which copies `../assets/elms-dict.zstd` (repo root) into a generated per-variant assets directory. The APK ships the dictionary without a second copy under `android/`.
-- The same file creates a `storeCheckRuntime` configuration with the full zstd-jni jar and a `copyStoreCheckRuntime` task that stages it into `app/build/storecheck-libs` for the desktop store check. The app itself uses the zstd-jni AAR with the device ABIs.
+`configureWebView()`:
 
-Manifest facts:
+- JS, DOM/database storage, wide viewport, overview, zoom (controls hidden), multiple windows, media needs gesture.
+- `harden()` (also popups): no file/content access, geolocation, form data; `MIXED_CONTENT_NEVER_ALLOW`.
+- UA: strip `"; wv"` (Entra ID rejects embedded-WebView UA). Cookies + third-party cookies (popups too).
+- `applyPrefs()`: cache-first -> `LOAD_CACHE_ELSE_NETWORK` else `LOAD_DEFAULT`; data saver -> `setLoadsImagesAutomatically`/`setBlockNetworkImage`; runs at startup and on toggle (data saver also reloads).
+- JS interface `STIeLMSTheme` (`ThemeBridge`); `WebViewClient`, `WebChromeClient`, `DownloadListener`.
 
-- Permissions: `INTERNET`, `ACCESS_NETWORK_STATE`, `POST_NOTIFICATIONS`, `POST_PROMOTED_NOTIFICATIONS` (API 36+, app-op backed: lets the ongoing crawl notification be promoted to a Live Update chip), `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, and `WRITE_EXTERNAL_STORAGE` capped at `maxSdkVersion 28`.
-- `android:allowBackup="false"` and `android:usesCleartextTraffic="false"` on the application.
-- `MainActivity`: `exported`, `launchMode="singleTop"`, `configChanges` for orientation/screen size/keyboard, `adjustResize`.
-- `CrawlService`: `exported="false"`, `foregroundServiceType="dataSync"` (the manifest carries a TODO about the dataSync time limit on newer Android).
+Navigation (`handleUrl`, via both `shouldOverrideUrlLoading` variants):
 
-## 3. Entry point and lifecycle
+- `INTERNAL_HOST_SUFFIXES` stay in WebView: `sti.edu`, `neolms.com`, `microsoftonline.com`, `microsoftonline-p.com`, `microsoft.com`, `live.com`, `office.com`, `msauth.net`, `msftauth.net`, `windows.net`. Other http(s) -> `openExternal`.
+- `intent:`: only `ACTION_VIEW` with http/https/mailto data, add `CATEGORY_BROWSABLE`, clear component/selector; else "Can't open link". `mailto`/`tel`/`sms` -> system. Unknown -> same dialog.
+- Auth popups (`onCreateWindow`, user gesture only): hardened 0x0 WebView, same UA/cookie policy, forwards only http(s) to main WebView (never `javascript:`/`file:`/`intent:`); destroyed once; leftovers in `onDestroy`.
 
-`MainActivity.onCreate` does, in order:
+Cookie flush: max every 30 s on page finish (`flushCookiesIfDue`) and always `onPause`.
 
-1. Reads `SharedPreferences("settings")` and applies `DebugLog.setEnabled(...)`.
-2. Creates the `WebView` inside a try/catch. A `RuntimeException` means the system WebView engine is missing or disabled: it shows the guidance view from `buildWebViewUnavailableView()` and returns before touching `CookieManager` (which also needs the WebView provider).
-3. Enables WebView debugging only for debug builds (`WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)`).
-4. Gets the process-wide `OfflineStore` and warms it on a `store-preload` thread (`store.count()`), so the first WebView request does not pay for the index parse. This deliberately happens after the WebView check: a broken engine never loads the zstd dictionary or spawns the preload thread.
-5. Builds the view tree in code: WebView, a horizontal progress bar, the offline view, the floating menu button and the side handle.
-6. Calls `configureWebView()` and loads `HOME_URL` (`https://elms.sti.edu/`) - or restores the WebView state from `savedInstanceState`, falling back to the home page when nothing is restorable.
+Interception (`shouldInterceptRequest`): GET http(s) only. If `cache_first` or offline -> `offlineStore.open(url)`; null -> network (offline fails -> error callback). `isOnline()` memoized 1 s (`NETWORK_CHECK_TTL_MS`, volatile). `open` returns `WebResourceResponse` with stored MIME, `UTF-8` for textual (`isTextualMime`: `text/*`, HTML, XML, JSON, JS, CSS, SVG); decodes while reading (no `Content-Encoding`). "Clear cache" clears WebView HTTP cache and store.
 
-The floating menu button is a 44 dp `TextView` showing "⋮". It is draggable, snaps to the nearest side edge on release, and its position is persisted as `menu_x`/`menu_y` (clamped to the current screen, since a saved position may predate a rotation). It fades to 0.35 alpha after 4 s idle. "Hide menu button" sets `menu_hidden` and shows an 8x64 dp handle at the right edge, which brings it back.
+`onPageFinished`:
 
-Lifecycle hooks:
+- Hide progress, flush cookies; on eLMS hosts (`sti.edu`, `neolms.com`) inject theme watcher + sync system bars.
+- `/log_in` or `/`: if `a[href="/log_in/form"]` present -> `CrawlService.stop()`.
+- `user_dashboard`: extract user id from `/user/(show|information|enrolled|completed)/<id>`; differs from `last_user_id` -> `demote-cache` thread `demoteAll(-1)` + Toast; save id. Then if `auto_crawl`, battery OK, no auto crawl yet this activity -> `startCrawl(false)`.
 
-- `onPause`: tells `CrawlService` the app is hidden (the crawler triples its delay), flushes cookies, lowers the renderer priority to `RENDERER_PRIORITY_BOUND` (API 26+), calls `webView.onPause()` and `pauseTimers()`.
-- `onResume`: the reverse (`setAppVisible(true)`, `resumeTimers()`, `RENDERER_PRIORITY_IMPORTANT`, `onResume()`).
-- `onTrimMemory(level)`: `webView.freeMemory()` at `TRIM_MEMORY_RUNNING_LOW` or above; `clearHistory()` at `TRIM_MEMORY_RUNNING_CRITICAL` (ignoring `TRIM_MEMORY_UI_HIDDEN`).
-- `onLowMemory`: `freeMemory()`.
-- `onBackPressed`: WebView history first, then the default behavior.
-- `onSaveInstanceState`: `webView.saveState(Bundle)`.
-- `onDestroy`: marks the JS bridge dead (`webViewDestroyed`), destroys leftover auth popups and the main WebView.
+Theme: `THEME_WATCHER_SCRIPT` (MutationObserver, 150 ms debounce, body bg luminance `0.299R+0.587G+0.114B`, threshold 0.5) calls `notifyThemeChanged()` on change; ignored unless current URL is eLMS. `syncChromeWithPage` adds dark scrollbar CSS; `applyChromeTheme` sets bar colors (`0xFF121212` dark / `0xFFFFFFFF` light) and icon flags (status 23+, nav 26+), skipping repeats. Also injected in `onPageCommitVisible` (23+).
 
-The activity is deliberately not recreated for rotation (`configChanges` in the manifest).
+Errors: main-frame `onReceivedError` (`isForMainFrame`; legacy callback compares main-frame URL on API < 23) -> `showOffline()` ("You're offline", Retry: reload current URL or home).
 
-`CrawlService` is a started, not bound, service: `onBind` returns null and `onStartCommand` returns `START_NOT_STICKY`. `onTrimMemory` forwards memory pressure to the crawler (ignoring `TRIM_MEMORY_UI_HIDDEN`, since running in the background is the service's normal mode). `onDestroy` stops the crawler.
+Downloads (`startDownload`): API 23-28 request `WRITE_EXTERNAL_STORAGE` (code 42) then retry; `enqueueDownload` uses `URLUtil.guessFileName`, adds Cookie + UA, `DownloadManager` to public Downloads, visible completion notification.
 
-## 4. Component map
+## 5. Crawling
 
-| Component | Runs on | Responsibility | Key collaborators |
-| --- | --- | --- | --- |
-| `MainActivity` | UI thread | WebView host, URL policy, menu, theme bridge, downloads, crawl triggers | `OfflineStore`, `CrawlService`, `SiteCrawler` (battery check) |
-| `OfflineStore` | Caller threads (WebView IO, crawl workers, UI background threads) | Index + payload files, compression, dedupe, eviction | zstd-jni, `DebugLog` |
-| `SiteCrawler` | `site-crawler` thread + a fixed worker pool | Fetch, store, link extraction, pause logic | `OfflineStore`, `CookieManager`, `HttpURLConnection` |
-| `CrawlService` | Service main thread | Foreground notification, holds the current `SiteCrawler` in a static volatile field | `SiteCrawler`, `OfflineStore` |
-| `DebugLog` | Any thread (synchronized append) | 300-line ring buffer + logcat tag `STIeLMS`; disabling clears it | "Debug log" menu dialog |
+Triggers: menu "Cache site" (`startCrawl(true)`); auto on dashboard (`isBatteryOk`: charging, >= 15% or unknown; once per activity); enabling Auto-crawl while idle.
 
-## 5. Data flow
+`startCrawl`: refuses if running, no internet (`hasInternet`) or login link present (`evaluateJavascript`). `requireWifi = !manual && wifi_only`. API 33+ requests `POST_NOTIFICATIONS`. Seed = current URL or `HOME_URL` through `allowedUrl` + canonicalizing `enqueue`; rejected -> home.
 
-### 5.1 Startup and login
+Service: `startForegroundService` (26+), catch `RuntimeException` (12+ background-start refusal) -> Toast. `onStartCommand`: stop action -> stop crawler, remove notification/self if idle; ignore second start; channel `crawl` (`IMPORTANCE_LOW`), `startForeground` "Starting...", build `SiteCrawler` (start URL, `requireWifi` default `wifi_only`, prefs, UA from `WebSettings.getDefaultUserAgent` minus `; wv`, listener). Late callbacks checked against static `crawler` (`self[0]`) so a stopped crawl can't tear down a new one.
 
-The WebView is configured in `configureWebView()`:
+Weak device (`isLowRamDevice()` or memory class <= 192 MB): 1 worker (else 2), 1500 ms delay (else 750), 4000/15000 pages/seen (else 20000/100000).
 
-- JavaScript, DOM storage and database storage on; wide viewport; overview mode; built-in zoom controls (hidden); multiple windows supported; media requires a user gesture.
-- `harden(WebSettings)` disables file access, content access, geolocation and form-data saving, and sets mixed content to `MIXED_CONTENT_NEVER_ALLOW`. The same method is applied to auth popups.
-- The user agent has `"; wv"` removed so the app looks like normal Chrome; Microsoft Entra ID refuses the stock embedded-WebView agent.
-- `CookieManager` accepts cookies and third-party cookies for the main WebView (and for popups).
-- `applyPrefs()` applies cache-first and data-saver settings (see 5.2).
-- A single JavaScript interface, `STIeLMSTheme` (`ThemeBridge`), is added for the theme watcher.
-- `WebViewClient`, `WebChromeClient` and a `DownloadListener` are installed.
+`run()`:
 
-Navigation policy (`handleUrl`): hosts matching `INTERNAL_HOST_SUFFIXES` stay in the WebView - `sti.edu`, `neolms.com`, `microsoftonline.com`, `microsoftonline-p.com`, `microsoft.com`, `live.com`, `office.com`, `msauth.net`, `msftauth.net`, `windows.net` - which is what keeps the Entra ID redirect chain inside the app. Every other `http`/`https` URL goes to the system browser via `openExternal`. `intent:` URLs are parsed but only an `ACTION_VIEW` intent whose data scheme is `http`, `https` or `mailto` is started, with `CATEGORY_BROWSABLE` added and component/selector cleared; anything else shows the "Can't open link" dialog. `mailto:`, `tel:` and `sms:` are handed to the system; unknown schemes show the same dialog (with "Copy link", plus "Open inside the app" for web URLs).
+- `PriorityBlockingQueue<Task>`: category priority then discovery seq. `categoryOf`: enrolled 0, messages 1, notifications 2, to-do 3, calendar 4, files 5, finished 6, other 7.
+- `seen`: synchronized `HashSet<Long>` of 64-bit FNV-1a canonical URL hashes; stop enqueue at `maxSeen`. `canonicalize` drops `excalibur-click`, `section_id`.
+- `allowedUrl` (seed + links): strip fragment; `https`; `elms.sti.edu`/`*.sti.edu`; reject `select_language`, `/account/configure`, `log_out`, `logout`, `sign_out`, `/delete`, `/auth/`.
+- Worker: cached URL -> read markup/CSS, learn completed ids, extract links (no network, no delay). Else check `isWifi`/`hasInternet` (unavailable: requeue, pause 5 s), report, fetch, store, extract (resolved against post-redirect URL), sleep delay (x3 in background).
 
-Microsoft sometimes opens the auth flow in a popup. `WebChromeClient.onCreateWindow` (only for real user gestures) creates a popup WebView, hardens it, gives it the same user agent and third-party cookie policy, and forwards only `http`/`https` navigations into the main WebView - never `javascript:`, `file:` or `intent:`. The popup is attached with 0x0 layout params (the transport requires attachment), destroyed exactly once by its own cleanup, and any leftovers are destroyed by `onDestroy`.
+`fetch()`:
 
-Session persistence: `CookieManager.flush()` runs at most every 30 s after a page finishes (`flushCookiesIfDue`) and always in `onPause`.
+- Manual redirects, max 5, never downgraded to http; cookies to STI hosts only; `Set-Cookie` written to `CookieManager` under the answering URL; `Accept-Encoding: gzip`; timeouts 15 s connect / 30 s read.
+- Redirect to `login.microsoftonline` or `/log_in` -> stop "Session expired - log in again".
+- 429/503: requeue, sleep 30 s. Other non-200: drop.
+- MIME from `Content-Type` (else extension); `shouldCache` applies config.
+- Markup/CSS in memory, cap `min(32 MB, maxMemory()/8)`; rest streamed via `OfflineStore.putStream`, cap 10 MB unless large files enabled.
 
-Session loss and account switches are detected in `onPageFinished`:
+Finished courses: `learnCompletedCourses` collects 5+ digit ids from `course|classes|lesson` links on `/user/completed/`; `isFinishedCourse` matches any such id in URL -> category 6.
 
-- On `/log_in` or the home path `/`, JavaScript checks for `a[href="/log_in/form"]`; if present, `CrawlService.stop()` is called (caching without a session is pointless).
-- On `user_dashboard`, JavaScript extracts a user id from `/user/(show|information|enrolled|completed)/<id>` in the page HTML. If it differs from `last_user_id`, a `demote-cache` thread calls `offlineStore.demoteAll(-1)` and a Toast warns that the old cached pages will be replaced; the new id is saved. Entries are demoted, not deleted.
+`keepClassOf`: enrolled 7, messages 6, notifications 5, to-do 4, calendar 3, files 2, other 1, finished 0; demoted -1.
 
-Downloads: the `DownloadListener` calls `startDownload`. On API 23-28 it first requests `WRITE_EXTERNAL_STORAGE` (request code 42) and retries after the result; `enqueueDownload` guesses the file name (`URLUtil.guessFileName`), adds the Cookie header and the WebView user agent, and enqueues a `DownloadManager` request into the public Downloads directory with a visible completion notification.
+Pauses: `onTrimMemory` -> `setMemoryPaused(level >= RUNNING_LOW)` (synchronized: no timestamp race); workers requeue, "Paused - low memory", poll 2 s, auto-clear after 60 s (Android sends no "memory ok"). No network: requeue, "Paused - waiting for Wi-Fi/connection", poll 5 s.
 
-### 5.2 Browsing
+End: loop polls 250 ms until `!running`, `cached >= maxPages`, stop reason, or empty queue with nothing in flight and no prune. Reasons "Finished"/"Page limit reached"/"Stopped"; callback on main thread; service posts final notification, stops.
 
-`WebViewClient.shouldInterceptRequest` is the offline hook:
+`pruneQueue` (after type toggle): `queue-prune` thread -> `CrawlService.pruneQueue()` -> drain, drop disabled types, refill (drain/refill because old `PriorityBlockingQueue` iterator `remove()` is a no-op); `pruning` flag prevents false end.
 
-- It only acts on `GET` requests with an `http`/`https` scheme.
-- When `cache_first` is on or `isOnline()` is false, it returns `offlineStore.open(url)`; a null result means "not intercepted" and the WebView proceeds with the network request (which fails offline and triggers the error callback).
-- `isOnline()` is memoized for 1 s (`NETWORK_CHECK_TTL_MS`) in volatile fields, because WebView IO threads call it for every resource.
-
-`applyPrefs()` sets the WebView `cacheMode` to `LOAD_CACHE_ELSE_NETWORK` in cache-first mode and `LOAD_DEFAULT` otherwise, and toggles image loading for data saver (`setLoadsImagesAutomatically` / `setBlockNetworkImage`). It runs at startup and when either toggle changes; toggling data saver also reloads the page.
-
-Link taps go through `handleUrl` (5.1) via both the modern and the deprecated `shouldOverrideUrlLoading`.
-
-`onPageFinished` is the per-page hook:
-
-- Hides the progress bar and flushes cookies if due.
-- On eLMS hosts (`sti.edu`, `neolms.com`), injects the theme watcher and syncs the system bars with the page background.
-- On `user_dashboard`, runs the account-switch check.
-- On `/log_in` or `/`, runs the logged-out check.
-- On `user_dashboard`, if `auto_crawl` is true, the battery is OK and no auto crawl has started yet in this activity, calls `startCrawl(false)`.
-
-The theme logic: `THEME_WATCHER_SCRIPT` is injected into every eLMS document. It installs a `MutationObserver` (debounced 150 ms), computes the body background luminance (`0.299 R + 0.587 G + 0.114 B`, threshold 0.5) and pings `STIeLMSTheme.notifyThemeChanged()` only when the result changes. The bridge ignores pings unless the current URL is an eLMS page, then runs `syncChromeWithPage`, which also injects dark scrollbar CSS. `applyChromeTheme` sets the status/navigation bar colors (`0xFF121212` dark, `0xFFFFFFFF` light) and the matching icon flags, with API-level fallbacks (status bar icons from API 23, navigation bar from API 26), and skips a repeated theme.
-
-`onPageCommitVisible` injects the watcher earlier on API 23+; `onPageFinished` stays as the fallback for older releases.
-
-Network errors: a main-frame error (`onReceivedError` with `isForMainFrame`, or the legacy callback compared against the main-frame URL on API < 23) calls `showOffline()`, which displays the offline view ("You're offline", Retry). Retry reloads when online, otherwise reloads the current URL (or the home page).
-
-### 5.3 Crawling
-
-Triggers:
-
-- Menu "Cache site" -> `startCrawl(true)` (manual).
-- Automatically after the dashboard loads when `auto_crawl` is true and `SiteCrawler.isBatteryOk` (charging, or level >= 15%, or level unknown), once per activity instance.
-- Turning "Auto-crawl" on in the menu also starts a crawl immediately when none is running.
-
-`startCrawl` guards: it refuses when a crawl is already running, when there is no internet (`SiteCrawler.hasInternet`), or when the current page still shows the login link (`a[href="/log_in/form"]`, checked with `evaluateJavascript`). `requireWifi` is `!manual && wifi_only` - a manual start ignores Wi-Fi-only as explicit consent. On API 33+ it requests `POST_NOTIFICATIONS`. The seed is the current WebView URL (or `HOME_URL`), enqueued through the same `allowedUrl` policy and canonicalizing `enqueue` as a discovered link; a rejected seed falls back to the home page.
-
-`CrawlService.start` uses `startForegroundService` on API 26+ and catches `RuntimeException` (Android 12+ refuses background starts), showing a Toast. `onStartCommand`:
-
-- Handles a stop action: stops the crawler and, if nothing is running, removes the foreground notification and stops itself.
-- Ignores a second start while running.
-- Creates the `crawl` notification channel (`IMPORTANCE_LOW`), posts "Starting..." via `startForeground`, then constructs `SiteCrawler` with the start URL extra (default home), `requireWifi` (extra, default `wifi_only`), the current prefs, user agent `WebSettings.getDefaultUserAgent(this).replace("; wv", "")`, and a listener.
-- Guards late callbacks by comparing against the static `crawler` field (`self[0]`) before updating the notification, so a stopped crawl cannot tear down a newly started one.
-
-`SiteCrawler` construction detects weak hardware (`ActivityManager.isLowRamDevice()` or memory class <= 192 MB). Weak devices get 1 worker instead of 2, a 1500 ms instead of 750 ms politeness delay, and 4000/15000 instead of 20000/100000 page/seen limits.
-
-`run()` implements a breadth-first crawl:
-
-- The queue is a `PriorityBlockingQueue<Task>`; `Task` orders by category priority, then discovery sequence.
-- Category priority (also the order of `categoryOf`): enrolled course 0, messages 1, notifications 2, to-do 3, calendar 4, files 5, finished course 6, other 7.
-- `seen` is a synchronized `HashSet<Long>` of 64-bit FNV-1a URL hashes; enqueueing stops at `maxSeen` and only adds unseen canonical URLs (`canonicalize` drops the `excalibur-click` and `section_id` query parameters).
-- URL policy (`allowedUrl`, applied to the seed and every link): strip the fragment, `https` only, host `elms.sti.edu` or `*.sti.edu`, reject redirect helpers (`select_language`, `/account/configure`) and destructive/auth paths (`log_out`, `logout`, `sign_out`, `/delete`, `/auth/`). A rejected seed falls back to the home page.
-- Workers (fixed thread pool) take tasks. If the URL is already stored, they read it back (markup/CSS only), learn completed-course ids and extract its links - no network and no politeness delay. Otherwise they check the network (`isWifi` when `requireWifi`, else `hasInternet`), requeue and pause 5 s if unavailable, report progress, fetch, store, extract links (resolved against the post-redirect URL), then sleep the politeness delay (tripled while the app is in the background).
-
-`fetch()` details:
-
-- Redirects are followed by hand, max 5 hops, and never downgraded to `http`. Cookies are attached only to STI hosts, and `Set-Cookie` headers are written back into `CookieManager` under the URL that answered. `Accept-Encoding: gzip` is requested and the body is gunzipped when needed. Timeouts: 15 s connect, 30 s read.
-- A redirect to `login.microsoftonline` or `/log_in` sets the stop reason "Session expired - log in again".
-- 429/503 requeues the URL and sleeps 30 s; other non-200 responses are dropped.
-- MIME type comes from `Content-Type` (extension guess when missing) and `shouldCache` applies the "What to cache" configuration.
-- Markup/CSS is buffered in memory with a cap of `min(32 MB, Runtime.maxMemory()/8)`. Everything else (images, PDFs, video, audio, files) is streamed to disk through `OfflineStore.putStream`, capped at 10 MB unless "Large files (over 10 MB)" is enabled.
-
-Finished courses: `learnCompletedCourses` parses `/user/completed/` pages and collects 5+ digit ids from `course|classes|lesson` links; `isFinishedCourse` checks whether any 5+ digit id in a URL is known, which moves it to category 6.
-
-Keep classes (`keepClassOf`), i.e. eviction priority: enrolled 7, messages 6, notifications 5, to-do 4, calendar 3, files 2, other 1, finished 0. Entries demoted after an account switch get -1.
-
-Pauses and backoff:
-
-- Memory pressure: `CrawlService.onTrimMemory` calls `setMemoryPaused(level >= TRIM_MEMORY_RUNNING_LOW)`. The setter is `synchronized`, so overlapping trim callbacks cannot race the pause timestamp. Workers requeue the task, report "Paused - low memory" and poll every 2 s; after 60 s the pause is cleared automatically in case Android never sends the matching "memory ok" level.
-- No network: requeue, report "Paused - waiting for Wi-Fi/connection", poll every 5 s.
-- Rate limit: requeue, sleep 30 s.
-
-End of crawl: the run loop polls every 250 ms until `running` is false, `cached >= maxPages`, a stop reason exists, or the queue is empty with nothing in flight and no prune in progress. The reason is "Finished", "Page limit reached" or "Stopped". The listener callback is posted to the main thread; the service then posts the final notification and stops itself.
-
-`pruneQueue` (after a "What to cache" toggle): `MainActivity` starts a `queue-prune` thread -> `CrawlService.pruneQueue()` -> `SiteCrawler.pruneQueue()`, which drains the queue, drops URLs whose type is now disabled and refills it. A `pruning` flag stops workers from mistaking the momentarily empty queue for the end of the crawl. The drain/refill is deliberate: on older Android, `PriorityBlockingQueue`'s iterator `remove()` does not actually remove items.
-
-The notification shows "N cached, M queued", an ETA derived from pages per millisecond since the crawl started, and a storage line (`used / limit MB`, plus an estimate). Updates are throttled to one per 1500 ms and skipped when the text is unchanged; there is a Stop action. On API 36+ the ongoing notification is also styled for an official Live Updates chip: `Notification.ProgressStyle` is built reflectively (the project compiles against SDK 35) with progress segments for cached and queued pages, `setStyledByProgress(true)`, `setRequestPromotedOngoing(true)` and a short critical text holding the comma-grouped cached count (or "Paused"). The style is skipped silently below 36 and the legacy progress bar (MB used out of the MB limit) stays whenever it cannot be applied; the final notification always uses the legacy bar.
-
-### 5.4 Serving from cache / offline fallback
-
-- `OfflineStore.open(url)` returns a `WebResourceResponse` with the stored MIME type and `UTF-8` for textual types (the same `isTextualMime` as the writer: `text/*`, HTML, XML, JSON, JavaScript, CSS, SVG), no encoding otherwise. Compressed payloads are decoded while reading, so no `Content-Encoding` header is needed.
-- Cache-first mode serves from the store even when online; when offline (per `isOnline`), the store is always tried first.
-- A miss while offline falls through to the network request, whose main-frame error shows the offline view with Retry.
-- Only `GET` `http`/`https` requests are intercepted: POSTs and other schemes always go to the WebView/network.
-- The WebView's own HTTP cache is a second, independent cache (its mode is toggled by cache-first), so "Clear cache" clears both (`webView.clearCache(true)` plus `offlineStore.clear()`).
+Notification: "N cached, M queued", ETA (pages/ms), "used / limit MB" + estimate; throttled 1500 ms, skip unchanged; Stop action. API 36+: reflective `Notification.ProgressStyle` (compile SDK 35), cached/queued segments, `setStyledByProgress(true)`, `setRequestPromotedOngoing(true)`, short critical text = comma-grouped count or "Paused"; skipped silently below 36/failure (legacy MB progress bar); final notification always legacy.
 
 ## 6. Offline store
 
-On-disk layout under `filesDir/offline-cache`:
+`filesDir/offline-cache`:
 
-- `index.tsv` - one line per URL: `url`, `file`, `mime`, `timeMillis`, `size` (plain, uncompressed byte count), `keepClass`, `encoding`, tab-separated. The last two columns are optional when reading: a line with at least 5 columns loads, keepClass defaults to 0 and encoding to 0, so old caches keep working. A trailing `\r` from a CRLF index is stripped.
-- Payload files named by the SHA-1 hex of the stored bytes (content-addressed). Identical responses share one file, and a file is deleted only when its last index entry is removed.
-- Temporary files: `<name>.<threadId>.tmp` (atomic payload writes), `stream.<threadId>.tmp` and `.zst.tmp` (streamed puts), `index.tsv.tmp` (compaction).
+- `index.tsv`: `url, file, mime, timeMillis, size (uncompressed), keepClass, encoding`. >= 5 columns loads (keepClass, encoding default 0); trailing `\r` stripped.
+- Payloads: SHA-1 hex of stored bytes; deleted with last referencing entry.
+- Temps: `<name>.<threadId>.tmp`, `stream.<threadId>.tmp`, `.zst.tmp`, `index.tsv.tmp` (compaction).
+- `ENC_RAW=0`, `ENC_GZIP=1` (gzip/zlib/raw deflate), `ENC_ZSTD=2`.
 
-`Entry` holds file, MIME, time, size (plain, uncompressed), keepClass and encoding: `ENC_RAW = 0`, `ENC_GZIP = 1` (legacy compressed: gzip, zlib or raw deflate), `ENC_ZSTD = 2`.
-
-Lifecycle:
-
-- `getInstance` is a synchronized per-process singleton (the Activity and the service share it).
-- The index is parsed lazily (`ensureLoaded`, double-checked on a volatile flag) on first use, or warmed by the activity's `store-preload` thread.
-- `load()` reads `index.tsv`, or `index.tsv.tmp` when the index is missing (an interrupted compaction), tolerates CRLF line endings, drops entries whose payload file vanished, and deletes payload files that no entry references. Disk accounting (the limit and `bytes()`) uses each payload file's actual length, not the index's plain size.
-- The limit comes from `cache_limit_mb` (default 500 MB, `DEFAULT_LIMIT_BYTES`); `setLimitMb` first parses the index if it is not loaded yet (evicting an empty index would silently postpone the limit), then applies the new limit and evicts if needed.
+Lifecycle: synchronized `getInstance` singleton (Activity + service); lazy `ensureLoaded` (double-checked volatile). `load()` reads `index.tsv`, else `index.tsv.tmp` (interrupted compaction), tolerates CRLF, drops entries with missing files, deletes unreferenced files. Limit and `bytes()` use actual file lengths. Limit `cache_limit_mb` (`DEFAULT_LIMIT_BYTES` 500 MB); `setLimitMb` loads index first (else eviction of empty index postpones limit), then evicts.
 
 Writes:
 
-- `put(url, mime, data, keepClass)` rejects payloads larger than the whole store. Textual MIME types are zstd-compressed outside the lock (raw bytes are kept when compression does not shrink), the kept bytes are SHA-1-hashed outside the lock, then under the lock the file is written atomically, the index entry is replaced, eviction runs, the index line is appended and the index is compacted if needed.
-- `putStream(url, mime, in, maxBytes, keepClass)` is the large-file path: the body is written to a temp file with a 64 KB buffer and a running SHA-1 while enforcing the cap; for text the temp file is compressed with the dictionary and the smaller representation is kept; the result is renamed to its content name (or an existing identical file is reused), then the same locked index update runs.
+- `put(url, mime, data, keepClass)`: reject > store limit; compress textual and SHA-1 outside lock; under lock: atomic write, replace entry, evict, append line, compact if needed.
+- `putStream(url, mime, in, maxBytes, keepClass)`: temp file, 64 KB buffer, running SHA-1, cap; text: compress temp, keep smaller; rename to hash (or reuse); same locked update.
 
-Eviction:
+Eviction: target `limit - min(limit/20, 32 MB)` (slack avoids per-put sort); order: expired (`TTL_MS` 30 days), keepClass asc, oldest; refcounted. `removeMatching(filter)`, `demoteAll(-1)` refcount + compact; `clear()` deletes all files.
 
-- The target after eviction is `limit - min(limit/20, 32 MB)`: a full store leaves slack, so the next full sort/rewrite happens after hundreds of pages instead of on every put.
-- Candidates are sorted by: expired first (older than `TTL_MS` = 30 days), then keepClass ascending, then oldest first. Files are reference-counted, so shared payloads survive until their last entry is evicted. TTL never deletes anything on a timer - only when space is needed.
-- `removeMatching(filter)` (per-category delete) and `demoteAll(-1)` (account switch) use the same reference counting and compact the index afterwards. `clear()` empties the index and deletes every file in the directory.
+Compression: textual -> zstd level 3 + dict, raw if not smaller; images/video/audio/PDF/ZIP raw. Pooled contexts (max 2 compress + 2 decompress; zstd-jni frees native memory only on `close()`, ThreadLocal would leak per worker). Code 1 decoded by header sniff (`GZIPInputStream`/`InflaterInputStream`); zstd `ZstdInputStreamNoFinalizer`; `read()` fast path for frames with content size (byte-array puts only).
 
-Compression:
+Threading: `ConcurrentHashMap` index; mutations/eviction under store monitor; `totalSize`, `maxTotalBytes`, `loaded` volatile; `visitEntries` snapshots under lock, visits outside, reports on-disk length.
 
-- Textual MIME types (`text/*`, HTML, XML, JSON, JavaScript, CSS, SVG) use zstd level 3 with the shared dictionary; if the result is not smaller, raw bytes are stored. Images, video, audio, PDF and ZIP are stored as-is.
-- Compressor and decompressor contexts are pooled (max 2 each) because zstd-jni frees native memory only on `close()`; the code comments explain that a ThreadLocal would leak one context per crawl worker.
-- Reads decode by encoding: code 1 through a header sniff (`GZIPInputStream` for gzip, `InflaterInputStream` for zlib-wrapped or raw deflate), zstd via `ZstdInputStreamNoFinalizer` with the dictionary, raw as-is. `read()` has a fast path for zstd frames that record their content size (byte-array puts do; streamed ones do not).
+## 7. Settings and menu
 
-Threading: `index` is a `ConcurrentHashMap`; mutations and eviction hold the store monitor; `totalSize`, `maxTotalBytes` and `loaded` are volatile; `visitEntries` snapshots under the lock, visits outside it, and reports each payload file's stored length on disk.
+`SharedPreferences("settings")`:
 
-## 7. Settings and menu surface
-
-Everything lives in `SharedPreferences("settings")`.
-
-| Key | Default | Effect |
-| --- | --- | --- |
-| `cache_first` | false | Serve intercepted GETs from the store; WebView cache mode `LOAD_CACHE_ELSE_NETWORK` |
-| `block_images` | false | Data saver: blocks images and reloads |
-| `auto_crawl` | false | Start a crawl after the dashboard loads |
-| `wifi_only` | true | Gates the automatic crawl and the service default |
-| `cache_limit_mb` | 500 | Offline store limit |
-| `cache_<type>` (16 keys) | all true except `cache_finished`, `cache_video` | What the crawler stores |
-| `debug_log` | false | Enables `DebugLog` |
-| `menu_hidden`, `menu_x`, `menu_y` | false, near bottom-right | Floating menu button state |
-| `last_user_id` | "" | Account-switch detection on the dashboard |
-
-Menu entries (`onCreateOptionsMenu`), with ids: Refresh (1), Cache site (7), Stop caching (8, visible only while running), Cache-first mode (3, checkable), Data saver (4), Auto-crawl (10), Wi-Fi Cache only (14), What to cache submenu (12) with 16 checkable items (20-35), Cache limit (16), Clear cache (5), Hide menu button (11), Debug log (15). `showOptionsMenu` shows them in a `PopupMenu` anchored to the floating button (its `Menu` is filled through `onCreateOptionsMenu`/`onPrepareOptionsMenu` and clicks go to `onOptionsItemSelected`); the framework options panel is not used because it is not recreated after the first dismissal on this action-bar-less activity.
-
-- "What to cache" items show the stored size per category (e.g. `Video (312.4 MB)`). The popup opens immediately; the per-category scan runs on a `cache-usage` thread and updates the titles when it finishes. Sizes render as `KB`/`MB`, and a zero size formats as `0 KB`.
-- Unchecking an item prunes the crawl queue and, if that category has stored bytes, offers to delete them now.
-- "Cache limit" opens a SeekBar dialog: 100 MB to 8 GB in 100 MB steps (`max = 79`, value `100 + progress * 100`).
-- "Clear cache" clears the WebView cache and the offline store.
-- "Debug log" shows the ring buffer plus store/crawler/settings state, a "Debug logging" checkbox (unchecking it persists `debug_log` and clears the buffer), Share, and Save to `getExternalFilesDir(null)/debug-log.txt`.
-
-## 8. Concurrency, limits and performance
-
-Threads:
-
-- UI thread: Activity, menu, dialogs; background results come back with `runOnUiThread`.
-- WebView IO threads: `shouldInterceptRequest` -> `OfflineStore.open`.
-- Activity helper threads: `store-preload`, `clear-cache`, `demote-cache`, `queue-prune`, `cache-delete`, `cache-limit`, `debug-log`, `save-debug-log`.
-- Crawl: one `site-crawler` thread plus a fixed pool of 2 (1 on weak hardware) workers; `CrawlService` runs on the service main thread.
-
-Numbers worth remembering (all from code):
-
-| Area | Value |
+| Key | Default |
 | --- | --- |
-| Politeness delay | 750 ms (1500 weak, x3 background) per worker |
-| Page / seen limits | 20000 / 100000 (4000 / 15000 weak) |
-| Run-loop poll / queue poll | 250 ms / 500 ms |
-| Network pause / memory pause | 5 s / 2 s, memory pause capped at 60 s |
-| Rate-limit backoff | 30 s |
-| Fetch timeouts | 15 s connect, 30 s read |
-| Redirects | max 5 |
-| Large file cap / markup cap | 10 MB / 32 MB or heap/8 |
-| Store TTL / default limit | 30 days / 500 MB (eviction slack 5% or 32 MB) |
-| Network check TTL / cookie flush | 1 s / 30 s |
-| Notification throttle / menu fade | 1500 ms / 4 s |
-| zstd contexts | 2 compress + 2 decompress, pooled |
+| `cache_first` | false |
+| `block_images` | false |
+| `auto_crawl` | false |
+| `wifi_only` | true (gates auto crawl + service default) |
+| `cache_limit_mb` | 500 |
+| `cache_<type>` (16) | true except `cache_finished`, `cache_video` |
+| `debug_log` | false |
+| `menu_hidden`, `menu_x`, `menu_y` | false, near bottom-right |
+| `last_user_id` | "" |
 
-Memory handling: markup/CSS is the only payload buffered in the heap (bounded); everything else streams to disk. `onTrimMemory` frees WebView memory and pauses the crawl, and WebView timers pause while the activity is in the background.
+Menu ids: Refresh 1, Cache site 7, Stop caching 8 (visible while running), Cache-first 3 (checkable), Data saver 4, Auto-crawl 10, Wi-Fi Cache only 14, What to cache submenu 12 (items 20-35), Cache limit 16, Clear cache 5, Hide menu button 11, Debug log 15. `showOptionsMenu` uses a `PopupMenu` on the button (filled via `onCreateOptionsMenu`/`onPrepareOptionsMenu`, clicks -> `onOptionsItemSelected`); framework options panel isn't recreated after first dismissal on this action-bar-less activity.
 
-Main-thread cost to watch: none of the per-category scans run on the UI thread anymore - the menu scan is on `cache-usage`, the uncheck scan on `cache-size` and the delete on `cache-delete`; the UI thread only applies titles and shows dialogs. `visitEntries` still iterates every entry and runs `URI.create` per entry on those worker threads (the snapshot itself is taken under the store lock), which is fine for thousands of entries and can take a moment for very large indexes.
+- Per-type sizes: popup opens immediately; `cache-usage` thread updates titles (KB/MB; zero = `0 KB`).
+- Cache limit: SeekBar 100 MB-8 GB, 100 MB steps (`max=79`, `100 + progress*100`).
+- Debug log dialog: buffer + store/crawler/settings state, "Debug logging" checkbox (uncheck persists and clears), Share, Save to `getExternalFilesDir(null)/debug-log.txt`.
 
-## 9. Build, test and CI
+## 8. Concurrency and performance
 
-- Build/install commands are in `android/PLATFORM_GUIDE.md` (`.\gradlew assembleDebug` / `assembleRelease` from `android/`, JDK 17+ and an Android SDK configured in the git-ignored `local.properties`). The Gradle 9.9.4 wrapper (`gradlew`) is checked in.
-- Release builds enable R8 minification and resource shrinking, and are intentionally signed with the debug key (personal-use APK). `proguard-rules.pro` keeps `ph.sti.elmscache.**` and `com.github.luben.zstd.**`.
-- There are no app unit or instrumentation tests. `android/tools/storecheck` holds the desktop-JVM checks: `run.ps1` compiles the real `OfflineStore.java` plus `OfflineStoreCheck.java` against small Android stubs with `javac`, then runs it on the desktop JVM with the repo dictionary (`-Delms.assets.dir=<repo>/assets`) and the full zstd-jni jar (staged by `gradlew :app:copyStoreCheckRuntime` into `app/build/storecheck-libs` when missing). It checks zstd round trips and reload, legacy code-1 entries (gzip, zlib and raw deflate), content dedupe, raw binary storage, old 6-column index lines, CRLF index lines, a cache limit applied before the first read, streamed text/binary payloads and oversized-stream rejection, shared-file eviction and removal, and concurrent writers plus a reader. The same script then compiles the real `DebugLog.java` against the tiny `android.util.Log` stub and runs `DebugLogCheck`: disabling clears the buffer, writes stay out while disabled, re-enabling starts empty, and 305 writes keep only the newest 300 lines. It needs PowerShell and a JDK and is not part of the Gradle build.
-- CI: `.github/workflows/build-release.yml` runs an Android job on `ubuntu-latest` with Temurin JDK 21 and the Gradle action, executes `./gradlew assembleDebug assembleRelease` in `android/`, uploads `android/app/build/outputs/apk/**/*.apk`, and the release job publishes them as `STIeLMS-<tag>-android-universal.apk` / `-android-universal-debug.apk`. The APK is universal because the zstd-jni AAR bundles `armeabi-v7a`, `arm64-v8a`, `x86` and `x86_64` native libraries (there is no RISC-V build); the job verifies those four ABIs and runs the storecheck with PowerShell 7.
-- Manual testing uses the account in the repo-root `.env` (git-ignored); credentials are never compiled into the app.
+Threads: UI (`runOnUiThread` for results); WebView IO (`shouldInterceptRequest`); `store-preload`, `clear-cache`, `demote-cache`, `queue-prune`, `cache-size` (uncheck scan), `cache-usage`, `cache-delete`, `cache-limit`, `debug-log`, `save-debug-log`; `site-crawler` + 2 (weak 1) workers. Run-loop poll 250 ms, queue poll 500 ms. Only markup/CSS buffered in heap. Per-category scans are off UI thread; `visitEntries` runs `URI.create` per entry (slow only for very large indexes).
 
-## 10. Common maintenance tasks
+## 9. Test and CI
 
-1. Add or rename a "What to cache" category - touch all of these: `SiteCrawler.CACHE_DEFAULTS` (default), the `Config` field, `fromPrefs`, `shouldCache` (MIME/category mapping), `categoryOf` if it is a URL category, `keepClassOf` (eviction priority); in `MainActivity`: the `addCacheItem` call in `onCreateOptionsMenu`, `CACHE_IDS`, `cacheKey(int)` and `cacheKeyFor(url, mime)` (size display and per-category delete).
-2. Tune crawler behavior - constants at the top of `SiteCrawler`: `DELAY_NORMAL_MS`, `DELAY_WEAK_MS`, `MAX_PAGES_*`, `MAX_SEEN_*`, `PAUSE_POLL_MS`, `MEMORY_PAUSE_TIMEOUT_MS`, `MIN_BATTERY`, `LARGE_FILE_BYTES`, `MARKUP_MAX_BYTES`, `MAX_REDIRECTS`; worker count is in `run()`.
-3. Change the default cache limit or slider range - `OfflineStore.DEFAULT_LIMIT_BYTES`, the `cache_limit_mb` default reads (the `OfflineStore` constructor and the `MainActivity` debug dialog) and `showCacheLimitDialog()` (the SeekBar max and the `100 + progress * 100` formula must match).
-4. Change what stays inside the app - `MainActivity.INTERNAL_HOST_SUFFIXES` (navigation), `MainActivity.ELMS_HOST_SUFFIXES` (theme/JS bridge), `SiteCrawler.allowedUrl` (crawl scope) and `SiteCrawler.isStiHost` (cookie scope).
-5. Upgrade zstd-jni - bump the single `zstdJniVersion` val in `app/build.gradle.kts`; it feeds both the app's `implementation(...@aar)` and the store check's `storeCheckRuntime(...)`. The comment there records the compileSdk 35 compatibility constraint.
-6. Update the compression dictionary - replace `assets/elms-dict.zstd` at the repo root (it is staged automatically). Because the index does not record which dictionary compressed an entry, old zstd entries become undecodable (see section 11); clearing the cache after the swap avoids that.
-7. Change the index format - extend `indexLine`/`load` with optional trailing columns like `keepClass` and `encoding` (old caches must keep loading) and add a case to `OfflineStoreCheck`.
-8. Debug a device issue - enable "Debug log", read logcat tag `STIeLMS`, or Save the log to `debug-log.txt`; redact URLs/titles before sharing.
-9. Bump the version - `versionCode`/`versionName` in `android/app/build.gradle.kts`.
+- R8 minify + resource shrink on release; debug-key signed intentionally.
+- No unit/instrumentation tests. `tools/storecheck/run.ps1` (PowerShell + JDK, not in Gradle): `javac` real `OfflineStore.java` + `OfflineStoreCheck.java` + Android stubs, run with `-Delms.assets.dir=<repo>/assets` and full zstd-jni jar (`gradlew :app:copyStoreCheckRuntime` if missing). Covers zstd round trips/reload, code-1 (gzip, zlib, raw deflate), dedupe, raw binary, 6-column and CRLF lines, limit before first read, streamed + oversized rejection, shared-file eviction/removal, concurrent writers + reader. Then `DebugLogCheck` on real `DebugLog.java` + `android.util.Log` stub: disable clears, no writes while disabled, re-enable empty, 305 writes keep 300.
+- CI (ubuntu, Temurin 21): `./gradlew assembleDebug assembleRelease`, uploads `app/build/outputs/apk/**/*.apk`; released as `STIeLMS-<tag>-android-universal.apk` / `-android-universal-debug.apk`; verifies ABIs `armeabi-v7a`, `arm64-v8a`, `x86`, `x86_64` (zstd-jni has no RISC-V), runs storecheck (pwsh 7).
+- Manual testing: root `.env` account.
+
+## 10. Maintenance tasks
+
+1. Add/rename cache type: `SiteCrawler.CACHE_DEFAULTS`, `Config` field, `fromPrefs`, `shouldCache`, `categoryOf` (if URL category), `keepClassOf`; `MainActivity`: `addCacheItem` in `onCreateOptionsMenu`, `CACHE_IDS`, `cacheKey(int)`, `cacheKeyFor(url, mime)`.
+2. Tune crawler (`SiteCrawler` constants): `DELAY_NORMAL_MS`, `DELAY_WEAK_MS`, `MAX_PAGES_*`, `MAX_SEEN_*`, `PAUSE_POLL_MS`, `MEMORY_PAUSE_TIMEOUT_MS`, `MIN_BATTERY`, `LARGE_FILE_BYTES`, `MARKUP_MAX_BYTES`, `MAX_REDIRECTS`; workers in `run()`.
+3. Default limit/slider: `OfflineStore.DEFAULT_LIMIT_BYTES`, `cache_limit_mb` default reads (`OfflineStore` ctor, `MainActivity` debug dialog), `showCacheLimitDialog()` (max must match formula).
+4. In-app scope: `MainActivity.INTERNAL_HOST_SUFFIXES` (navigation), `ELMS_HOST_SUFFIXES` (theme/JS), `SiteCrawler.allowedUrl` (crawl), `isStiHost` (cookies).
+5. zstd-jni: bump `zstdJniVersion` in `app/build.gradle.kts` (app + storecheck); comment there records compileSdk 35 constraint.
+6. Dictionary: replace `assets/elms-dict.zstd` (auto-staged); clear cache (section 11).
+7. Index format: optional trailing columns in `indexLine`/`load`; add `OfflineStoreCheck` case.
+8. Debug device: enable Debug log, logcat `STIeLMS`, or save file; redact before sharing.
+9. Version: `versionCode`/`versionName` in `app/build.gradle.kts`.
 
 ## 11. Gotchas and known limitations
 
-- The release APK is signed with the debug key (intentional for personal use); it is not a Play-store-ready build.
-- Two caches coexist: the WebView HTTP cache and `OfflineStore`. Cache-first affects both (WebView cache mode plus request interception), and "Clear cache" clears both.
-- Only `GET` `http`/`https` requests are served from the store; POSTs always hit the network.
-- The limit is enforced on stored (post-compression) payload bytes; the index's size column records the plain size.
-- TTL is an eviction preference, not a cleanup job: nothing is deleted just because it is 30 days old.
-- A manual "Cache site" start ignores "Wi-Fi Cache only"; only the automatic crawl is gated.
-- The Wi-Fi check is transport-based: a phone hotspot counts as Wi-Fi, and metered Wi-Fi is not distinguished.
-- Replacing the zstd dictionary breaks decoding of previously stored zstd payloads (the format stores no dictionary id). They stay in the index until evicted or cleared and are served as misses.
-- The "Finished course" and "Large files" rows in "What to cache" never show a size, and their delete dialog never appears: `MainActivity.cacheKeyFor` has no branch returning `cache_finished` or `cache_large_files`, so those entries are counted under other categories (finished-course pages under Enrolled course).
-- `MainActivity` is the largest class in the module (about 1,600 lines) and builds all UI in code; there is no layout XML to edit, so search inside `onCreate`/`configureWebView` for view code.
-- API 21 discipline: no `java.nio.file`, `Collections.sort` instead of `List#sort`, plain `Map` get/put instead of `Map#merge`. Keep that style in new code (the code comments call this out).
-- `MainActivity.isOnline()` uses the deprecated `NetworkInfo.isConnected()`, while the crawler uses `NET_CAPABILITY_INTERNET` on API 23+: a captive portal can look online to the WebView fallback logic.
-- `CrawlService` builds its own user agent (`WebSettings.getDefaultUserAgent`) instead of reusing the activity's; both strip `; wv`, but they are independent code paths.
-- `DebugLog` keeps only 300 lines, is off by default, logs URLs and titles verbatim, and is cleared when logging is turned off - treat saved logs as sensitive.
-- `allowBackup="false"` means the offline cache and preferences are not part of Android Auto Backup.
-- TODOs left in the code: dataSync foreground service time limit (F-37), no wake lock so a crawl can stall in deep sleep (F-38), page limit counts stored pages only (F-39), UTF-8 assumed for extracted markup instead of the Content-Type charset (F-26), `HttpURLConnection` hides some raw headers (F-15), GET side effects only guarded by a deny-list (F-17), FNV-1a seen-set collisions (F-33), completed-course regex heuristic (F-42).
+- Debug-key release APK: not Play-ready.
+- Two caches (WebView HTTP + `OfflineStore`); cache-first and Clear cache affect both.
+- Store serves GET http(s) only. Limit is on stored (compressed) bytes; index size is uncompressed. TTL never deletes on a timer.
+- Manual crawl ignores Wi-Fi-only; Wi-Fi check is transport-based (hotspot = Wi-Fi, metered ignored).
+- New dictionary breaks old zstd entries (no dict id stored): served as misses until evicted/cleared.
+- "Finished course" and "Large files" show no size and no delete dialog: `cacheKeyFor` never returns `cache_finished`/`cache_large_files` (finished pages count under Enrolled course).
+- `MainActivity` ~1,600 lines; view code in `onCreate`/`configureWebView`.
+- API 21 rules: no `java.nio.file`; `Collections.sort` not `List#sort`; get/put not `Map#merge`.
+- `isOnline()` uses deprecated `NetworkInfo.isConnected()`, crawler uses `NET_CAPABILITY_INTERNET` (23+): captive portal can look online.
+- `CrawlService` builds its own UA (separate code path from Activity's).
+- Debug log: 300 lines, off by default, URLs/titles verbatim (sensitive), cleared on disable.
+- TODOs: F-37 dataSync time limit; F-38 no wake lock (deep-sleep stall); F-39 page limit counts stored only; F-26 UTF-8 assumed, ignores Content-Type charset; F-15 `HttpURLConnection` hides raw headers; F-17 GET side effects only deny-listed; F-33 FNV-1a collisions; F-42 completed-course regex heuristic.
