@@ -504,25 +504,29 @@ jobs:
           # Every link is generated from the same naming convention as the
           # collected assets, keeping the matrix in sync with the release files.
           asset() {
+            if [ "$#" -ne 2 ]; then
+              echo "asset() expects exactly LABEL and FILENAME" >&2
+              return 2
+            fi
             printf '[%s](https://github.com/%s/releases/download/%s/STIeLMS-%s-%s)' \
               "$1" "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$RELEASE_TAG" "$2"
           }
           APK=$(asset Universal android-universal.apk)
-          WIN_X64="$(asset Setup EXE windows-x64-setup.exe) $(asset MSI windows-x64.msi) $(asset ZIP windows-x64.zip)"
-          WIN_ARM64="$(asset Setup EXE windows-arm64-setup.exe) $(asset MSI windows-arm64.msi) $(asset ZIP windows-arm64.zip)"
-          WIN_X86="$(asset Setup EXE windows-x86-setup.exe) $(asset MSI windows-x86.msi) $(asset ZIP windows-x86.zip)"
+          WIN_X64="$(asset "Setup EXE" windows-x64-setup.exe) $(asset MSI windows-x64.msi) $(asset ZIP windows-x64.zip)"
+          WIN_ARM64="$(asset "Setup EXE" windows-arm64-setup.exe) $(asset MSI windows-arm64.msi) $(asset ZIP windows-arm64.zip)"
+          WIN_X86="$(asset "Setup EXE" windows-x86-setup.exe) $(asset MSI windows-x86.msi) $(asset ZIP windows-x86.zip)"
           LIN_X64="$(asset DEB linux-amd64.deb) $(asset Binary linux-x86_64)"
           LIN_ARM64="$(asset DEB linux-arm64.deb) $(asset Binary linux-arm64)"
           FLAT_X64=$(asset Flatpak x86_64.flatpak)
           FLAT_ARM64=$(asset Flatpak aarch64.flatpak)
           IOS_SIM=$(asset Simulator ios-simulator.zip)
-          IOS_IPA=$(asset Unsigned IPA ios-unsigned.ipa)
+          IOS_IPA=$(asset "Unsigned IPA" ios-unsigned.ipa)
           MAC_DMG=$(asset Universal macos.dmg)
           CHECKSUMS="[SHA256SUMS](https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/SHA256SUMS)"
           cat >> release-notes.md <<EOF
           | Architecture | Windows | Ubuntu | Flatpak | Android | iOS | macOS |
           | --- | --- | --- | --- | --- | --- | --- |
-          | x86-64 (64-bit) | $WIN_X64 | $LIN_X64 | $FLAT_X64 | $APK $(asset Debug APK android-universal-debug.apk) | $IOS_SIM | $MAC_DMG |
+          | x86-64 (64-bit) | $WIN_X64 | $LIN_X64 | $FLAT_X64 | $APK $(asset "Debug APK" android-universal-debug.apk) | $IOS_SIM | $MAC_DMG |
           | ARM64 | $WIN_ARM64 | $LIN_ARM64 | $FLAT_ARM64 | $APK | $IOS_IPA $IOS_SIM | $MAC_DMG |
           | ARMv7 (32-bit) | - | - | - | $APK | - | - |
           | x86 (32-bit) | $WIN_X86 | - | - | $APK | - | - |
