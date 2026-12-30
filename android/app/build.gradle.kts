@@ -52,10 +52,6 @@ val copyStoreCheckRuntime by tasks.registering(Copy::class) {
 }
 
 android {
-    buildFeatures {
-        buildConfig = true
-    }
-
     namespace = "ph.sti.elmscache"
     compileSdk = 35
 
