@@ -32,7 +32,7 @@ Primary target. Single-Activity Java app (`ph.sti.elmscache`), `WebView` on `htt
 6. `configureWebView()`; restore `savedInstanceState` else load `HOME_URL`.
 
 - Button: 44 dp `TextView` "⋮", edge-snap, position `menu_x`/`menu_y` (clamped to screen), fade to 0.35 after 4 s idle; hidden (`menu_hidden`) -> 8x64 dp right-edge handle.
-- `onPause`: `CrawlService` hidden (delay x3), flush cookies, `RENDERER_PRIORITY_BOUND` (26+), `webView.onPause()`, `pauseTimers()`. `onResume` reverses.
+- `onPause`: `CrawlService` hidden (delay x3), flush cookies, `RENDERER_PRIORITY_BOUND` (26+), `webView.onPause()`, `pauseTimers()`. `onResume` reverses (`RENDERER_PRIORITY_IMPORTANT`).
 - `onTrimMemory`: `freeMemory()` at >= `RUNNING_LOW`; `clearHistory()` at >= `RUNNING_CRITICAL` (ignore `UI_HIDDEN`). `onLowMemory`: `freeMemory()`.
 - Back: WebView history first. `saveState` on save. `onDestroy`: set `webViewDestroyed`, destroy popups and WebView. No recreation on rotation.
 - `CrawlService`: started, `onBind` null, `START_NOT_STICKY`; `onTrimMemory` forwards to crawler (ignore `UI_HIDDEN`); `onDestroy` stops crawler.

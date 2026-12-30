@@ -12,7 +12,7 @@
 | `MainForm.cs` | window, WebView2, menus/tray, interception, theme, dialogs, crawl orchestration |
 | `SiteCrawler.cs` | queue, workers, fetch, links, categories, keep classes; `Config` (16 bools, `FromSettings`, `DefaultFor`) |
 | `OfflineStore.cs` | index, payloads, compression, dedupe, eviction, compaction; `OfflineEntry{File,Mime,Time,Size,StoredSize,KeepClass,Encoding}` |
-| `AppSettings.cs` | `settings.conf` store |
+| `AppSettings.cs` | `settings.conf` store (`Init`, `GetBool`/`SetBool`, `GetInt`, `GetString`) |
 | `DebugLog.cs` | 300-line ring buffer (`D`/`W`/`E`/`Dump`/`Enabled`); no-op when off; disabling clears under lock |
 | `app.manifest`, `app.ico` | Win 10/11 support, icon |
 | `tests/StoreCheck/` | console store checks |
@@ -131,7 +131,7 @@ Perf: index parsed once on startup worker; `SortedSet` queue; hash dedupe; 80 KB
 7. WebView debug: `STIELMS_DEBUG_PORT` -> `--remote-debugging-port`; DevTools Debug builds only.
 8. Release: `build-msi.ps1 -Version x.y.z [-Arch]`; exe assembly version stays csproj `1.0.0`.
 
-## 10. Gotchas
+## 10. Gotchas and known limitations
 
 - Open audit items: PLATFORM_GUIDE.md.
 - `Local\` mutex: two logon sessions of one user can share `%LOCALAPPDATA%` cache.

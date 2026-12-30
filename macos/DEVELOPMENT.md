@@ -13,6 +13,7 @@ Platform-specific: `STIeLMSCacheApp`, `ContentView`, `WebView`, `DebugLogView`, 
 - App: same `init()` steps; `WindowGroup("STI eLMS")`, frame min 480x640, ideal 1024x768; no `NSApplicationDelegate`/termination handler (previews cleaned next launch).
 - `WebController`: `preferredContentMode = .desktop`, magnification, swipe back/forward; publishes `currentURL`, `isOffline`, `canGoBack`, `canGoForward` (refresh on commit/finish/failure), `accountNotice` ("New account - old cached pages will be replaced"), `downloadStatus`.
 - `WebView`: `NSViewRepresentable`, empty `updateNSView`.
+- Account check `checkAccount`; crawler cookies written back via `WebController.storeCookies`.
 - External: `NSWorkspace`; `NSAlert` Copy Link / Open in App. Only loaded pages are recorded as retry target.
 - Downloads: user Downloads folder, `name (1).ext`.
 - Theme: `NSAppearance` `darkAqua`/`aqua`; same luminance logic.
@@ -33,7 +34,7 @@ No test target. Job `macos` (`macos-26-intel`): XcodeGen; `xcodebuild -project S
 
 Shared tasks: iOS guide section 8. Version: `project.yml` (`Info.plist` reads build settings). Icon: replace PNGs by hand. macOS-only capabilities go in `WebView`/`ContentView`. Cache limit range: `CacheLimitView`, `OfflineStore.limitBytes`, `Settings.cacheLimitMb`.
 
-## Gotchas
+## Gotchas and known limitations
 
 - "Wi-Fi Cache only" needs `.wifi`/`.wiredEthernet`: hotspot/USB tether pauses.
 - No App Sandbox entitlement: add before Mac App Store.
