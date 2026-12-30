@@ -489,7 +489,7 @@ jobs:
           # STI eLMS $RELEASE_TAG
 
           **Version:** $VERSION
-          **Build commit:** `$GITHUB_SHA`
+          **Build commit:** \`$GITHUB_SHA\`
 
           ## What's changed
 
@@ -529,21 +529,21 @@ jobs:
 
           ## Verifying downloads
 
-          Download the checksum file and run `sha256sum -c SHA256SUMS` from the same directory as the release assets.
+          Download the checksum file and run \`sha256sum -c SHA256SUMS\` from the same directory as the release assets.
 
           $CHECKSUMS
 
           ## Platform notes
 
-          - **Android:** Android 5.0+. Universal APK includes `armeabi-v7a`, `arm64-v8a`, `x86`, and `x86_64`. RISC-V is not supported by the bundled zstd-jni native library. Allow installation from this source.
+          - **Android:** Android 5.0+. Universal APK includes \`armeabi-v7a\`, \`arm64-v8a\`, \`x86\`, and \`x86_64\`. RISC-V is not supported by the bundled zstd-jni native library. Allow installation from this source.
           - **Windows:** Windows 10/11. Separate x64, x86, and ARM64 setup EXE, MSI, and ZIP builds. The MSI installs to Program Files with a Start-menu shortcut. WebView2 is required.
           - **Linux:** x86-64 and ARM64 DEB packages and raw binaries. Requires GTK3, WebKitGTK 4.1, libsoup 3, and zstd.
-          - **Flatpak:** x86-64 and ARM64 bundles. Install with `flatpak install ./STIeLMS-$RELEASE_TAG-<arch>.flatpak`.
+          - **Flatpak:** x86-64 and ARM64 bundles. Install with \`flatpak install ./STIeLMS-$RELEASE_TAG-<arch>.flatpak\`.
           - **iOS:** Unsigned ARM64 IPA for sideloading with AltStore/Sideloadly. Universal simulator ZIP requires Xcode.
           - **macOS:** Unsigned universal DMG for Apple Silicon and Intel. On first launch, Control-click the app and choose Open.
 
           ---
-          Built from `$GITHUB_SHA` on `$GITHUB_REF_NAME`.
+          Built from \`$GITHUB_SHA\` on \`$GITHUB_REF_NAME\`.
           EOF
       - name: Publish release
         env:
