@@ -41,7 +41,7 @@ static gint compare_versions(const gchar *left, const gchar *right) {
 
 /* The response fields used here contain ordinary JSON strings. */
 static gchar *json_string(const gchar *body, const gchar *key) {
-    gchar *pattern = g_strdup_printf("\\"%s\\"[[:space:]]*:[[:space:]]*\\"([^\\"\\\\]*(?:\\\\.[^\\"\\\\]*)*)\\"",
+    gchar *pattern = g_strdup_printf("\"%s\"[[:space:]]*:[[:space:]]*\"([^\"\\\\]*(?:\\\\.[^\"\\\\]*)*)\"",
                                      key);
     GRegex *regex = g_regex_new(pattern, G_REGEX_OPTIMIZE, 0, NULL);
     g_free(pattern);
