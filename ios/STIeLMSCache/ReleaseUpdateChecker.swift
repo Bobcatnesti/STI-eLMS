@@ -25,8 +25,11 @@ final class ReleaseUpdateChecker: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    func check() {
-        guard let url = URL(string: "https://api.github.com/repos/\(repository)/releases/latest") else { return }
+    func check(completion: ((Bool) -> Void)? = nil) {
+        guard let url = URL(string: "https://api.github.com/repos/\(repository)/releases/latest") else {
+            completion?(false)
+            return
+        }
         var request = URLRequest(url: url)
         request.timeoutInterval = 12
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
@@ -36,17 +39,30 @@ final class ReleaseUpdateChecker: NSObject, UNUserNotificationCenterDelegate {
             guard error == nil, let http = response as? HTTPURLResponse,
                   http.statusCode == 200, let data,
                   let release = try? JSONDecoder().decode(GitHubRelease.self, from: data),
-                  !release.tag_name.isEmpty else { return }
+                  !release.tag_name.isEmpty else {
+                completion?(false)
+                return
+            }
             let current = Bundle.main.infoDictionary?["STIElMSReleaseTag"] as? String
                 ?? Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
                 ?? "0.0.0"
-            guard Self.compare(release.tag_name, current) > 0 else { return }
+            guard Self.compare(release.tag_name, current) > 0 else {
+                completion?(true)
+                return
+            }
 
             let key = "STIeLMS.lastNotifiedRelease"
-            guard UserDefaults.standard.string(forKey: key) != release.tag_name else { return }
+            guard UserDefaults.standard.string(forKey: key) != release.tag_name else {
+                completion?(true)
+                return
+            }
             UNUserNotificationCenter.current().getNotificationSettings { settings in
                 guard settings.authorizationStatus == .authorized
-                        || settings.authorizationStatus == .provisional else { return }
+                        || settings.authorizationStatus == .provisional else {
+                    // Network check succeeded; notification delivery is simply disabled.
+                    completion?(true)
+                    return
+                }
                 let content = UNMutableNotificationContent()
                 content.title = "STI eLMS update available"
                 content.body = "\(release.name ?? release.tag_name) is now available. Tap to read the release notes and download the right build."
@@ -60,6 +76,7 @@ final class ReleaseUpdateChecker: NSObject, UNUserNotificationCenterDelegate {
                     if error == nil {
                         UserDefaults.standard.set(release.tag_name, forKey: key)
                     }
+                    completion?(error == nil)
                 }
             }
         }.resume()
@@ -104,13 +121,58 @@ final class ReleaseUpdateChecker: NSObject, UNUserNotificationCenterDelegate {
 }
 
 final class AppLifecycleDelegate: NSObject, UIApplicationDelegate {
+    private let refreshTaskIdentifier = "ph.sti.elmscache.release-refresh"
+
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        // Register before launch completes, as required by BGTaskScheduler.
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: refreshTaskIdentifier,
+                                        using: nil) { [weak self] task in
+            guard let self, let refreshTask = task as? BGAppRefreshTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            self.handleAppRefresh(refreshTask)
+        }
         ReleaseUpdateChecker.shared.start()
+        scheduleAppRefresh()
         return true
     }
 
     func applicationDidBecomeActive(_ application: UIApplication) {
         ReleaseUpdateChecker.shared.check()
+        scheduleAppRefresh()
+    }
+
+    private func scheduleAppRefresh() {
+        let request = BGAppRefreshTaskRequest(identifier: refreshTaskIdentifier)
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 12 * 60 * 60)
+        do {
+            try BGTaskScheduler.shared.submit(request)
+        } catch {
+            // The OS may decline scheduling (for example, when background
+            // refresh is disabled). Foreground checks remain active.
+        }
+    }
+
+    private func handleAppRefresh(_ task: BGAppRefreshTask) {
+        // Resubmit first so a completed or expired task does not stop future checks.
+        scheduleAppRefresh()
+
+        let lock = NSLock()
+        var didFinish = false
+        let finish: (Bool) -> Void = { success in
+            lock.lock()
+            let shouldFinish = !didFinish
+            didFinish = true
+            lock.unlock()
+            if shouldFinish {
+                task.setTaskCompleted(success: success)
+            }
+        }
+        task.expirationHandler = {
+            finish(false)
+        }
+        ReleaseUpdateChecker.shared.check(completion: finish)
     }
 }
