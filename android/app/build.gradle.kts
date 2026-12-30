@@ -52,6 +52,10 @@ val copyStoreCheckRuntime by tasks.registering(Copy::class) {
 }
 
 android {
+    buildFeatures {
+        buildConfig = true
+    }
+
     namespace = "ph.sti.elmscache"
     compileSdk = 35
 
@@ -59,8 +63,11 @@ android {
         applicationId = "ph.sti.elmscache"
         minSdk = 21
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        // CI injects the release version so the update checker compares against
+        // the exact version published in GitHub Releases.
+        versionCode = (project.findProperty("appVersionCode") as String?)?.toInt() ?: 1
+        versionName = project.findProperty("appVersionName") as String? ?: "0.0.0-dev"
+        buildConfigField("String", "UPDATE_REPOSITORY", "\"Bobcatnesti/STI-eLMS\"")
     }
 
     buildTypes {
