@@ -454,57 +454,94 @@ jobs:
             exit 1
           fi
           ls -la dist
-      - name: Write release notes
+      - name: Generate release notes and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-            cat > release-notes.md <<'EOF'
-            Automatic build of `${{ github.sha }}` on `${{ github.ref_name }}`.
+          # Keep checksums beside the downloads, excluding the checksum file itself.
+          (cd dist && find . -maxdepth 1 -type f -printf '%f\\n' | sort | xargs -r sha256sum > SHA256SUMS)
+          VERSION="${RELEASE_TAG#v}"
+          prev=$(git tag --sort=-v:refname --list 'v0.1.*' | grep -Fvx "$RELEASE_TAG" | head -n1 || true)
 
-            EOF
-            prev=$(git tag --sort=-v:refname --list 'v0.1.*' | head -n1)
+          # GitHub's generator groups merged PRs and credits contributors. Fall
+          # back to the commit range if this release has no generated summary.
+          if [ -n "$prev" ]; then
+            generated=$(gh api --method POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+              -f tag_name="$RELEASE_TAG" -f target_commitish="$GITHUB_SHA" \
+              -f previous_tag_name="$prev" --jq '.body' 2>/dev/null || true)
+          else
+            generated=$(gh api --method POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+              -f tag_name="$RELEASE_TAG" -f target_commitish="$GITHUB_SHA" \
+              --jq '.body' 2>/dev/null || true)
+          fi
+          if [ -z "$generated" ]; then
             if [ -n "$prev" ]; then
-              echo "## Changes since $prev" >> release-notes.md
-              git log --pretty='- %s (%h)' "$prev..HEAD" >> release-notes.md
+              generated=$(git log --pretty='- %s (%h)' "$prev..HEAD")
             else
-              echo "## Changes" >> release-notes.md
-              git log --pretty='- %s (%h)' HEAD >> release-notes.md
+              generated=$(git log --pretty='- %s (%h)' HEAD)
             fi
-            # Every release asset link lives in one list: the table below is
-            # generated from it, so a renamed asset cannot drift.
-            asset() {
-              printf '[%s](https://github.com/%s/releases/download/%s/STIeLMS-%s-%s)' \
-                "$1" "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$RELEASE_TAG" "$2"
-            }
-            APK=$(asset Universal android-universal.apk)
-            WIN_X64="$(asset EXE windows-x64-setup.exe) $(asset MSI windows-x64.msi) $(asset ZIP windows-x64.zip)"
-            WIN_ARM64="$(asset EXE windows-arm64-setup.exe) $(asset MSI windows-arm64.msi) $(asset ZIP windows-arm64.zip)"
-            WIN_X86="$(asset EXE windows-x86-setup.exe) $(asset MSI windows-x86.msi) $(asset ZIP windows-x86.zip)"
-            LIN_X64="$(asset DEB linux-amd64.deb) $(asset Binary linux-x86_64)"
-            LIN_ARM64="$(asset DEB linux-arm64.deb) $(asset Binary linux-arm64)"
-            FLAT_X64=$(asset Bundle x86_64.flatpak)
-            FLAT_ARM64=$(asset Bundle aarch64.flatpak)
-            IOS_SIM=$(asset Simulator ios-simulator.zip)
-            IOS_IPA=$(asset IPA ios-unsigned.ipa)
-            MAC_DMG=$(asset 'DMG (universal)' macos.dmg)
-            cat >> release-notes.md <<EOF
+          fi
 
-            | Architecture | Windows | Ubuntu | Flatpak | Android | iOS | macOS |
-            | --- | --- | --- | --- | --- | --- | --- |
-            | x86-64 (64-bit) | $WIN_X64 | $LIN_X64 | $FLAT_X64 | $APK $(asset Debug android-universal-debug.apk) | $IOS_SIM | $MAC_DMG |
-            | ARM64 | $WIN_ARM64 | $LIN_ARM64 | $FLAT_ARM64 | $APK | $IOS_IPA $IOS_SIM | $MAC_DMG |
-            | ARMv7 (32-bit) | - | - | - | $APK | - | - |
-            | RISC-V (64-bit) | - | - | - | - | - | - |
-            | x86 (32-bit) | $WIN_X86 | - | - | $APK | - | - |
-            EOF
-            cat >> release-notes.md <<'EOF'
+          cat > release-notes.md <<EOF
+          # STI eLMS $RELEASE_TAG
 
-            **Notes**
-            - **Android**: Android 5.0+. One universal APK bundles the zstd-jni native libraries for `armeabi-v7a`, `arm64-v8a`, `x86` and `x86_64`; RISC-V has no zstd-jni build, so it is not supported. Allow "install unknown apps".
-            - **Windows**: Windows 10/11. Separate x64, x86 and ARM64 MSI/setup installers; the MSI installs to Program Files with a Start-menu shortcut. WebView2 runtime is preinstalled on 10/11.
-            - **Linux**: x86-64 and ARM64 `.deb`/raw binaries; install the `.deb` (Debian/Ubuntu) or `chmod +x` the binary; needs GTK3 + WebKitGTK 4.1.
-            - **Flatpak**: x86-64 and ARM64 bundles - `flatpak install STIeLMS-<tag>-<arch>.flatpak`.
-            - **iOS**: the `.ipa` is unsigned and ARM64-only - sideload with AltStore/Sideloadly; the simulator zip is universal (arm64 + x86_64) and needs Xcode.
-            - **macOS**: universal DMG (arm64 + x86_64), unsigned - right-click → Open the first time.
-            EOF
+          **Version:** $VERSION
+          **Build commit:** `$GITHUB_SHA`
+
+          ## What's changed
+
+          $generated
+
+          ## Downloads
+
+          Choose the installer for your operating system and architecture. The Android APK is a universal build.
+
+          EOF
+
+          # Every link is generated from the same naming convention as the
+          # collected assets, keeping the matrix in sync with the release files.
+          asset() {
+            printf '[%s](https://github.com/%s/releases/download/%s/STIeLMS-%s-%s)' \
+              "$1" "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$RELEASE_TAG" "$2"
+          }
+          APK=$(asset Universal android-universal.apk)
+          WIN_X64="$(asset Setup EXE windows-x64-setup.exe) $(asset MSI windows-x64.msi) $(asset ZIP windows-x64.zip)"
+          WIN_ARM64="$(asset Setup EXE windows-arm64-setup.exe) $(asset MSI windows-arm64.msi) $(asset ZIP windows-arm64.zip)"
+          WIN_X86="$(asset Setup EXE windows-x86-setup.exe) $(asset MSI windows-x86.msi) $(asset ZIP windows-x86.zip)"
+          LIN_X64="$(asset DEB linux-amd64.deb) $(asset Binary linux-x86_64)"
+          LIN_ARM64="$(asset DEB linux-arm64.deb) $(asset Binary linux-arm64)"
+          FLAT_X64=$(asset Flatpak x86_64.flatpak)
+          FLAT_ARM64=$(asset Flatpak aarch64.flatpak)
+          IOS_SIM=$(asset Simulator ios-simulator.zip)
+          IOS_IPA=$(asset Unsigned IPA ios-unsigned.ipa)
+          MAC_DMG=$(asset Universal macos.dmg)
+          CHECKSUMS="[SHA256SUMS](https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/SHA256SUMS)"
+          cat >> release-notes.md <<EOF
+          | Architecture | Windows | Ubuntu | Flatpak | Android | iOS | macOS |
+          | --- | --- | --- | --- | --- | --- | --- |
+          | x86-64 (64-bit) | $WIN_X64 | $LIN_X64 | $FLAT_X64 | $APK $(asset Debug APK android-universal-debug.apk) | $IOS_SIM | $MAC_DMG |
+          | ARM64 | $WIN_ARM64 | $LIN_ARM64 | $FLAT_ARM64 | $APK | $IOS_IPA $IOS_SIM | $MAC_DMG |
+          | ARMv7 (32-bit) | - | - | - | $APK | - | - |
+          | x86 (32-bit) | $WIN_X86 | - | - | $APK | - | - |
+
+          ## Verifying downloads
+
+          Download the checksum file and run `sha256sum -c SHA256SUMS` from the same directory as the release assets.
+
+          $CHECKSUMS
+
+          ## Platform notes
+
+          - **Android:** Android 5.0+. Universal APK includes `armeabi-v7a`, `arm64-v8a`, `x86`, and `x86_64`. RISC-V is not supported by the bundled zstd-jni native library. Allow installation from this source.
+          - **Windows:** Windows 10/11. Separate x64, x86, and ARM64 setup EXE, MSI, and ZIP builds. The MSI installs to Program Files with a Start-menu shortcut. WebView2 is required.
+          - **Linux:** x86-64 and ARM64 DEB packages and raw binaries. Requires GTK3, WebKitGTK 4.1, libsoup 3, and zstd.
+          - **Flatpak:** x86-64 and ARM64 bundles. Install with `flatpak install ./STIeLMS-$RELEASE_TAG-<arch>.flatpak`.
+          - **iOS:** Unsigned ARM64 IPA for sideloading with AltStore/Sideloadly. Universal simulator ZIP requires Xcode.
+          - **macOS:** Unsigned universal DMG for Apple Silicon and Intel. On first launch, Control-click the app and choose Open.
+
+          ---
+          Built from `$GITHUB_SHA` on `$GITHUB_REF_NAME`.
+          EOF
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
