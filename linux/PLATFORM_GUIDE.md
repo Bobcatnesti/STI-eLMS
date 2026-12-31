@@ -34,6 +34,7 @@ sudo make install   # binary, .desktop entry, icon and zstd dictionary (PREFIX=/
 - Toolbar: Back, Refresh, Menu. Status line: crawl/cache messages.
 - Menu: **Refresh**; **Cache site** / **Stop caching**; **Cache-first** (WebKit cache model `WEB_BROWSER` <-> `DOCUMENT_VIEWER`); **Data saver** (block images); **Auto-crawl** (off by default; enabling starts a crawl if idle; or `auto_crawl=true`); **Wi-Fi Cache only** (pause on mobile data; ethernet allowed); **What to cache** (per type; Finished course, Video off; labels show usage; unchecking a cached type asks Delete/Keep; Delete runs in the background, status line reports freed size); **Cache limit...** (100-8000 MB, default 500); **Clear cache**; **Debug logging**, **Debug log...** (300 lines, view/save; disabling clears).
 - Crawl: priority queue, 750 ms delay, 30 s back-off on 429/503 (max 3 retries), skips logout/delete, caps 20000 pages / 100000 URLs, 1-2 workers; final URL on Microsoft login or `/log_in` stops it; non-`*.sti.edu` responses never stored. Cookies only on https `*.sti.edu` (incl. after redirects); http never crawled.
+- Desktop notification when a newer GitHub release exists (launch + every 12 h); click opens the release page; install manually.
 - Downloads: Downloads folder, unique names, never overwrite; status line reports finished/failed.
 - Theme follows page (light/dark, dark scrollbars).
 
@@ -44,7 +45,8 @@ No request interception in WebKitGTK 4.1: only a failed main-frame navigation to
 ## Data
 
 - `~/.local/share/STIeLMSCache/`: `settings.conf`, `offline-cache/` (`index.tsv` + content-addressed payloads, identical content stored once), `offline-render/`, WebKit website data.
-- `~/.cache/STIeLMSCache/`: WebKit HTTP cache. `$XDG_DATA_HOME`, `$XDG_CACHE_HOME` honored.
+- `~/.cache/STIeLMSCache/`: WebKit HTTP cache.
+- `~/.config/STIeLMSCache/last-update-notified`: last announced release. `$XDG_DATA_HOME`, `$XDG_CACHE_HOME`, `$XDG_CONFIG_HOME` honored.
 - Text compressed with zstd level 19 + `elms-dict.zstd`. `make install` puts it in `$(PREFIX)/share/sti-elms/`; also searched: `/usr/share/sti-elms/`, `/usr/local/share/sti-elms/`, `/app/share/sti-elms/` (Flatpak). `STI_ELMS_DICT=/path` overrides; `STI_ELMS_DICT=` (empty) disables -> gzip; code-1 entries stay readable either way.
 - Eviction (default 500 MB): older than 30 days first (no timer), then finished courses, other, files, calendar, to-do, notifications, messages, enrolled; oldest first. New user id vs `last_user_id` demotes all to -1 (status message).
 

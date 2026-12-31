@@ -13,11 +13,12 @@ Key constraint: no request interception in WebKitGTK 4.1, so offline serving is 
 | `src/site_crawler.{c,h}` | Priority-queue multithreaded crawler |
 | `src/settings.{c,h}` | Locked key=value prefs |
 | `src/debug_log.{c,h}` | 300-line log, stderr when enabled |
+| `src/update_checker.{c,h}` | GitHub release check + notification |
 | `data/` | `.desktop`, icon |
 | `tests/` | `store_stress.c`, `store_threads.c`, `run_stress.sh`, `gui_smoke.sh` |
 | `../packaging/linux/` | `build-deb.sh`, `ph.sti.elmscache.yml` (Flatpak) |
 
-Makefile: `PKGS := gtk+-3.0 webkit2gtk-4.1 libsoup-3.0`; flags `-O3 -flto -DNDEBUG -Wall -Wextra -Wno-unused-parameter -fdata-sections -ffunction-sections`, link `-flto -Wl,--gc-sections -Wl,-O1 -Wl,--as-needed -Wl,-s -lz -lzstd`; `SRC := src/main.c src/settings.c src/debug_log.c src/offline_store.c src/site_crawler.c`; `PREFIX ?= /usr/local`; `ELMS_DICT := $(realpath ../assets/elms-dict.zstd)` (empty if absent -> gzip). `make install`: `$(PREFIX)/bin/sti-elms`, desktop/icon under `share`, dictionary in `share/sti-elms/`.
+Makefile: `PKGS := gtk+-3.0 webkit2gtk-4.1 libsoup-3.0`; flags `-O3 -flto -DNDEBUG -Wall -Wextra -Wno-unused-parameter -fdata-sections -ffunction-sections`, link `-flto -Wl,--gc-sections -Wl,-O1 -Wl,--as-needed -Wl,-s -lz -lzstd`; `SRC := src/main.c src/settings.c src/debug_log.c src/offline_store.c src/site_crawler.c src/update_checker.c`; `APP_VERSION ?= 0.0.0-dev` -> `-DSTI_ELMS_VERSION` (not a prerequisite: `make clean` after changing it); `PREFIX ?= /usr/local`; `ELMS_DICT := $(realpath ../assets/elms-dict.zstd)` (empty if absent -> gzip). `make install`: `$(PREFIX)/bin/sti-elms`, desktop/icon under `share`, dictionary in `share/sti-elms/`.
 
 ## 2. State
 
@@ -43,6 +44,10 @@ Makefile: `PKGS := gtk+-3.0 webkit2gtk-4.1 libsoup-3.0`; flags `-O3 -flto -DNDEB
 9. 900x800 window "STI eLMS", apply settings, load home.
 
 `on_window_destroy`: destroy popup, NULL widget pointers, remove CSS, bump `theme_generation`, stop/unref crawler, drop store ref, free URIs, free cookies under lock, clear context/data manager.
+
+`main()` also calls `update_checker_register` before `g_application_run`, `update_checker_shutdown` after.
+
+Update check (`update_checker.c`): on launch and every 12 h, `GET api.github.com/repos/Bobcatnesti/STI-eLMS/releases/latest` (own `SoupSession`, async); compares numbers in `tag_name` with `STI_ELMS_VERSION` (dev build sees any release as newer). `GNotification` once per tag (stored in `<config>/STIeLMSCache/last-update-notified`); click = `app.open-release` -> release page in browser. No install, no menu item.
 
 ## 4. Login, navigation
 
@@ -120,7 +125,7 @@ Threads: GTK main, 1-2 workers per crawler, `cache-delete`, `cache-clear`.
 - `store_stress` covers put/update/evict/reload/clear, remove-matching, visits, TTL order, legacy 6-column, code-1, CRLF, compression/dedupe, tombstones, demotion, compaction. `store_threads`: concurrent put/read/has/set_limit/clear on private + shared URLs, barrier checks count/bytes/content/MIME.
 - `gui_smoke.sh`: needs `xvfb-run`, `dbus-run-session` (GApplication never activates without D-Bus), `xwininfo`, `pgrep`/`pkill`, `ps`, `setsid`, `timeout`; private HOME; 10 s; expects 124 (survived); asserts "STI eLMS" window; prints stderr; kills only own-session leftovers; cleans up.
 - `build-deb.sh <version> <binary>` -> `sti-elms_<version>_<arch>.deb` (desktop, icon, dictionary; Depends = minimums). Flatpak: `org.gnome.Platform` 46, `make -C linux`, installs under `/app`; finish args network, IPC, Wayland/X11, PulseAudio, DRI, `xdg-download`, notifications.
-- CI: `linux` matrix (ubuntu-latest, ubuntu-24.04-arm): deps, `make -C linux check`, `build-deb.sh`; `flatpak` matrix x86_64/aarch64.
+- CI: `linux` matrix (ubuntu-latest, ubuntu-24.04-arm): deps, release-script tests, `make -C linux` + `check`, `build-deb.sh`; `flatpak` matrix x86_64/aarch64. Version = release tag minus `v` (`APP_VERSION`; Flatpak manifest rewritten by `sed`).
 
 ## 10. Maintenance tasks
 
@@ -135,7 +140,7 @@ Threads: GTK main, 1-2 workers per crawler, `cache-delete`, `cache-clear`.
 9. Theme: `PAGE_THEME_SCRIPT` + `apply_chrome_theme`.
 10. Debug: `debug_log_d/w/e` (no-op before formatting when disabled).
 11. Sanitizers: see PLATFORM_GUIDE.md.
-12. Release: version arg to `build-deb.sh`; Flatpak runtime if needed.
+12. Release: CI sets `APP_VERSION` and the `build-deb.sh` version arg; Flatpak runtime if needed.
 
 ## 11. Gotchas and known limitations
 
