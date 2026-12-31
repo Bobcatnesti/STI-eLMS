@@ -87,11 +87,11 @@ Makefile: `PKGS := gtk+-3.0 webkit2gtk-4.1 libsoup-3.0`; flags `-O3 -flto -DNDEB
 - Lazy `ensure_loaded_locked`: skip malformed; count refs after full parse; validate (file exists; code 1 non-empty; code 2 zstd magic; raw exact size); compact; sweep unreferenced (temps < 1 h kept).
 - Put: reject > limit; write outside lock (`puts_in_flight` guards sweep); textual: zstd-19+dict if smaller, else gzip if zstd failed and smaller, else raw (never gzip when zstd succeeds but doesn't shrink); temp+rename, append, evict. Returns FALSE if rejected or immediately evicted (crawler counts TRUE only).
 - Read: fd + encoding/size under lock, read/decompress outside (payloads immutable, unlink-safe). Code 1 bounded by size; zstd frame content size must match; code 1 sniffs gzip/zlib, retries raw deflate. Caller owns `GBytes`. Code 2 unreadable without dictionary; dictionary fixed at store creation.
-- Eviction: TTL (`OFFLINE_STORE_TTL_MS` 30 days) first, then keep class, time, URL; fast path single-victim (<= 4 evictions), bulk sorts once; tombstone per eviction.
+- Eviction: TTL (`OFFLINE_STORE_TTL_MS` 30 days) first, then keep class, time, URL; fast path single-victim (<= 4 evictions), bulk sorts once; tombstone per eviction. TTL only reorders: nothing is deleted on a timer, expired entries stay until space is needed.
 - Keep classes: enrolled 7, messages 6, notifications 5, todo 4, calendar 3, files 2, other 1, finished 0; demoted -1.
 - Limit: <= 0 at `new` -> 500 MB; `set_limit` clamps <= 0 to 1 byte, evicts/compacts.
 - `visit_entries`, `remove_matching` run locked (quick, non-reentrant); `remove_matching` returns freed plain bytes. `demote_all` compacts. `clear` unlinks payloads via `file_refs`, removes `index.tsv`, sweeps (not while put in flight).
-- Dictionary: `$STI_ELMS_DICT` regular file -> `/usr/share`, `/usr/local/share`, `/app/share` `sti-elms/elms-dict.zstd`. Empty var disables (used by `make check`); non-readable value warns, falls through. CDict and DDict both required else gzip; per-thread `ZSTD_CCtx`/`DCtx` in `GPrivate` (level 19 = multi-MB workspace).
+- Dictionary: `$STI_ELMS_DICT` regular file -> `/usr/share`, `/usr/local/share`, `/app/share` `sti-elms/elms-dict.zstd`. Empty var disables (used by `make check`); non-readable value warns, falls through. CDict and DDict both required else gzip; per-thread `ZSTD_CCtx`/`DCtx` in `GPrivate` freed at thread exit (level 19 = multi-MB workspace).
 - Refcounted (`g_atomic_ref_count`): UI, each crawler, delete/clear workers.
 
 ## 8. Settings and menu
@@ -100,7 +100,7 @@ Makefile: `PKGS := gtk+-3.0 webkit2gtk-4.1 libsoup-3.0`; flags `-O3 -flto -DNDEB
 
 Menu (`build_menu`; `sync_menu_checks` on `show`; `syncing_menu` suppresses callbacks), callbacks `on_menu_<name>`: `refresh`; `cache_site` (login gate); `stop_caching` (sensitive while running); `cache_first`; `data_saver` (reload); `auto_crawl` (starts if idle); `wifi_only` (next start); `cache_item` (persist, prune queue, Delete/Keep); `cache_limit` (100-8000 MB step 100, `set_limit`); `clear_cache` (`cache-clear` thread `clear_store_worker`, clear WebKit cache, reload); `debug_logging`; `debug_log` (dump + state, save). Delete uses `cache-delete` thread `delete_matching_worker`; both hold own store ref. Usage labels walk whole index under lock per menu open (main UI cost on huge cache).
 
-Keep for perf: content-hash dedupe, per-thread zstd contexts, streaming body caps, fast-path eviction, lazy index load, cookie refresh <= 1 per 30 s, compress only if smaller. Menu usage aggregation walks the whole index under the store lock on every menu open (main UI cost on large caches).
+Keep for perf: content-hash dedupe, per-thread zstd contexts, streaming body caps, fast-path eviction, lazy index load, cookie refresh <= 1 per 30 s, compress only if smaller.
 
 ## 9. Concurrency, build, test, CI
 
