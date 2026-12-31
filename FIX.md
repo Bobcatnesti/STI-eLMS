@@ -103,6 +103,25 @@ The crawler currently skips URLs already in the store, so cached pages can remai
 | Confirmed issue | Windows `windows/STIeLMSCache.Win/MainForm.cs`, `CacheKeyFor()`, lacks correct Finished and Large-file mappings. | Make usage, Delete/Keep and pruning map entries consistently to all 16 menu toggles. |
 | Confirmed issue | Account switching in the current store demotes old entries but does not prevent reads. | Implement authenticated account partitions as specified in P0; do not treat keepClass as isolation. |
 | Confirmed behavior | Crawler skips URLs already stored. | Add age/validator revalidation; preserve usable offline data on network failure and avoid unnecessary requests. |
+| Confirmed behavior | The current 30-day age value affects eviction ordering; it is not a hard expiry and does not automatically delete entries after 30 days. | Add a separate, configurable per-account retention deadline that actively expires and deletes entries. |
+
+### Required per-account retention and expiry
+
+- Give each eLMS account its own configurable maximum cache-retention age. For example, if user B chooses **1 week**, B's cached entries must expire after 7 days; this is an example duration, not a mandated default.
+- Treat retention as a hard expiry, separate from the existing age-based eviction preference and storage quota. Expired entries must be deleted even when storage is available; they must not remain indefinitely or merely wait for quota pressure.
+- Calculate each entry's expiry from its last successful fetch or validation timestamp. A successful refresh/revalidation may renew that timestamp; failed requests must not extend retention.
+- Enforce the policy only within the owning account's partition. Expiring B's entries must never delete or alter A's entries, and vice versa.
+- Purge expired payloads, index records and associated temporary/derived cache files. Run cleanup before serving cache data when an account is unlocked, and during startup and normal cache maintenance; use supported background maintenance where available.
+- If the app is closed or the OS prevents background execution at the exact deadline, physically remove expired files the next time the app can run. Once an entry is past its deadline, never serve it again after the app observes that expiry.
+- Apply the retention limit even while offline. Do not preserve an expired entry indefinitely as an offline fallback; the configured maximum age takes precedence.
+- When the user shortens an account's retention period, immediately mark already-over-age entries for deletion during the next cleanup pass. Show the configured retention period clearly in that account's cache settings.
+
+**Retention acceptance tests:**
+- Set B's retention to 7 days and verify B's entries expire and are deleted after 7 days, without requiring quota pressure or a manual clear.
+- Verify A's entries and retention setting are unchanged when B's entries expire; repeat with accounts switched in both directions.
+- Verify a successful refresh renews the entry's retention age, while failed refreshes do not.
+- Verify expired entries are not served after expiry is observed, including while offline; verify cleanup runs on startup/account unlock and recovers after interrupted cleanup.
+- Verify shortening a retention setting purges entries already beyond the new limit and that the existing 30-day eviction preference does not override the configured retention deadline.
 
 These are source-confirmed behavior gaps, not claims of device reproduction. Re-test after implementation before closing.
 
