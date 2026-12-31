@@ -1,81 +1,112 @@
 # Open work
 
-Items below are not implemented unless stated otherwise. Source paths identify the current behavior; confirm the code again before starting a fix.
+Items are proposals or source-confirmed defects, not completed fixes. Each item states its status explicitly. Do not mark an item implemented until code changes and relevant tests are verified.
+
+## Status vocabulary
+
+- **Confirmed issue** — current source demonstrates the behavior or gap.
+- **Suggested design** — recommended approach; not implemented or yet approved.
+- **Implemented** — code change exists and has passed its stated verification. No item in this file currently has this status.
 
 ## P0 — Encrypt local data at rest
 
-**Status: planned. No application-level encryption is implemented.**
+**Status: confirmed security gap. Suggested design; not implemented.** The current store uses compression and SHA-1 content filenames, not encryption or authenticated integrity.
 
 ### Scope and threat model
 
-Protect the app-managed offline store and assess the persistent WebView profile independently. This reduces exposure if app files are copied or read by another local user; it does not protect an unlocked app from malware or replace full-disk encryption.
+Protect the app-managed offline store. Audit the persistent WebView profile separately. This reduces exposure from copied cache files or access by another local user; it does not protect an unlocked app from malware or replace full-disk encryption.
 
-Passwords must remain in the STI / Microsoft sign-in flow. Do not copy credentials or session secrets into settings, logs, cache metadata or exports. Explicit downloads in the user's Downloads folder remain user-owned files and are outside the managed-cache encryption boundary.
+Keep passwords in the STI / Microsoft sign-in flow. Do not copy credentials or session secrets into settings, logs, cache metadata or exports. Explicit downloads in the user's Downloads folder are outside the managed-cache encryption boundary.
 
 ### Data to protect
 
 Encrypt and authenticate:
 - Cached response payloads and downloads in the app-managed store.
 - The index: URLs, MIME types, timestamps, account association, content identifiers and other cache metadata.
-- Temporary files, previews and migration artifacts must not leave persistent plaintext copies.
+- Persistent temporary files, previews and migration artifacts; do not leave plaintext copies.
 
-The WebView profile is separate: cookies, local storage and HTTP cache require a platform-by-platform audit and supported OS/engine protection. Do not claim the whole app is encrypted until this profile is assessed.
+The WebView profile is a separate security boundary. Cookies, local storage and HTTP cache need a platform-by-platform audit and supported OS/engine protection. Do not claim the whole app is encrypted until this is assessed.
 
-### Store cryptography
+### Suggested store cryptography
 
-- Use AES-256-GCM for payloads and metadata. Compress before encryption.
-- Generate random keys with platform cryptographic APIs. Use a unique 96-bit nonce per encryption under a key; store the nonce and tag with a versioned envelope.
-- Authenticate the format version and record context as AAD. Reject ciphertext with an invalid tag; never serve partially decrypted data.
-- Use HMAC-SHA-256 with an account-scoped key for new content identifiers. Current SHA-1 filenames only deduplicate stored bytes; they are not integrity protection.
-- Keep plaintext in memory only as needed. Use atomic writes, restrictive permissions and cleanup of failed temporary files. Never log plaintext, keys, nonces with secrets, tokens or passphrases.
+- AES-256-GCM for payloads and metadata; compress before encryption.
+- Generate keys with platform cryptographic APIs. Use a unique 96-bit nonce per encryption under a key; store nonce and tag in a versioned envelope.
+- Authenticate the format version and record context as AAD. Reject invalid tags; never serve partially decrypted data.
+- Use HMAC-SHA-256 with an account-scoped key for content identifiers. Current SHA-1 filenames only deduplicate stored bytes; they do not provide integrity.
+- Keep plaintext in memory only as needed. Use atomic writes, restrictive permissions and cleanup of failed temporary files. Never log plaintext, keys, tokens or passphrases.
 
-### Key management
+### Suggested key management
 
-| Platform | Key protection |
+Generate independent, random keys for each eLMS account on first cache initialization:
+- A data-encryption key (DEK) for AES-GCM.
+- A separate HMAC key for account-scoped content identifiers.
+
+Protect the keys with platform facilities; never store raw keys beside cache data. Do not derive keys from an eLMS password, email, username or numeric account ID, and do not hardcode keys.
+
+| Platform | Suggested protection |
 | --- | --- |
 | Android | Android Keystore; non-exportable keys where supported |
 | Windows | DPAPI, CurrentUser scope |
 | Linux | Secret Service / desktop keyring; explicit Argon2id passphrase fallback for headless systems |
 | iOS / macOS | Apple Keychain; device-appropriate accessibility and file protection |
 
-No plaintext fallback is allowed. If a secure key is unavailable, stop the affected cache operation and explain the recovery path. Key loss must not silently create a new key for existing data.
+No plaintext fallback. If secure key storage is unavailable, stop the affected cache operation and explain recovery. Key loss must not silently create a replacement key for existing ciphertext; that cache is unrecoverable without its original key.
 
-### Account isolation
+### Suggested account lifecycle and isolation
 
-Current account switching demotes old entries to keep class -1; it does not isolate cache reads. Implement account-specific encryption and identifier keys, bind account identity through authenticated metadata, and prevent the active account from reading another account's entries. Provide per-account cache removal and key destruction. Document that losing a key makes its cache unrecoverable.
+- Associate each authenticated eLMS identity with its own encrypted partition and independent DEK/HMAC key pair. Avoid exposing raw account identifiers in plaintext metadata; use an authenticated, privacy-preserving lookup handle.
+- On logout or account switch, lock the old partition; do not delete its key or cache.
+- On a later login, resolve the authenticated identity to the same protected key and partition. Reuse that account's valid cached entries; fetch only missing or policy-expired entries. User A must not recache pages already present in A's partition merely because user B logged in in between.
+- Never serve one account's entries to another. Do not deduplicate or share personalized payloads across account partitions, even when URLs match.
+- Provide an explicit per-account clear action. Delete that account's data and destroy its key only after confirmation. This is crypto-erasure only if all copies/wrapped keys and recoverable backups are also addressed.
+- Test account switching, relogin, simultaneous sessions and identity changes. A changed or unavailable identity must not fall back to another account's partition.
 
-### Legacy migration
+Current account switching demotes old entries to keep class -1; it does not isolate cache reads. This is a source-confirmed gap, not an implemented security control.
+
+### Suggested quota and freshness policy
+
+The current cache quota is global (default 500 MB). Separate encryption partitions alone do not prevent B's writes from evicting A's entries.
+
+**Suggested design:** assign a quota per eLMS account so B's cache growth does not consume A's allocation. Define a separate device-wide safety cap and deterministic cross-account eviction policy if storage must remain bounded. Make quota scope and eviction behavior visible in settings; do not silently promise that A's cache is permanent.
+
+The crawler currently skips URLs already in the store, so cached pages can remain stale until eviction or manual clearing. Define a freshness policy (age-based revalidation and/or HTTP validators such as ETag and Last-Modified where supported). Revalidate without discarding a usable offline copy on network failure. Keep account partitions independent during refresh.
+
+### Suggested legacy migration
 
 1. Add a versioned encrypted format and read-only support for existing raw, legacy-compressed and zstd entries.
-2. Obtain the protected key before migration; leave the old cache intact if unavailable.
+2. Obtain the protected account key before migration; leave the old cache intact if unavailable.
 3. Migrate payloads individually: decode, encrypt to a temporary file, read back and authenticate, then atomically publish the new record.
 4. Publish the encrypted index only after referenced payloads are verified. Make migration restartable after a crash.
 5. Retain legacy data until the new index and payloads pass integrity checks; then remove plaintext payloads, indexes and temporary files.
 6. On failure, retain a usable legacy cache. Never expose a partially migrated store.
 
-### Acceptance tests
+### Acceptance tests for the proposed design
 
 - Round-trip valid entries; reject tampered ciphertext, nonce, tag and AAD.
-- Prove nonce uniqueness under each key and HMAC unlinkability across accounts.
+- Prove nonce uniqueness under each key and that account-scoped identifiers cannot correlate entries across accounts.
 - Verify no plaintext URLs/content or secrets remain in store files, temp files, previews, logs or exports.
+- Verify A→B→A switching restores A's partition without recaching valid A entries; B cannot read A's data.
+- Verify per-account quota isolation, device-wide cap behavior, eviction and offline-safe revalidation.
 - Test key-store lock/unavailability, key loss, permissions, account changes and per-account deletion.
 - Interrupt migration at each stage; verify restartability, no data loss and cleanup after success.
 - Run compatibility, corruption, concurrency, eviction, large-file and offline tests on all five ports.
 - Benchmark crawl throughput, reads, launch time, memory and disk use. Preserve store limits and compression-before-encryption.
 
-**Definition of done:** app-managed payloads and metadata are authenticated-encrypted; keys are protected by OS facilities or the explicit Linux fallback; account partitions are isolated; legacy migration is recoverable; WebView-profile guarantees and limitations are documented; all ports pass their relevant tests.
+**Definition of done:** app-managed payloads and metadata are authenticated-encrypted; keys are protected by OS facilities or the explicit Linux fallback; account partitions are isolated and reusable across logout/login; quota and freshness semantics are defined; legacy migration is recoverable; WebView-profile guarantees and limitations are documented; all ports pass relevant tests.
 
 ## P1 — Cache correctness
 
-| Issue | Evidence in current code | Required result |
+| Status | Confirmed behavior / evidence | Suggested result |
 | --- | --- | --- |
-| Android queue pruning classifies URLs before fetching MIME | android/app/src/main/java/ph/sti/elmscache/SiteCrawler.java, pruneQueue() uses guessMime() | Do not discard extensionless pages based on a guessed Documents MIME; filter after response classification. |
-| Windows category accounting lacks Finished and Large-file mappings | windows/STIeLMSCache.Win/MainForm.cs, CacheKeyFor() | Usage, Delete/Keep and pruning must map stored entries consistently with the 16 menu toggles. |
-| Account switch leaves prior content readable | Android, Windows, Linux and Apple store demote paths | Bind reads to the active account or clear old-account content before serving. |
-| Cached URLs are not refreshed | Crawler skips network fetch for existing store entries | Add an age/validator policy; preserve priority traversal and avoid unnecessary requests. |
+| Confirmed issue | Android queue pruning in `android/app/src/main/java/ph/sti/elmscache/SiteCrawler.java` uses `guessMime()` before fetching. | Do not discard extensionless pages based on guessed Documents MIME; filter after response classification. |
+| Confirmed issue | Windows `windows/STIeLMSCache.Win/MainForm.cs`, `CacheKeyFor()`, lacks correct Finished and Large-file mappings. | Make usage, Delete/Keep and pruning map entries consistently to all 16 menu toggles. |
+| Confirmed issue | Account switching in the current store demotes old entries but does not prevent reads. | Implement authenticated account partitions as specified in P0; do not treat keepClass as isolation. |
+| Confirmed behavior | Crawler skips URLs already stored. | Add age/validator revalidation; preserve usable offline data on network failure and avoid unnecessary requests. |
 
-These are source-confirmed behavior gaps, not claims of device reproduction. Re-test them before closing.
+These are source-confirmed behavior gaps, not claims of device reproduction. Re-test after implementation before closing.
 
 ## P2 — Uninstall cleanup
 
-User data currently outlives removal of some desktop app packages. Define a per-platform uninstall policy for the offline store and WebView profile, preserve user settings only where intentional, and never run cleanup during an upgrade. Flatpak's data deletion is a user-selected uninstall option; raw binaries and ZIP installs have no uninstaller.
+**Status: suggested policy; not implemented.**
+
+User data currently outlives removal of some desktop app packages. Define per-platform uninstall behavior for the offline store and WebView profile. Preserve settings only where intentional; never run destructive cleanup during an upgrade. Flatpak data deletion is a user-selected uninstall option; raw binaries and ZIP installs have no uninstaller.
