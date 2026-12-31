@@ -1,6 +1,6 @@
 # Android (primary)
 
-Native WebView wrapper, package `ph.sti.elmscache`, minSdk 21 (Android 5.0), targetSdk 34, compileSdk 35; only third-party runtime dep: zstd-jni. `allowBackup` off. Internals: [DEVELOPMENT.md](DEVELOPMENT.md).
+Native WebView wrapper, package `ph.sti.elmscache`, minSdk 21 (Android 5.0), targetSdk 34, compileSdk 35; only third-party runtime dep: zstd-jni. `allowBackup` off (cache and prefs excluded from Auto Backup). Internals: [DEVELOPMENT.md](DEVELOPMENT.md).
 
 ## Build and install
 
@@ -17,8 +17,9 @@ Output: `app/build/outputs/apk/{debug/app-debug.apk,release/app-release.apk}`.
 ## User-facing behavior
 
 - Entra ID login stays in-app (normal Chrome UA, third-party cookies, popups forward only http(s)); session persists.
-- Floating draggable menu button (edge-snap, idle fade, hide/restore via side handle): Refresh, Cache site, Stop caching, Cache-first mode, Data saver, Auto-crawl, Wi-Fi Cache only, "What to cache" (Enrolled course, Finished course, Messages, Notifications, To-do, Calendar, Files and uploads, Other pages, Images, Styles, Scripts, Documents, PDF, Video, Audio, Large files (over 10 MB)), Cache limit, Clear cache, Hide menu button, Debug log.
+- Floating draggable menu button (edge-snap, idle fade, hide/restore via side handle) opens a bottom sheet: Refresh, Cache site, Stop caching, Cache-first mode, Data saver, Auto-crawl, Wi-Fi Cache only, "What to cache" (Enrolled course, Finished course, Messages, Notifications, To-do, Calendar, Files and uploads, Other pages, Images, Styles, Scripts, Documents, PDF, Video, Audio, Large files (over 10 MB)), Cache limit, Clear cache, Debug log, Check for updates, Hide floating button.
 - "What to cache": all on except Video, Finished course; shows stored size per type; unchecking stops caching, prunes queue, offers deletion.
+- Updates: checks GitHub Releases at launch, daily and on demand; notifies once per new version; never installs by itself. Android 13+ asks for notification permission at first launch.
 - Offline: cached pages served; else fallback screen with Retry.
 - Store cap 500 MB default (Cache limit 100 MB-8 GB). Wi-Fi drop or low memory pauses the crawl. Crawl/eviction rules: DEVELOPMENT.md, [../ARCHITECTURE.md](../ARCHITECTURE.md).
 - Unopenable link: dialog with "Copy link" (+ "Open inside the app" for web, only if the user chooses; never automatic).
