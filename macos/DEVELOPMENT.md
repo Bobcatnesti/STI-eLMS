@@ -13,6 +13,7 @@ Platform-specific: `STIeLMSCacheApp`, `ContentView`, `WebView`, `DebugLogView`, 
 - App: same `init()` steps; `WindowGroup("STI eLMS")`, frame min 480x640, ideal 1024x768; no `NSApplicationDelegate`/termination handler (previews cleaned next launch).
 - `WebController`: `preferredContentMode = .desktop`, magnification, swipe back/forward; publishes `currentURL`, `isOffline`, `canGoBack`, `canGoForward` (refresh on commit/finish/failure), `accountNotice` ("New account - old cached pages will be replaced"), `downloadStatus`.
 - `WebView`: `NSViewRepresentable`, empty `updateNSView`.
+- Session: Entra ID completes in the web view (same internal-host list as iOS); login/account detection, cookie jar as iOS.
 - Account check `checkAccount`; crawler cookies written back via `WebController.storeCookies`.
 - External: `NSWorkspace`; `NSAlert` Copy Link / Open in App. Only loaded pages are recorded as retry target.
 - Downloads: user Downloads folder, `name (1).ext`.
@@ -20,11 +21,13 @@ Platform-specific: `STIeLMSCacheApp`, `ContentView`, `WebView`, `DebugLogView`, 
 - Data saver rule `data-saver-images` (`.*`, image), compiled once per process.
 - WebContent crash: 3rd consecutive resets counter + "Browser engine stopped" alert.
 - Failure fallback also requires `lastRequestedURL ?? webView.url` to be http(s).
-- Clear cache types: `WKWebsiteDataTypeDiskCache`, `MemoryCache`, `OfflineWebApplicationCache`.
+- `userAgent` read asynchronously at init for the crawler.
+- Nav buttons `.borderless` with tooltips.
+- Clear cache (with the offline store) types: `WKWebsiteDataTypeDiskCache`, `MemoryCache`, `OfflineWebApplicationCache`.
 - `ContentView` overlays: offline panel, top-leading nav, top-trailing `CacheMenu` (`slider.horizontal.3`, no Refresh item), bottom-leading status capsule (downloads over crawl: "Caching: N cached, M queued"; finish "<reason> - N pages cached").
 - Cache limit sheet 420 pt wide. Store falls back to temp dir if Application Support unavailable.
 - Debug sheet >= 560x420, selectable monospace; `NSButton` + `NSSharingServicePicker` (`ShareLink` needs macOS 13); `NSSavePanel` `debug-log.txt`; Close = cancel action.
-- Low-memory crawler branch (<= 3 GiB) is iOS-only in practice.
+- Low-memory crawler branch (<= 3 GiB: 1 worker, 1.5 s, lower caps) practically never triggers on Macs.
 
 ## CI
 
@@ -36,6 +39,9 @@ Shared tasks: iOS guide section 8. Version: `project.yml` (`Info.plist` reads bu
 
 ## Gotchas and known limitations
 
+All [iOS gotchas](../ios/DEVELOPMENT.md#9-gotchas-and-known-limitations) apply (best-effort offline, encoding 2 unreadable, buffered downloads, lossy cookie snapshot, demote-not-wipe, "You're offline" for non-network errors). Also: `index.tsv` keeps stale lines until compaction (in-memory index is authoritative); delegate witnesses become errors under Swift 6; and:
+
+- Never built on a local Mac: expect compiler fixes on first build.
 - "Wi-Fi Cache only" needs `.wifi`/`.wiredEthernet`: hotspot/USB tether pauses.
 - No App Sandbox entitlement: add before Mac App Store.
 - `ShareLink` unavailable on macOS 12.

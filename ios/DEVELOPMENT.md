@@ -70,7 +70,7 @@ Singleton, `NSLock`, `Application Support/STIeLMSCache/offline-cache/index.tsv`;
 - Encoding: 0 raw; 1 legacy (writes zlib via Compression for textual if smaller; reads own + gzip, not raw deflate); 2 zstd-dict (other platforms; no dictionary API here: `read` returns nil, TODO).
 - Limit `clamp(cache_limit_mb, 1...1_000_000) * 1 MiB`, default 500; `put` rejects > limit (uncompressed).
 - `put`: compress/hash/write (atomic) outside lock; under lock refs, replace, `totalSize`, evict, append, compact if evicted; concurrently evicted payload rewritten.
-- Eviction: > 30 days (`ttlMs`) first (no timer), then keepClass, then oldest. Put-driven target `limit - min(limit/20, 32 MiB)`; `applyLimit()` exact.
+- Eviction: > 30 days (`ttlMs`) first (no timer), then keepClass, then oldest. Put-driven target `limit - min(limit/20, 32 MiB)`; `applyLimit()` exact. (500 MB -> put target 475 MB.)
 - Load: orphan payloads swept (a not-yet-indexed concurrent write may be swept, then rewritten).
 - Read: lookup locked, I/O unlocked. API: `has` (checks file), `count`, `bytes`, `mimeOf`, `read`, `visitEntries` (runs locked; no store calls), `removeMatching` (compacts, returns bytes), `demoteAll`, `clear` (incl. previews), `applyLimit`.
 - Index compacts only on eviction/removal (stale lines otherwise).
@@ -116,3 +116,6 @@ No test target or tests. CI `ios` job (`macos-26-intel`): XcodeGen, unsigned uni
 - Finished-course pages bucket under Enrolled in usage labels (`cacheKeyFor` ignores completion), though `keepClass` ranks them lower.
 - `NWPathMonitor` starts unknown: UI allows crawl; crawler rechecks per item.
 - Unsigned CI builds, no tests.
+- Account switch demotes, never wipes: old-account pages stay readable until evicted.
+- Duplicated shared sources: a one-sided fix silently drifts iOS/macOS apart.
+- Index dictionary, 64-bit `seen` hashes and head-index FIFOs are deliberate: they keep long crawls cheap.
