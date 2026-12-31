@@ -42,7 +42,7 @@ App `init()`: touch `NetworkMonitor.shared` (first path update async; early craw
 - Cache-first toggle reloads http(s). Data saver: `WKContentRuleList` blocking `resource-type: image`, reload.
 - `handleFailure` (`NSURLErrorDomain`, not cancelled): keep failed URL; if cache-first, offline, or not-connected/connection-lost/cannot-find-host/cannot-connect/timeout -> `previewFileURL(for:)` (utility), `loadFileURL` (dir-scoped); no copy or other error -> `isOffline` panel + Retry (shown even when online).
 - `reload()` from panel targets `lastRequestedURL`; Refresh reloads shown page (`file://` preview -> last request/home).
-- `clearBrowserCache(reload:)`: disk, memory, offline-app caches (not `URLCache.shared`, unused).
+- `clearBrowserCache(reload:)`: disk, memory, offline-app caches (not `URLCache.shared`, unused). "Clear cache" clears these plus the offline store.
 
 ## 4. Crawler (shared)
 
@@ -63,7 +63,7 @@ App `init()`: touch `NetworkMonitor.shared` (first path update async; early craw
 
 ## 5. Offline store (shared)
 
-Singleton, `NSLock`, `Application Support/STIeLMSCache/offline-cache/index.tsv`.
+Singleton, `NSLock`, `Application Support/STIeLMSCache/offline-cache/index.tsv`; index/payload layout matches Android/Windows/Linux.
 
 - Line: `url \t file \t mime \t time(epoch ms) \t size(plain) \t keepClass [\t encoding]`; app always writes encoding; missing = 0; trailing `\r` stripped; lossy UTF-8, bad lines skipped (crash truncation).
 - Payloads: SHA-1 of stored bytes (40 hex, `isPayloadName`), `fileRefs` refcount.

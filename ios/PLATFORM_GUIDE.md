@@ -21,7 +21,9 @@ Set signing team, run on simulator/device.
 - Defaults: all cache types except Finished course; auto-crawl off.
 - Wi-Fi only requires `.wifi`/`.wiredEthernet`. Crawl runs foreground only (iOS suspends).
 - Saved debug logs: app Documents (visible in Files).
-- Offline view is best-effort: single cached HTML page, may lack styles/images.
+- Offline view is best-effort (no `https` interception): single cached HTML page after a failed load, may lack styles/images; an emergency view, not an offline browser.
+- Files over 10 MB with Large files off are still downloaded once before being discarded.
+- Crawler starts at the current page (last real STI page during an offline preview). Store: `Application Support/STIeLMSCache/offline-cache`; format, eviction, limits, settings keys: DEVELOPMENT.md, [../ARCHITECTURE.md](../ARCHITECTURE.md).
 
 ## Verification (never run on a Mac; CI builds unsigned simulator + device)
 
