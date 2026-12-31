@@ -4,7 +4,7 @@
 
 ## 1. Project
 
-`STIeLMSCache.Win.csproj`: `net8.0-windows`, WinForms, nullable, implicit usings; assembly `STIeLMS`, namespace `STIeLMSCache`; `PerMonitorV2`, `InvariantGlobalization`, `SatelliteResourceLanguages=en`; `RestorePackagesWithLockFile` (committed `packages.lock.json`), `RuntimeIdentifiers=win-x64;win-arm64;win-x86`; `PublishSingleFile`, `IncludeNativeLibrariesForSelfExtract`, `SelfContained=false`; `<Version>1.0.0</Version>`; `Microsoft.Web.WebView2` 1.0.2903.40, `ZstdSharp.Port` 0.9.1; embedded `assets/elms-dict.zstd`; `Compile Remove="tests\**\*.cs"`; target `DropUnusedWebView2WpfReference` removes `Microsoft.Web.WebView2.Wpf` (else drags in WPF `WindowsBase`).
+`STIeLMSCache.Win.csproj`: `net8.0-windows`, WinForms, nullable, implicit usings; assembly `STIeLMS`, namespace `STIeLMSCache`; `PerMonitorV2`, `InvariantGlobalization`, `SatelliteResourceLanguages=en`; `RestorePackagesWithLockFile` (committed `packages.lock.json`), `RuntimeIdentifiers=win-x64;win-arm64;win-x86`; `PublishSingleFile`, `IncludeNativeLibrariesForSelfExtract`, `SelfContained=false`; `<Version>0.0.0</Version>` (local; CI/`build-msi.ps1` override); `Microsoft.Web.WebView2` 1.0.2903.40, `ZstdSharp.Port` 0.9.1; embedded `assets/elms-dict.zstd`; `Compile Remove="tests\**\*.cs"`; target `DropUnusedWebView2WpfReference` removes `Microsoft.Web.WebView2.Wpf` (else drags in WPF `WindowsBase`).
 
 | Path | Role |
 | --- | --- |
@@ -13,6 +13,7 @@
 | `SiteCrawler.cs` | queue, workers, fetch, links, categories, keep classes; `Config` (16 bools, `FromSettings`, `DefaultFor`) |
 | `OfflineStore.cs` | index, payloads, compression, dedupe, eviction, compaction; `OfflineEntry{File,Mime,Time,Size,StoredSize,KeepClass,Encoding}` |
 | `AppSettings.cs` | `settings.conf` store (`Init`, `GetBool`/`SetBool`, `GetInt`, `GetString`) |
+| `ReleaseUpdateChecker.cs` | GitHub release check; `MainForm.ShowUpdateNotification` |
 | `DebugLog.cs` | 300-line ring buffer (`D`/`W`/`E`/`Dump`/`Enabled`); no-op when off; disabling clears under lock |
 | `app.manifest`, `app.ico` | Win 10/11 support, icon |
 | `tests/StoreCheck/` | console store checks |
@@ -31,6 +32,8 @@ Data (`%LOCALAPPDATA%\STI eLMS Cache`): `settings.conf`, `WebView2\` (profile; H
 - `StartWebViewAsync` retries `InitializeWebViewAsync` only on user **Retry** (`ShowWebViewStartupError`). Init (guarded `_webViewInitializing`): environment with user-data folder, settings, events once, theme watcher, 2 s theme timer, navigate home.
 - `OnResize`: `TrySuspendAsync` when minimized; timer only while visible and not minimized (`OnVisibleChanged`/`UpdateThemeTimer`).
 - `OnFormClosing`: user close during crawl -> cancel, hide, tray; crawl finishing hidden sets `_exitRequested`, closes. `OnFormClosed`: stop timer/crawler, dispose tray, menu popups, WebView.
+
+Update check: `OnLoad` starts `ReleaseUpdateChecker` (immediately, then every 12 h while running): `GET api.github.com/repos/Bobcatnesti/STI-eLMS/releases/latest` (12 s timeout; failures silent), compares numbers in `tag_name` with the assembly version (dev `0.0.0` sees any release as newer). Once per tag (`last-update-notified.txt` in data dir): temporary tray icon + balloon (removed after 30 s); click opens release page. No install, no menu item.
 
 ## 3. Session and browsing
 
@@ -118,7 +121,7 @@ Perf: index parsed once on startup worker; `SortedSet` queue; hash dedupe; 80 KB
 - StoreCheck (`cd tests/StoreCheck; dotnet run -c Release`): links real `OfflineStore.cs`, `AppSettings.cs`, `DebugLog.cs`; writes GUID dir under `%TEMP%\opencode\storecheck`. Covers zstd round trip/reload, code-1, CRLF, byte totals, dedupe, raw, 6-column, shared-file eviction, self-eviction, deferred compaction, missing/corrupt payloads, `RemoveMatching`, `DemoteAll`, `ApplyLimit` (sort path), TTL-first, `Clear`, concurrency, settings defaults, `DebugLog` (6 assertions). Run manually after store changes.
 - `build-msi.ps1`: validates `major.minor.build` (first two <= 255, build <= 65535), stops running `STIeLMS.exe`, publishes `out/win-single`, WiX build, asserts `ProductVersion` = `-Version`, copies MSI, publishes `out/STIeLMS-setup.exe`. Prefers `%USERPROFILE%\.dotnet\dotnet.exe`.
 - MSI: per-machine `Program Files\STI eLMS`, stable `UpgradeCode`, per-version `ProductCode`, blocks downgrade; runtime check via directory + HKLM/HKCU; WebView2 only mentioned in message. Setup: extract to random temp, `msiexec /i` forwarding args, 30 min timeout.
-- CI `windows` matrix: x64/x86 `windows-latest`, arm64 `windows-11-arm`; .NET 8 + WiX 5.0.2; StoreCheck (x64/arm64); `build-msi.ps1 -Version 0.1.<run_number> -Arch`; install/uninstall (x64/arm64); uploads `out/win-single` (ZIP) + MSI/setup; release job repackages as per-arch ZIPs and installers.
+- CI `windows` matrix: x64/x86 `windows-latest`, arm64 `windows-11-arm`; .NET 8 + WiX 5.0.2; StoreCheck (x64/arm64); `build-msi.ps1 -Version 0.1.<run_number> -AppVersion <release tag minus v, may add .attempt> -Arch`; install/uninstall (x64/arm64); uploads `out/win-single` (ZIP) + MSI/setup; release job repackages as per-arch ZIPs and installers.
 
 ## 9. Maintenance tasks
 
@@ -129,7 +132,7 @@ Perf: index parsed once on startup worker; `SortedSet` queue; hash dedupe; 80 KB
 5. Packages: edit `PackageReference`, restore, commit lock file.
 6. Menu command: 16-aligned id, `OnHandleCreated`, `HandleSystemMenuCommand`, `SyncSystemMenuChecks`, `AddTrayCommand` + `SyncTrayMenuChecks`.
 7. WebView debug: `STIELMS_DEBUG_PORT` -> `--remote-debugging-port`; DevTools Debug builds only.
-8. Release: `build-msi.ps1 -Version x.y.z [-Arch]`; exe assembly version stays csproj `1.0.0`.
+8. Release: `build-msi.ps1 -Version x.y.z [-AppVersion] [-Arch]`; `-AppVersion` (default `-Version`) sets the exe assembly version the update check compares.
 
 ## 10. Gotchas and known limitations
 

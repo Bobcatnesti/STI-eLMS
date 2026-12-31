@@ -31,6 +31,7 @@ Prerequisites: MSI requires .NET 8 Desktop Runtime for its arch (registry HKLM/H
 - Profile: `%LOCALAPPDATA%\STI eLMS Cache\WebView2`; store: `...\offline-cache`; settings: `...\settings.conf` (Android keys).
 - Crawler: background, few workers, polite delay, rate-limit backoff; finished courses excludable.
 - Failed navigation (not cancel): "You're offline and this page isn't cached yet." + **Retry**. Cached pages served in cache-first or offline.
+- Tray balloon when a newer GitHub release exists (launch + every 12 h); click opens the release page; install manually.
 - External links: default browser; only `http`/`https`/`mailto`; failure dialog with **Copy link** / **Open inside the app** (user-picked only).
 - Debug logging off by default; disabling clears.
 
