@@ -19,6 +19,7 @@ Set signing team, run on simulator/device.
 - Persistent session (cookies, local storage, WebKit HTTP cache). Entra ID stays in-app; other hosts -> Safari (failure alert: Copy Link / open inside for web). `_blank` loads in same view.
 - Floating menu (top right): Refresh, Cache site / Stop caching, Cache-first, Data saver, Wi-Fi Cache only, Auto-crawl dashboard, What to cache (16), Cache limit (100 MB - 8 GB), Clear cache, Debug logging + log sheet (Share/Save; disabling clears).
 - Defaults: all cache types except Finished course; auto-crawl off.
+- Updates: asks notification permission at launch; checks GitHub Releases at launch and periodically; notifies once per new version; never installs.
 - Wi-Fi only requires `.wifi`/`.wiredEthernet`. Crawl runs foreground only (iOS suspends).
 - Saved debug logs: app Documents (visible in Files).
 - Offline view is best-effort (no `https` interception): single cached HTML page after a failed load, may lack styles/images; an emergency view, not an offline browser.
