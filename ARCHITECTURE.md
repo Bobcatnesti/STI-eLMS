@@ -17,7 +17,7 @@ Five native clients wrap https://elms.sti.edu/ using each platform's WebView. Th
 - STI / NeoLMS and Microsoft Entra sign-in hosts remain in the embedded WebView; other links use the system browser or an explicit fallback dialog.
 - The crawler is narrower than the browser: HTTPS only, on elms.sti.edu and *.sti.edu. Session cookies are sent only to eligible STI hosts and must be re-scoped after redirects.
 - Crawl priority is course content, messages, notifications, to-do, calendar, files, finished courses, then other pages. Requests are throttled (750 ms) and back off on HTTP 429/503.
-- The normal crawl caps are 20,000 stored pages and 100,000 discovered URLs; worker count and caps are reduced on low-memory devices.
+- Normal caps are 20,000 stored pages and 100,000 discovered URLs. Android and iOS lower worker counts and caps on low-memory devices; the other ports use their configured worker policy.
 - A cached URL is traversed from its stored content rather than refreshed from the network. Pages can therefore become stale until evicted or cleared.
 - The site may invalidate another login for the same account. Run one authenticated app session at a time.
 
@@ -47,7 +47,7 @@ Eviction runs only when space is needed: entries older than 30 days rank first, 
 
 ## Settings contract
 
-The shared keys are cache_first, block_images, wifi_only, auto_crawl, cache_limit_mb, debug_log, last_user_id and 16 cache_* category toggles. Defaults: cache_first, block_images, auto_crawl and debug_log off; wifi_only on; cache_limit_mb = 500. auto_crawl must remain off by default.
+The shared keys are cache_first, block_images, wifi_only, auto_crawl, cache_limit_mb, debug_log, last_user_id and 16 cache_* toggles: enrolled, finished, messages, notifications, todo, calendar, files, other_pages, images, styles, scripts, docs, pdf, video, audio and large_files. Defaults: cache_first, block_images, auto_crawl and debug_log off; wifi_only on; cache_limit_mb = 500. auto_crawl must remain off by default.
 
 ## Offline behavior
 

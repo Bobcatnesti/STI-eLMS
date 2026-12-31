@@ -1,6 +1,6 @@
 # STI eLMS
 
-Native clients for STI's NeoLMS at https://elms.sti.edu/. Five platform implementations share a storage and behavior contract; there is no shared runtime. Android is the primary port.
+Unofficial native clients for STI's NeoLMS at https://elms.sti.edu/. Five platform implementations share a storage and behavior contract; there is no shared runtime. Android is the primary port.
 
 | Platform | Implementation | CI artifacts |
 | --- | --- | --- |

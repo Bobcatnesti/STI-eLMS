@@ -69,8 +69,8 @@ Current account switching demotes old entries to keep class -1; it does not isol
 
 | Issue | Evidence in current code | Required result |
 | --- | --- | --- |
-| Android queue pruning classifies URLs before fetching MIME | android/.../SiteCrawler.java, pruneQueue() uses guessMime() | Do not discard extensionless pages based on a guessed Documents MIME; filter after response classification. |
-| Windows category accounting lacks Finished and Large-file mappings | windows/.../MainForm.cs, CacheKeyFor() | Usage, Delete/Keep and pruning must map stored entries consistently with the 16 menu toggles. |
+| Android queue pruning classifies URLs before fetching MIME | android/app/src/main/java/ph/sti/elmscache/SiteCrawler.java, pruneQueue() uses guessMime() | Do not discard extensionless pages based on a guessed Documents MIME; filter after response classification. |
+| Windows category accounting lacks Finished and Large-file mappings | windows/STIeLMSCache.Win/MainForm.cs, CacheKeyFor() | Usage, Delete/Keep and pruning must map stored entries consistently with the 16 menu toggles. |
 | Account switch leaves prior content readable | Android, Windows, Linux and Apple store demote paths | Bind reads to the active account or clear old-account content before serving. |
 | Cached URLs are not refreshed | Crawler skips network fetch for existing store entries | Add an age/validator policy; preserve priority traversal and avoid unnecessary requests. |
 
