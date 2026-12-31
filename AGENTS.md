@@ -27,7 +27,7 @@ Read before editing: `ARCHITECTURE.md` (design, store format, settings keys), `M
 
 - Linux needs GTK3, WebKitGTK 4.1, libsoup 3, libzstd dev; Apple needs macOS, Xcode 15+, XcodeGen. Neither builds on plain Windows: use Linux host / macOS runner.
 - Before push run CI-covered checks: Windows StoreCheck, `make check`, Android store check. Apple: CI `xcodebuild` is the only compile check, so Swift is validated only after push.
-- Versions derive from CI run number (tag `v0.1.<run_number>`, MSI `0.1.<run_number>`, `.deb` `1.0.<run_number>`), except Android: `android/app/build.gradle.kts`.
+- CI injects every version from the run number (`v0.1.<run_number>`; details: `MAINTENANCE.md`); in-repo values are local defaults. Update checkers compare against them.
 
 ## Layout
 

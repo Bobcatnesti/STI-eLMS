@@ -31,7 +31,7 @@ In-app background worker walking the site with the logged-in session, feeding th
 - Fetch: same-site `*.sti.edu` only; `https` only on Android/Linux, also `http` on Windows/Apple; cookies only to `*.sti.edu`; 750 ms politeness delay; 30 s back-off on 429/503 (Linux/Apple drop a URL after 3 retries; Android/Windows requeue uncapped); skip logout/delete URLs; caps 20000 pages / 100000 seen (Android/Apple low-memory: 4000/15000, longer delay).
 - Session expiry: fetch ending on a Microsoft login or `/log_in` URL stops the crawl. One active session per account: another login kicks the app; cache kept, later crawl resumes.
 - Incremental: cached URLs not re-downloaded, links still walked.
-- Background: Android foreground service, Windows tray, Linux worker threads, iOS/macOS suspended.
+- Background: Android foreground service, Windows tray, Linux worker threads, iOS suspended, macOS none dedicated.
 - Cancel stops workers, keeps stored data.
 
 ## Layer 3: offline store
@@ -46,10 +46,14 @@ Same on-disk format everywhere.
 
   `encoding` optional (old six-column indexes load); all parsers ignore trailing `\r` (CRLF). `size` = uncompressed bytes. Linux also bounds decompression with it; Linux/Apple count the limit against it, Android/Windows against payload file length.
 - Payloads: named by SHA-1 of stored bytes (cross-URL dedupe); deleted only when unreferenced.
-- Encoding: `0` raw, `1` legacy compressed, `2` zstd + eLMS dictionary. Code 1 = gzip (RFC 1952), zlib (RFC 1950) or raw deflate (RFC 1951) by writer: Apple writes raw deflate; Linux gzip when no dictionary; Android/Windows write only 0 or 2. Linux/Android/Windows read all three; Apple reads own zlib and gzip, not raw deflate. Compress text types (HTML, CSS, JS, JSON, XML, SVG) only if smaller; images, video, audio, PDF, ZIP stored raw. Apple's Compression framework has no dictionary API: writes 1, cannot read 2.
+- Encoding: `0` raw, `1` legacy compressed, `2` zstd + eLMS dictionary. Code 1 = gzip (RFC 1952), zlib (RFC 1950) or raw deflate (RFC 1951) by writer: Apple writes raw deflate (code comments say zlib); Linux gzip when no dictionary; Android/Windows write only 0 or 2. Linux/Android/Windows read all three; Apple reads raw deflate and gzip, not zlib-wrapped. Compress text types (HTML, CSS, JS, JSON, XML, SVG) only if smaller; images, video, audio, PDF, ZIP stored raw. Apple's Compression framework has no dictionary API: writes 1, cannot read 2.
 - Dictionary: `assets/elms-dict.zstd`, trained on eLMS text (lookup path: platform guides). Benchmark (400 real pages, 100 held out): zstd+dict 90.4% smaller than gzip; final 256 KB fastcover dict 94.3% smaller.
 - Limit: default 500 MB, range 100 MB - 8 GB. Eviction only when space is needed (no timers): entries older than 30 days (TTL) first; then by keep class (finished courses, other pages, files, calendar, to-do, notifications, messages, enrolled courses), oldest first within class. Account switch demotes all entries to keep class `-1` (previous account evicted first).
 - Concurrency (crawl workers + UI): Linux one GLib mutex; Apple one `NSLock`; Android `synchronized` + `ConcurrentHashMap` index; Windows `_lock` (index, never held during file I/O) + `_ioLock` (payload/index writes), order `_ioLock` then `_lock`.
+
+## Update check
+
+Every port asks `api.github.com/repos/Bobcatnesti/STI-eLMS/releases/latest` (no eLMS data or cookies sent), compares with its built version, notifies once per tag, never installs. Schedule: Android launch + daily job + menu item; iOS launch/timer + background refresh; macOS launch, activation, 12 h; Windows/Linux launch + 12 h.
 
 ## Settings
 
@@ -76,7 +80,7 @@ Menu: Android floating button, Windows system menu, Linux toolbar menu, iOS/macO
 | Linux | `~/.local/share/STIeLMSCache` + `~/.cache/STIeLMSCache` | `~/.local/share/STIeLMSCache/offline-cache` | `~/.local/share/STIeLMSCache/settings.conf` |
 | iOS/macOS | default WKWebsiteDataStore | `Application Support/STIeLMSCache/offline-cache` | UserDefaults |
 
-Linux honors XDG vars. Uninstall / clear app data removes everything; nothing sent elsewhere.
+Linux honors XDG vars (+ `~/.config/STIeLMSCache` for the update marker). Mobile uninstall / clear data removes everything; desktop uninstall (MSI, `.deb`, deleting the app) leaves user data. Only non-browsing request added by the apps: the update check.
 
 ## Data flow
 
@@ -95,7 +99,7 @@ Linux honors XDG vars. Uninstall / clear app data removes everything; nothing se
 | Crawler | `SiteCrawler.java` | `SiteCrawler.cs` | `site_crawler.c` | `SiteCrawler.swift` |
 | Background | `CrawlService.java` | tray | threads | none |
 | Settings | `MainActivity` prefs | `AppSettings.cs` | `settings.c` | `Settings.swift` |
-| Compression | zstd+dict | zstd+dict | zstd+dict | zlib |
+| Compression | zstd+dict | zstd+dict | zstd+dict | raw deflate |
 | Tests | `tools/storecheck` | `tests/StoreCheck` | `tests/*.c`, `make check` | none |
 
 ## Trade-offs

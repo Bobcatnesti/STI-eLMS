@@ -15,7 +15,7 @@ Dev machine is Windows: Apple builds only in CI (unsigned), so beyond compilatio
 
 ## CI and releases
 
-`.github/workflows/build-release.yml`: on push to `main` with any non-Markdown change, or `workflow_dispatch`; publishes a GitHub release when all build jobs succeed.
+`.github/workflows/build-release.yml`: on push to `main` with any non-Markdown change, PRs to `main` (build only), or `workflow_dispatch`; publishes a GitHub release when all build jobs succeed.
 
 | Job | Runner | Output |
 | --- | --- | --- |
@@ -24,22 +24,28 @@ Dev machine is Windows: Apple builds only in CI (unsigned), so beyond compilatio
 | `linux` (x64, arm64) | ubuntu-latest / ubuntu-24.04-arm | raw binary + `.deb` |
 | `flatpak` (x86_64, aarch64) | ubuntu-latest / ubuntu-24.04-arm | `.flatpak` |
 | `ios`, `macos` | macos-26-intel | iOS universal simulator ZIP + unsigned ARM64 IPA; universal DMG |
-| `release` | ubuntu-latest | renames artifacts to `STIeLMS-<tag>-<asset>` (e.g. `windows-x64.msi`, `linux-arm64.deb`, `android-universal.apk`, `macos.dmg`, `x86_64.flatpak`), publishes |
+| `release` | ubuntu-latest | renames artifacts to `STIeLMS-<tag>-<asset>` (e.g. `windows-x64.msi`, `linux-arm64.deb`, `android-universal.apk`, `android-universal-debug.apk`, `macos.dmg`, `x86_64.flatpak`; raw `linux-x86_64`, `linux-arm64`), writes `SHA256SUMS`, publishes |
 
 - ARM64 legs cost Actions minutes on private repos but yield real (not cross-compiled) ARM64 builds.
-- Checks: Windows runs StoreCheck + MSI install/uninstall (both skipped on x86: runtime absent on x64 runner); Linux runs `make check` (incl. Xvfb GUI smoke), verifies `.deb` arch; Android verifies four ABIs, runs store check (`run.ps1` works on Linux pwsh 7); Apple asserts both slices with `lipo`. Apple has no tests. Run CI-skipped checks locally.
+- Checks: Windows runs StoreCheck + MSI install/uninstall (both skipped on x86: runtime absent on x64 runner); Linux runs release-script tests (`packaging/release/test-*.sh`), `make check` (incl. Xvfb GUI smoke), verifies `.deb` arch; Android verifies four ABIs, runs store check (`run.ps1` works on Linux pwsh 7); Apple asserts both slices with `lipo`. Apple has no tests. Run CI-skipped checks locally.
 - Tag: `v0.1.<run_number>` (`.<run_attempt>` on retries) from `RELEASE_TAG`.
 - `workflow_dispatch` input `allow_partial_release` publishes despite failures, skipping missing artifacts: verify the run.
-- Release body (generated): commits since previous `v0.1.*` tag, download matrix (arch rows; Windows, Debian / Ubuntu, Flatpak, Android, iOS, macOS columns), platform notes. Edit matrix/notes in the release-note generator; its test runs in Linux x64 job. Changelog needs `fetch-depth: 0` in release checkout. Raw binaries built on Ubuntu; `.deb` targets Debian/Ubuntu family.
+- Release body (generated): GitHub-generated notes since previous `v0.1.*` tag (fallback `git log`), download matrix (arch rows; Windows, Debian / Ubuntu, Flatpak, Android, iOS, macOS columns), platform notes. Edit matrix/notes in `packaging/release/generate-release-notes.sh`; its test runs in Linux x64 job. Changelog needs `fetch-depth: 0` in release checkout. Raw binaries built on Ubuntu; `.deb` targets Debian/Ubuntu family.
 
 ### Versioning
 
-- Tag `v0.1.<run_number>`.
-- MSI ProductVersion `0.1.<run_number>`; must increase or install fails ("A newer version is already installed").
-- `.deb` `1.0.<run_number>`.
-- Android: fixed `versionCode`/`versionName` in `android/app/build.gradle.kts`.
-- Flatpak: unversioned (`packaging/linux/ph.sti.elmscache.yml`); identified by release filename.
-- Manual MSI: `packaging/windows/build-msi.ps1 -Version <v> -Arch x64|x86|arm64`.
+All set by CI; repo values are local defaults.
+
+| Target | CI value | Local default |
+| --- | --- | --- |
+| Tag (`RELEASE_TAG`) | `v0.1.<run_number>[.<run_attempt>]` | - |
+| MSI ProductVersion | `0.1.<run_number>`; must increase ("A newer version is already installed") | `-Version` 0.1.0 |
+| Windows exe | tag minus `v` (`-AppVersion`) | 0.0.0 |
+| Linux binary, `.deb`, Flatpak | tag minus `v` (`APP_VERSION`; manifest rewritten by `sed`) | `0.0.0-dev` |
+| Android `versionCode` / `versionName` | `run_number*100+attempt` / tag minus `v` | 1 / `0.0.0-dev` |
+| iOS/macOS | `MARKETING_VERSION` `0.1.<run_number>`, build = run number, `STI_ELMS_RELEASE_TAG` = tag | `project.yml` |
+
+Manual MSI: `packaging/windows/build-msi.ps1 -Version <v> -Arch x64|x86|arm64`.
 
 ## Tests
 
