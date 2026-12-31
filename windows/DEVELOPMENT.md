@@ -118,7 +118,7 @@ Perf: index parsed once on startup worker; `SortedSet` queue; hash dedupe; 80 KB
 - StoreCheck (`cd tests/StoreCheck; dotnet run -c Release`): links real `OfflineStore.cs`, `AppSettings.cs`, `DebugLog.cs`; writes GUID dir under `%TEMP%\opencode\storecheck`. Covers zstd round trip/reload, code-1, CRLF, byte totals, dedupe, raw, 6-column, shared-file eviction, self-eviction, deferred compaction, missing/corrupt payloads, `RemoveMatching`, `DemoteAll`, `ApplyLimit` (sort path), TTL-first, `Clear`, concurrency, settings defaults, `DebugLog` (6 assertions). Run manually after store changes.
 - `build-msi.ps1`: validates `major.minor.build` (first two <= 255, build <= 65535), stops running `STIeLMS.exe`, publishes `out/win-single`, WiX build, asserts `ProductVersion` = `-Version`, copies MSI, publishes `out/STIeLMS-setup.exe`. Prefers `%USERPROFILE%\.dotnet\dotnet.exe`.
 - MSI: per-machine `Program Files\STI eLMS`, stable `UpgradeCode`, per-version `ProductCode`, blocks downgrade; runtime check via directory + HKLM/HKCU; WebView2 only mentioned in message. Setup: extract to random temp, `msiexec /i` forwarding args, 30 min timeout.
-- CI `windows` matrix: x64/x86 `windows-latest`, arm64 `windows-11-arm`; .NET 8 + WiX 5.0.2; StoreCheck (x64/arm64); `build-msi.ps1 -Version 0.1.<run_number> -Arch`; install/uninstall (x64/arm64); uploads `out/win-single` (ZIP) + MSI/setup.
+- CI `windows` matrix: x64/x86 `windows-latest`, arm64 `windows-11-arm`; .NET 8 + WiX 5.0.2; StoreCheck (x64/arm64); `build-msi.ps1 -Version 0.1.<run_number> -Arch`; install/uninstall (x64/arm64); uploads `out/win-single` (ZIP) + MSI/setup; release job repackages as per-arch ZIPs and installers.
 
 ## 9. Maintenance tasks
 

@@ -25,9 +25,9 @@ Prerequisites: MSI requires .NET 8 Desktop Runtime for its arch (registry HKLM/H
 
 ## Usage
 
-- No toolbar: all controls in the system menu (`Alt+Space`): Refresh, cache site, stop, cache-first, data saver, Auto-crawl, Wi-Fi only, what to cache, cache limit, clear cache, debug log.
+- No toolbar: all controls in the system menu (`Alt+Space`): Refresh, cache site, stop, cache-first, data saver, Auto-crawl, Wi-Fi only, what to cache, cache limit (default 500 MB, 100 MB-8 GB), clear cache, debug log (view/save). Check marks show state.
 - Close during crawl -> tray (same commands + Show window, Exit; double-click restores); exits when crawl finishes hidden. Otherwise close quits.
-- Status shown in title bar. Minimized window is suspended.
+- Status shown in title bar (e.g. "Caching: 12 cached, 40 queued", "Paused - waiting for Wi-Fi"). Minimized window is suspended.
 - Profile: `%LOCALAPPDATA%\STI eLMS Cache\WebView2`; store: `...\offline-cache`; settings: `...\settings.conf` (Android keys).
 - Crawler: background, few workers, polite delay, rate-limit backoff; finished courses excludable.
 - Failed navigation (not cancel): "You're offline and this page isn't cached yet." + **Retry**. Cached pages served in cache-first or offline.
