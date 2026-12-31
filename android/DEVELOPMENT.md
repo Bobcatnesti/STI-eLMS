@@ -27,7 +27,7 @@ Primary target. Single-Activity Java app (`ph.sti.elmscache`), `WebView` on `htt
 1. Read `SharedPreferences("settings")`; `DebugLog.setEnabled`.
 2. Create WebView in try/catch; `RuntimeException` (engine missing/disabled) -> `buildWebViewUnavailableView()`, return before touching `CookieManager`.
 3. WebView debugging in debug builds only.
-4. Get singleton `OfflineStore`, warm on `store-preload` (`store.count()`); after the WebView check so a broken engine never loads the dictionary.
+4. Get singleton `OfflineStore`, warm on `store-preload` (`store.count()`) so the first WebView request skips index parse; after the WebView check so a broken engine never loads the dictionary.
 5. Build views: WebView, progress bar, offline view, floating button, side handle.
 6. `configureWebView()`; restore `savedInstanceState` else load `HOME_URL`.
 
@@ -55,7 +55,7 @@ Navigation (`handleUrl`, via both `shouldOverrideUrlLoading` variants):
 
 Cookie flush: max every 30 s on page finish (`flushCookiesIfDue`) and always `onPause`.
 
-Interception (`shouldInterceptRequest`): GET http(s) only. If `cache_first` or offline -> `offlineStore.open(url)`; null -> network (offline fails -> error callback). `isOnline()` memoized 1 s (`NETWORK_CHECK_TTL_MS`, volatile). `open` returns `WebResourceResponse` with stored MIME, `UTF-8` for textual (`isTextualMime`: `text/*`, HTML, XML, JSON, JS, CSS, SVG); decodes while reading (no `Content-Encoding`). "Clear cache" clears WebView HTTP cache and store.
+Interception (`shouldInterceptRequest`): GET http(s) only. If `cache_first` or offline -> `offlineStore.open(url)`; null -> network (offline fails -> error callback). `isOnline()` memoized 1 s (`NETWORK_CHECK_TTL_MS`, volatile; IO threads call it per resource). `open` returns `WebResourceResponse` with stored MIME, `UTF-8` for textual (`isTextualMime`: `text/*`, HTML, XML, JSON, JS, CSS, SVG); decodes while reading (no `Content-Encoding`). "Clear cache" clears WebView HTTP cache and store.
 
 `onPageFinished`:
 

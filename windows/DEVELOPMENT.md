@@ -37,7 +37,7 @@ Data (`%LOCALAPPDATA%\STI eLMS Cache`): `settings.conf`, `WebView2\` (profile; H
 - `IsInternal` (+ subdomains): `sti.edu`, `neolms.com`, `microsoftonline.com`, `microsoftonline-p.com`, `microsoft.com`, `live.com`, `office.com`, `msauth.net`, `msftauth.net`, `windows.net`; else cancel in `OnNavigationStarting`, open externally.
 - `StartCrawl`: JS `a[href="/log_in/form"]` -> "Log in to eLMS first". `RefreshCookiesAsync` builds `name=value; ...`; `cookieProvider` returns it only for https `sti.edu`/`*.sti.edu` (`IsStiCookieHost`).
 - `HandleNavigationCompletedAsync`: `/log_in`, `login.microsoftonline` or login link on home -> `StopCrawlForLogout` (clears `_autoCrawlStarted`).
-- `user_dashboard`: regex `/user/(show|information|enrolled|completed)/(\d+)`; differs from stored `last_user_id` -> `DemoteAll(-1)` + clear WebView disk cache; write id only on change. Auto-crawl once per session if `AutoCrawl`.
+- `user_dashboard`: regex `/user/(show|information|enrolled|completed)/(\d+)`; differs from stored `last_user_id` -> `DemoteAll(-1)` + clear WebView disk cache; write id only on change (else every dashboard visit rewrites `settings.conf`). Auto-crawl once per session if `AutoCrawl`.
 - Interception (`WireWebViewEvents`: filter `*`/all; `OnWebResourceRequested` on UI thread): GET only. `block_images`: image not in store -> `204`. Cache-first or `!SiteCrawler.HasInternet()` -> `Open(url)`; hit -> `200 OK` + stored `Content-Type`; miss -> network.
 - `OnNavigationCompleted`: failure except `OperationCanceled` -> offline panel (Retry hides + reloads), even if page is cached.
 - External (`OnNewWindowRequested`/`OnNavigationStarting` -> `OpenExternal`): http/https/mailto; failure `ShowExternalLinkFailed` (Copy link; web: Open inside, one-shot `ConsumeOpenInside`).
@@ -66,19 +66,19 @@ Finished: 5+ digit ids from course/class/lesson links on `/user/completed/` page
 
 ## 5. Offline store
 
-`Lazy` singleton at `offline-cache` (internal dir ctor = test seam). Index: `url \t file \t mime \t time(Unix ms) \t size(plain) \t keepClass \t encoding` (0 raw, 1 legacy gzip/zlib/deflate, 2 zstd-dict); 5/6-column lines: keepClass 0, raw; unknown encoding = raw; invariant culture. `Bytes`/limit use payload file length. Payload name = lowercase SHA-1 of stored bytes (dedupe).
+`Lazy` singleton at `offline-cache` (internal dir ctor = test seam). Index: `url \t file \t mime \t time(Unix ms) \t size(plain) \t keepClass \t encoding` (0 raw, 1 legacy gzip/zlib/deflate, 2 zstd-dict); 5/6-column lines: keepClass 0, raw; unknown encoding = raw; invariant culture (shared format never follows machine locale). `Bytes`/limit use payload file length. Payload name = lowercase SHA-1 of stored bytes (dedupe).
 
 - Compression: textual (`text/`, html, xml, json, javascript, css, svg) zstd 3 + embedded dict if smaller; else raw. `[ThreadStatic]` contexts (not thread-safe; dict load dominates). Code 1 sniffed.
-- `LimitBytes = max(1, CacheLimitMb) * 1 MB` (default 500), snapshotted per `Put`. Eviction: older than 30 days (`TtlMs`), then keep class, then oldest; only when over limit or `ApplyLimit`. `Put` rejects > limit. Inflation cap `max(64 MB, LimitBytes)`; rented `ArrayPool<byte>`.
+- `LimitBytes = max(1, CacheLimitMb) * 1 MB` (default 500), snapshotted once per `Put` so put and its eviction agree if the setting changes mid-call. Eviction: older than 30 days (`TtlMs`), then keep class, then oldest; only when over limit or `ApplyLimit`. `Put` rejects > limit. Inflation cap `max(64 MB, LimitBytes)` (corrupt/hostile file can't OOM); rented `ArrayPool<byte>`.
 - `EnsureLoaded`: parse under I/O lock, tolerate CRLF, require 40 lowercase hex names (path safety), skip bad lines, sweep unreferenced, drop missing payloads; failed read retried next call.
 - `Put`: compress/hash unlocked; under `_ioLock`: atomic thread-suffixed temp write (skip if hash exists), index update, evict, append line, delete unreferenced, compact when stale > `max(64, live/4)`. Self-eviction -> false, no line. Eviction: linear victim scan, full sort after 32.
 - Locks: `_lock` (index; never during I/O), `_ioLock` (writes); order `_ioLock` -> `_lock` (`Put`, `RemoveMatching`, `Clear`). Reads take `_lock` only, open with `FileShare.Read | FileShare.Delete`.
-- `Open`: stream + MIME; raw = `FileStream`, compressed inflated to `MemoryStream` (WebView2 needs seekable `IStream`). `Open`/`Read` share `Decode`. No age check when serving; always `200 OK`.
+- `Open`: stream + MIME; raw = `FileStream`, compressed inflated to `MemoryStream` (WebView2 needs seekable `IStream`). `Open`/`Read` share `Decode` so serving and crawling can't drift. No age check when serving; always `200 OK`.
 - Users: `Has`/`Open` interception; `Read`/`MimeOf`/`Put` crawler; `VisitEntries` sizes; `RemoveMatching` prune; `DemoteAll` account switch; `ApplyLimit` dialog; `Clear` menu.
 
 ## 6. Settings and menu
 
-`settings.conf` `key=value` (Android keys), invariant ints. `Save`: temp + `File.Replace`/`Move`; failures logged, value kept in memory; if `Init` failed, memory only.
+`settings.conf` `key=value` (Android keys), invariant ints. `Save`: temp + `File.Replace`/`Move` (crash can't truncate); failures logged, value kept in memory; if `Init` failed, memory only.
 
 | Key | Property | Default |
 | --- | --- | --- |
@@ -141,4 +141,5 @@ Perf: index parsed once on startup worker; `SortedSet` queue; hash dedupe; 80 KB
 - Link extraction assumes UTF-8 (stored bytes untouched).
 - No age check when serving (old pages still served offline).
 - Data saver blocks only uncached images; non-GET never intercepted/crawled.
-- Demoted (`-1`) entries stay readable until evicted.
+- "Large files" is only a crawler cap toggle; no stored bytes of its own.
+- Demoted (`-1`) entries stay on disk and readable until evicted (deliberate trade-off noted in code).

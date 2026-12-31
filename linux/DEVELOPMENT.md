@@ -36,7 +36,7 @@ Makefile: `PKGS := gtk+-3.0 webkit2gtk-4.1 libsoup-3.0`; flags `-O3 -flto -DNDEB
 2. Disable GTK animations; screen-level `GtkCssProvider` (`chrome_css`).
 3. Create data/cache dirs `STIeLMSCache` (0700).
 4. `settings_init`, debug log, `OfflineStore` (`cache_limit_mb`, 500), `offline_render_dir=<data>/offline-render`.
-5. `WebKitWebsiteDataManager` + `WebKitWebContext`; failure -> `report_engine_unavailable()`, quit.
+5. `WebKitWebsiteDataManager` + `WebKitWebContext`; failure -> `report_engine_unavailable()`, quit (no NULL deref).
 6. WebView: JS, local storage/db, page cache; no smooth scrolling; media needs gesture.
 7. Signals: `decide-policy`, `create`, `load-failed`, `load-changed`, `web-process-terminated`, `download-started`.
 8. Message handler `stielmsTheme`; inject `THEME_WATCH_SCRIPT` at document start (top frames).
@@ -99,6 +99,8 @@ Makefile: `PKGS := gtk+-3.0 webkit2gtk-4.1 libsoup-3.0`; flags `-O3 -flto -DNDEB
 `settings.conf`: `key=value`, split on `=`, stripped, last wins. `get_bool`: only literal `true`; `get_int`: strict `g_ascii_strtoll` (fallback on garbage), clamped to `gint`; `get_string` returns copy. Setters rewrite whole file under lock. Defaults: `cache_first`/`block_images`/`auto_crawl`/`debug_log` false, `wifi_only` true, `cache_limit_mb` 500, `last_user_id` "", 16 `cache_*` true except `cache_finished`, `cache_video` (`site_crawler_default_for`).
 
 Menu (`build_menu`; `sync_menu_checks` on `show`; `syncing_menu` suppresses callbacks), callbacks `on_menu_<name>`: `refresh`; `cache_site` (login gate); `stop_caching` (sensitive while running); `cache_first`; `data_saver` (reload); `auto_crawl` (starts if idle); `wifi_only` (next start); `cache_item` (persist, prune queue, Delete/Keep); `cache_limit` (100-8000 MB step 100, `set_limit`); `clear_cache` (`cache-clear` thread `clear_store_worker`, clear WebKit cache, reload); `debug_logging`; `debug_log` (dump + state, save). Delete uses `cache-delete` thread `delete_matching_worker`; both hold own store ref. Usage labels walk whole index under lock per menu open (main UI cost on huge cache).
+
+Keep for perf: content-hash dedupe, per-thread zstd contexts, streaming body caps, fast-path eviction, lazy index load, cookie refresh <= 1 per 30 s, compress only if smaller. Menu usage aggregation walks the whole index under the store lock on every menu open (main UI cost on large caches).
 
 ## 9. Concurrency, build, test, CI
 

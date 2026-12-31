@@ -24,7 +24,7 @@ Frameworks: UIKit, WebKit (`WKDownload`, `WKContentRuleList`, `WKHTTPCookieStore
 
 ## 2. Lifecycle
 
-App `init()`: touch `NetworkMonitor.shared` (first path update async; early crawl would read offline, A2-03); utility queue: `clearPreviewFiles()` then `preload()` (parse index); `DebugLog.enabled = Settings.debugEnabled`. `WindowGroup { ContentView() }`; `@StateObject` `AppModel`, `WebController`; `@State` crawler + latches. No background task handling.
+App `init()`: touch `NetworkMonitor.shared` (first path update async; early crawl would read offline, A2-03); utility queue: `clearPreviewFiles()` then `preload()` (parse index off main; menu reads store for size labels); `DebugLog.enabled = Settings.debugEnabled`. `WindowGroup { ContentView() }`; `@StateObject` `AppModel`, `WebController`; `@State` crawler + latches. No background task handling.
 
 ## 3. WebView
 
@@ -32,10 +32,10 @@ App `init()`: touch `NetworkMonitor.shared` (first path update async; early craw
 - UA: `navigator.userAgent` at startup; `fallbackUserAgent` until then.
 - Delegate witnesses `nonisolated`, hop with `Task { @MainActor }` (Swift 5.9 warning, Swift 6 error).
 - `isInternal` (suffix or subdomain): `sti.edu`, `neolms.com`, `microsoftonline.com`, `microsoftonline-p.com`, `microsoft.com`, `live.com`, `office.com`, `msauth.net`, `msftauth.net`, `windows.net`. External -> `UIApplication.shared.open`; unhandled -> alert (Copy Link, Open in App for http(s), Cancel). `InAppNavigation`: locked one-shot allowance. Only http/https/mailto/tel/sms (`isSafeExternalScheme`); others logged, ignored.
-- `decidePolicyFor`: records `lastRequestedURL` for loaded main-frame navigations (not `file:`, not external), `lastRemoteURL` only if `isSTIURL` (`sti.edu`/subdomain; login hosts never crawl seeds). Allows `file:`. `shouldPerformDownload` -> `.download`. Non-displayable main-frame MIME -> download.
+- `decidePolicyFor`: records `lastRequestedURL` for loaded main-frame navigations (not `file:`, not external), `lastRemoteURL` only if `isSTIURL` (`sti.edu`/subdomain; login hosts never crawl seeds). Allows `file:`. `shouldPerformDownload` -> `.download`. Non-displayable main-frame MIME -> download (subframe responses never).
 - `_blank`: `createWebViewWith` loads the original request (keeps POST) with same cache policy, returns nil.
 - Downloads -> `Documents/Downloads`, `name (1).ext`; `NSLock`-reserved until done (WebKit creates file after callback). Status "Downloading ..."/finished/failed; non-sticky clears 4 s.
-- `didFinish`: clear offline, reset crash count, publish `currentURL`, theme probe, update `lastRemoteURL`, account check. WebContent terminate: reload; 3rd consecutive -> "Browser engine stopped" alert.
+- `didFinish`: clear offline, reset crash count, publish `currentURL`, theme probe, update `lastRemoteURL`, account check. WebContent terminate: reload; 3rd consecutive -> "Browser engine stopped" alert, no loop (engine ships with iOS; nothing to reinstall).
 - Theme: MutationObserver (150 ms), effective bg luminance (ancestors alpha-composited from white; `0.299R+0.587G+0.114B` < 0.5 = dark), posts on change; `applyPageTheme` overrides window/root VC `userInterfaceStyle`; page scripts inject dark scrollbars.
 - Login check `loginCheckScript`: `a[href="/log_in/form"]` -> loggedout; errors = logged in (crawler self-stops).
 - Account: dashboard `userIdScript` (`/user/(show|information|enrolled|completed)/<id>`); non-empty different `lastUserId` -> `accountNotice`, `demoteAll(keepClass: -1)` (utility), `clearBrowserCache(reload: false)` (else cache-first serves old account), then save id.
