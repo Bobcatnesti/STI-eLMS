@@ -1,16 +1,17 @@
 # Open work
 
-Items are proposals or source-confirmed defects, not completed fixes. Each item states its status explicitly. Do not mark an item implemented until code changes and relevant tests are verified.
+Items below are required fixes or source-confirmed defects, not completed fixes. Each item states its status explicitly. Do not mark an item implemented until code changes and relevant tests are verified.
 
 ## Status vocabulary
 
 - **Confirmed issue** — current source demonstrates the behavior or gap.
-- **Suggested design** — recommended approach; not implemented or yet approved.
+- **Required fix** — required implementation work; not yet implemented.
+- **Suggested policy** — optional policy recommendation, not an implemented change.
 - **Implemented** — code change exists and has passed its stated verification. No item in this file currently has this status.
 
 ## P0 — Encrypt local data at rest
 
-**Status: confirmed security gap. Suggested design; not implemented.** The current store uses compression and SHA-1 content filenames, not encryption or authenticated integrity.
+**Status: confirmed security gap; required fix, not implemented.** The current store uses compression and SHA-1 content filenames, not encryption or authenticated integrity.
 
 ### Scope and threat model
 
@@ -27,7 +28,7 @@ Encrypt and authenticate:
 
 The WebView profile is a separate security boundary. Cookies, local storage and HTTP cache need a platform-by-platform audit and supported OS/engine protection. Do not claim the whole app is encrypted until this is assessed.
 
-### Suggested store cryptography
+### Required store cryptography
 
 - AES-256-GCM for payloads and metadata; compress before encryption.
 - Generate keys with platform cryptographic APIs. Use a unique 96-bit nonce per encryption under a key; store nonce and tag in a versioned envelope.
@@ -35,7 +36,7 @@ The WebView profile is a separate security boundary. Cookies, local storage and 
 - Use HMAC-SHA-256 with an account-scoped key for content identifiers. Current SHA-1 filenames only deduplicate stored bytes; they do not provide integrity.
 - Keep plaintext in memory only as needed. Use atomic writes, restrictive permissions and cleanup of failed temporary files. Never log plaintext, keys, tokens or passphrases.
 
-### Suggested key management
+### Required key management
 
 Generate independent, random keys for each eLMS account on first cache initialization:
 - A data-encryption key (DEK) for AES-GCM.
@@ -43,7 +44,7 @@ Generate independent, random keys for each eLMS account on first cache initializ
 
 Protect the keys with platform facilities; never store raw keys beside cache data. Do not derive keys from an eLMS password, email, username or numeric account ID, and do not hardcode keys.
 
-| Platform | Suggested protection |
+| Platform | Required protection |
 | --- | --- |
 | Android | Android Keystore; non-exportable keys where supported |
 | Windows | DPAPI, CurrentUser scope |
@@ -52,7 +53,7 @@ Protect the keys with platform facilities; never store raw keys beside cache dat
 
 No plaintext fallback. If secure key storage is unavailable, stop the affected cache operation and explain recovery. Key loss must not silently create a replacement key for existing ciphertext; that cache is unrecoverable without its original key.
 
-### Suggested account lifecycle and isolation
+### Required account lifecycle and isolation
 
 - Associate each authenticated eLMS identity with its own encrypted partition and independent DEK/HMAC key pair. Avoid exposing raw account identifiers in plaintext metadata; use an authenticated, privacy-preserving lookup handle.
 - On logout or account switch, lock the old partition; do not delete its key or cache.
@@ -63,15 +64,15 @@ No plaintext fallback. If secure key storage is unavailable, stop the affected c
 
 Current account switching demotes old entries to keep class -1; it does not isolate cache reads. This is a source-confirmed gap, not an implemented security control.
 
-### Suggested quota and freshness policy
+### Required quota and freshness behavior
 
 The current cache quota is global (default 500 MB). Separate encryption partitions alone do not prevent B's writes from evicting A's entries.
 
-**Suggested design:** assign a quota per eLMS account so B's cache growth does not consume A's allocation. Define a separate device-wide safety cap and deterministic cross-account eviction policy if storage must remain bounded. Make quota scope and eviction behavior visible in settings; do not silently promise that A's cache is permanent.
+Assign a quota per eLMS account so B's cache growth does not consume A's allocation. Define a separate device-wide safety cap and deterministic cross-account eviction policy if storage must remain bounded. Make quota scope and eviction behavior visible in settings; do not silently promise that A's cache is permanent.
 
 The crawler currently skips URLs already in the store, so cached pages can remain stale until eviction or manual clearing. Define a freshness policy (age-based revalidation and/or HTTP validators such as ETag and Last-Modified where supported). Revalidate without discarding a usable offline copy on network failure. Keep account partitions independent during refresh.
 
-### Suggested legacy migration
+### Required legacy migration
 
 1. Add a versioned encrypted format and read-only support for existing raw, legacy-compressed and zstd entries.
 2. Obtain the protected account key before migration; leave the old cache intact if unavailable.
@@ -80,7 +81,7 @@ The crawler currently skips URLs already in the store, so cached pages can remai
 5. Retain legacy data until the new index and payloads pass integrity checks; then remove plaintext payloads, indexes and temporary files.
 6. On failure, retain a usable legacy cache. Never expose a partially migrated store.
 
-### Acceptance tests for the proposed design
+### Acceptance tests
 
 - Round-trip valid entries; reject tampered ciphertext, nonce, tag and AAD.
 - Prove nonce uniqueness under each key and that account-scoped identifiers cannot correlate entries across accounts.
@@ -96,7 +97,7 @@ The crawler currently skips URLs already in the store, so cached pages can remai
 
 ## P1 — Cache correctness
 
-| Status | Confirmed behavior / evidence | Suggested result |
+| Status | Confirmed behavior / evidence | Required result |
 | --- | --- | --- |
 | Confirmed issue | Android queue pruning in `android/app/src/main/java/ph/sti/elmscache/SiteCrawler.java` uses `guessMime()` before fetching. | Do not discard extensionless pages based on guessed Documents MIME; filter after response classification. |
 | Confirmed issue | Windows `windows/STIeLMSCache.Win/MainForm.cs`, `CacheKeyFor()`, lacks correct Finished and Large-file mappings. | Make usage, Delete/Keep and pruning map entries consistently to all 16 menu toggles. |
