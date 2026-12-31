@@ -1,6 +1,6 @@
 # Android (primary)
 
-Native WebView wrapper, package `ph.sti.elmscache`, minSdk 21, targetSdk 34, compileSdk 35; only third-party runtime dep: zstd-jni. `allowBackup` off. Internals: [DEVELOPMENT.md](DEVELOPMENT.md).
+Native WebView wrapper, package `ph.sti.elmscache`, minSdk 21 (Android 5.0), targetSdk 34, compileSdk 35; only third-party runtime dep: zstd-jni. `allowBackup` off. Internals: [DEVELOPMENT.md](DEVELOPMENT.md).
 
 ## Build and install
 
@@ -16,10 +16,12 @@ Output: `app/build/outputs/apk/{debug/app-debug.apk,release/app-release.apk}`.
 
 ## User-facing behavior
 
+- Entra ID login stays in-app (normal Chrome UA, third-party cookies, popups forward only http(s)); session persists.
 - Floating draggable menu button (edge-snap, idle fade, hide/restore via side handle): Refresh, Cache site, Stop caching, Cache-first mode, Data saver, Auto-crawl, Wi-Fi Cache only, "What to cache" (Enrolled course, Finished course, Messages, Notifications, To-do, Calendar, Files and uploads, Other pages, Images, Styles, Scripts, Documents, PDF, Video, Audio, Large files (over 10 MB)), Cache limit, Clear cache, Hide menu button, Debug log.
 - "What to cache": all on except Video, Finished course; shows stored size per type; unchecking stops caching, prunes queue, offers deletion.
 - Offline: cached pages served; else fallback screen with Retry.
-- Unopenable link: dialog with "Copy link" (+ "Open inside the app" for web).
+- Store cap 500 MB default (Cache limit 100 MB-8 GB). Wi-Fi drop or low memory pauses the crawl. Crawl/eviction rules: DEVELOPMENT.md, [../ARCHITECTURE.md](../ARCHITECTURE.md).
+- Unopenable link: dialog with "Copy link" (+ "Open inside the app" for web, only if the user chooses; never automatic).
 - WebView engine missing/disabled: guidance to update Android System WebView/Chrome; nothing auto-installed.
 - Auto-crawl (off by default) starts on dashboard if charging or battery >= 15%. Wi-Fi Cache only gates auto-crawl (hotspot counts as Wi-Fi; metered not detected); manual "Cache site" ignores it.
 - Crawl runs as foreground service (progress, ETA, storage, Stop). API 36+ can show a Live Updates chip (cached count / "Paused"); OPPO/ColorOS needs "Show Live Updates on Live Alerts" enabled.

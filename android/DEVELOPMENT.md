@@ -31,7 +31,7 @@ Primary target. Single-Activity Java app (`ph.sti.elmscache`), `WebView` on `htt
 5. Build views: WebView, progress bar, offline view, floating button, side handle.
 6. `configureWebView()`; restore `savedInstanceState` else load `HOME_URL`.
 
-- Button: 44 dp `TextView` "⋮", edge-snap, position `menu_x`/`menu_y` (clamped to screen), fade to 0.35 after 4 s idle; hidden (`menu_hidden`) -> 8x64 dp right-edge handle.
+- Button: 44 dp `TextView` "⋮", edge-snap, position `menu_x`/`menu_y` (clamped to screen: saved position may predate rotation), fade to 0.35 after 4 s idle; hidden (`menu_hidden`) -> 8x64 dp right-edge handle.
 - `onPause`: `CrawlService` hidden (delay x3), flush cookies, `RENDERER_PRIORITY_BOUND` (26+), `webView.onPause()`, `pauseTimers()`. `onResume` reverses (`RENDERER_PRIORITY_IMPORTANT`).
 - `onTrimMemory`: `freeMemory()` at >= `RUNNING_LOW`; `clearHistory()` at >= `RUNNING_CRITICAL` (ignore `UI_HIDDEN`). `onLowMemory`: `freeMemory()`.
 - Back: WebView history first. `saveState` on save. `onDestroy`: set `webViewDestroyed`, destroy popups and WebView. No recreation on rotation.
@@ -51,7 +51,7 @@ Navigation (`handleUrl`, via both `shouldOverrideUrlLoading` variants):
 
 - `INTERNAL_HOST_SUFFIXES` stay in WebView: `sti.edu`, `neolms.com`, `microsoftonline.com`, `microsoftonline-p.com`, `microsoft.com`, `live.com`, `office.com`, `msauth.net`, `msftauth.net`, `windows.net`. Other http(s) -> `openExternal`.
 - `intent:`: only `ACTION_VIEW` with http/https/mailto data, add `CATEGORY_BROWSABLE`, clear component/selector; else "Can't open link". `mailto`/`tel`/`sms` -> system. Unknown -> same dialog.
-- Auth popups (`onCreateWindow`, user gesture only): hardened 0x0 WebView, same UA/cookie policy, forwards only http(s) to main WebView (never `javascript:`/`file:`/`intent:`); destroyed once; leftovers in `onDestroy`.
+- Auth popups (`onCreateWindow`, user gesture only): hardened WebView attached at 0x0 (transport requires attachment), same UA/cookie policy, forwards only http(s) to main WebView (never `javascript:`/`file:`/`intent:`); destroyed once; leftovers in `onDestroy`.
 
 Cookie flush: max every 30 s on page finish (`flushCookiesIfDue`) and always `onPause`.
 
@@ -61,7 +61,7 @@ Interception (`shouldInterceptRequest`): GET http(s) only. If `cache_first` or o
 
 - Hide progress, flush cookies; on eLMS hosts (`sti.edu`, `neolms.com`) inject theme watcher + sync system bars.
 - `/log_in` or `/`: if `a[href="/log_in/form"]` present -> `CrawlService.stop()`.
-- `user_dashboard`: extract user id from `/user/(show|information|enrolled|completed)/<id>`; differs from `last_user_id` -> `demote-cache` thread `demoteAll(-1)` + Toast; save id. Then if `auto_crawl`, battery OK, no auto crawl yet this activity -> `startCrawl(false)`.
+- `user_dashboard`: extract user id from `/user/(show|information|enrolled|completed)/<id>`; differs from `last_user_id` -> `demote-cache` thread `demoteAll(-1)` (demoted, not deleted) + Toast warning old pages will be replaced; save id. Then if `auto_crawl`, battery OK, no auto crawl yet this activity -> `startCrawl(false)`.
 
 Theme: `THEME_WATCHER_SCRIPT` (MutationObserver, 150 ms debounce, body bg luminance `0.299R+0.587G+0.114B`, threshold 0.5) calls `notifyThemeChanged()` on change; ignored unless current URL is eLMS. `syncChromeWithPage` adds dark scrollbar CSS; `applyChromeTheme` sets bar colors (`0xFF121212` dark / `0xFFFFFFFF` light) and icon flags (status 23+, nav 26+), skipping repeats. Also injected in `onPageCommitVisible` (23+).
 
@@ -84,7 +84,7 @@ Weak device (`isLowRamDevice()` or memory class <= 192 MB): 1 worker (else 2), 1
 - `PriorityBlockingQueue<Task>`: category priority then discovery seq. `categoryOf`: enrolled 0, messages 1, notifications 2, to-do 3, calendar 4, files 5, finished 6, other 7.
 - `seen`: synchronized `HashSet<Long>` of 64-bit FNV-1a canonical URL hashes; stop enqueue at `maxSeen`. `canonicalize` drops `excalibur-click`, `section_id`.
 - `allowedUrl` (seed + links): strip fragment; `https`; `elms.sti.edu`/`*.sti.edu`; reject `select_language`, `/account/configure`, `log_out`, `logout`, `sign_out`, `/delete`, `/auth/`.
-- Worker: cached URL -> read markup/CSS, learn completed ids, extract links (no network, no delay). Else check `isWifi`/`hasInternet` (unavailable: requeue, pause 5 s), report, fetch, store, extract (resolved against post-redirect URL), sleep delay (x3 in background).
+- Worker: cached URL -> read markup/CSS, learn completed ids, extract links (no network, no delay). Else check `isWifi`/`hasInternet` (unavailable: requeue, pause 5 s), report, fetch, store, extract (resolved against post-redirect URL), sleep delay (per worker; x3 in background).
 
 `fetch()`:
 
@@ -98,7 +98,7 @@ Finished courses: `learnCompletedCourses` collects 5+ digit ids from `course|cla
 
 `keepClassOf`: enrolled 7, messages 6, notifications 5, to-do 4, calendar 3, files 2, other 1, finished 0; demoted -1.
 
-Pauses: `onTrimMemory` -> `setMemoryPaused(level >= RUNNING_LOW)` (synchronized: no timestamp race); workers requeue, "Paused - low memory", poll 2 s, auto-clear after 60 s (Android sends no "memory ok"). No network: requeue, "Paused - waiting for Wi-Fi/connection", poll 5 s.
+Pauses: `onTrimMemory` -> `setMemoryPaused(level >= RUNNING_LOW)` (synchronized: no timestamp race); workers requeue, "Paused - low memory", poll 2 s, auto-clear after 60 s (in case Android never sends the matching OK level). No network: requeue, "Paused - waiting for Wi-Fi/connection", poll 5 s.
 
 End: loop polls 250 ms until `!running`, `cached >= maxPages`, stop reason, or empty queue with nothing in flight and no prune. Reasons "Finished"/"Page limit reached"/"Stopped"; callback on main thread; service posts final notification, stops.
 
