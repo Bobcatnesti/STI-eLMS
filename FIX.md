@@ -2,18 +2,25 @@
 
 Open work. Status: planned, no code changed. Bugs found by code reading; none reproduced. Low-priority TODOs: `grep -rn TODO`.
 
-## 1. Delete user data/cache on uninstall
+## 1. Clear cache on uninstall
 
-Removes login session, offline store, settings, logs. Keeps files in Downloads.
+Automatic; deletes what menu "Clear cache" deletes (offline store + web HTTP cache). Keeps login, settings, Downloads. Never on upgrade.
 
-| Platform | Now | Fix |
-| --- | --- | --- |
-| Android | OS removes app data (`allowBackup=false`) | none |
-| iOS | OS removes app data | none |
-| Windows | `%LOCALAPPDATA%\STI eLMS Cache` stays | `STIeLMS.wxs`: delete on uninstall only, not upgrade (`REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE`); reaches the uninstalling user only |
-| Linux `.deb`/binary | `STIeLMSCache` dirs under `~/.local/share`, `~/.cache`, `~/.config` stay | package scripts must not touch home dirs: add menu "Delete all data" + `sti-elms --delete-data` |
-| Linux Flatpak | data stays by default | document `flatpak uninstall --delete-data ph.sti.elmscache` |
-| macOS | Application Support, UserDefaults, WebKit data stay | no uninstall hook: add menu "Delete all data and quit" |
+| Platform | Plan |
+| --- | --- |
+| Android, iOS | none: OS removes app data |
+| Windows MSI | new `STIeLMS.exe --clear-cache` (handled in `Program.cs` before single-instance check): remove `offline-cache` + `WebView2\EBWebView\Default\Cache` under `%LOCALAPPDATA%\STI eLMS Cache`. `STIeLMS.wxs`: run it before `RemoveFiles`, impersonated, errors ignored, if `REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE`. Uninstalling user only |
+| Linux `.deb` | `build-deb.sh` adds `postrm`: on `remove` only, per `getent passwd` user, `runuser` (never delete as root) `rm -rf` `~/.local/share/STIeLMSCache/{offline-cache,offline-render}` + `~/.cache/STIeLMSCache`. Misses custom XDG paths; Debian discourages touching home dirs |
+| macOS | not possible: drag-to-Trash runs no code |
+| Flatpak | no hook: `flatpak uninstall --delete-data ph.sti.elmscache` (also deletes login) |
+| Windows ZIP, raw Linux binary | no uninstaller |
+
+Steps:
+
+1. Windows flag + MSI action; CI smoke test: seed files, uninstall, assert cache gone, `settings.conf` kept.
+2. Linux `postrm`; CI: install `.deb`, seed, remove, assert the same.
+3. Update platform docs.
+4. PR (CI builds, no release) -> merge (publishes release).
 
 ## 2. Bugs
 
