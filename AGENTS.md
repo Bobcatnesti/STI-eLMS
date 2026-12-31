@@ -13,7 +13,7 @@ Read before editing: `ARCHITECTURE.md` (design, store format, settings keys), `M
 - Push to `main` = release: any non-Markdown push runs `.github/workflows/build-release.yml` and publishes `v0.1.<run_number>`. Docs-only skipped (`paths-ignore: '**.md'`).
 - `auto_crawl` defaults off on every platform; keep it.
 - `.env` (root, git-ignored) holds the local test account: never print, edit, commit or compile into an app.
-- Docs follow code: platform code -> its `DEVELOPMENT.md` (shared Apple files -> `ios/DEVELOPMENT.md`); build/usage -> `PLATFORM_GUIDE.md`; shared settings/format/limits -> `ARCHITECTURE.md` + `MAINTENANCE.md`.
+- Docs follow code: platform code -> its `DEVELOPMENT.md` (shared Apple files -> `ios/DEVELOPMENT.md`); build/usage/user-facing behavior -> `PLATFORM_GUIDE.md`; shared settings/format/limits/release steps -> `ARCHITECTURE.md` + `MAINTENANCE.md`.
 - Subagents: prefer a fresh one (full task + context in prompt) over continuing one.
 
 ## Build and test

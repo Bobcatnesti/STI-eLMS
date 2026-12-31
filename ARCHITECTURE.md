@@ -100,7 +100,7 @@ Linux honors XDG vars. Uninstall / clear app data removes everything; nothing se
 
 ## Trade-offs
 
-- Native over cross-platform framework: small installers, platform WebView, store expectations; cost: five copies of logic.
+- Native over cross-platform framework: small installers, platform WebView, app-store expectations; cost: five copies of logic.
 - App-owned store over HTTP cache: HTTP cache is opaque (no categories, size accounting, retention control).
 - SHA-1 content addressing: free dedupe, refcounted deletion.
 - Keep classes over strict LRU: needed course material outlives finished-course pages regardless of age.

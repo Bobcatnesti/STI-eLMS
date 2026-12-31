@@ -106,7 +106,7 @@ Run local tests -> push `main` -> watch run, verify all artifacts -> install one
 | Symptom | Cause/fix |
 | --- | --- |
 | Logged out / crawl stops immediately | Another login kicked the session; log in, crawl resumes, cache kept |
-| Unstyled offline page (Linux, iOS, macOS) | Expected: no HTTPS interception |
+| Unstyled offline page / no images (Linux, iOS, macOS) | Expected: no HTTPS interception; see platform guide |
 | Windows shows WebView2 guide | Install WebView2 Runtime (Microsoft page), Retry |
 | MSI refuses install | Newer ProductVersion installed: uninstall or bump `-Version` |
 | Linux build fails | Missing dev packages, or GLib < 2.74 / WebKitGTK < 2.40 / libsoup < 3.4 |
@@ -137,9 +137,9 @@ Nothing is moved, deleted or claimed fixed without reference search + build/test
 
 ### History
 
-- Cycle 1 (baseline `f679862`): full static (Android, Windows, Apple, docs); dynamic Android (phone) and Windows 11/11 each, no Critical static findings; Linux compiled on Ubuntu. Intermittent Linux store crash = heap-use-after-free in `offline_store_put` (eviction freed entry before index line written); fixed, ASan clean since.
+- Cycle 1 (baseline `f679862`): full static (Android, Windows, Apple, docs); dynamic checks Android (phone) 11/11 and Windows 11/11, no Critical static findings; Linux compiled on Ubuntu. Intermittent Linux store crash = heap-use-after-free in `offline_store_put` (eviction freed entry before index line written); fixed, ASan clean since.
 - Cycles 2-3: re-audit after fixes (Android API 21 crash sites, Apple cookie scoping, Windows MSI prerequisite, Linux redirect cookie re-scoping) + delta audits.
-- Optimize-audit loops 1-4 per platform (results in platform guides): Windows/Android build-verified, Linux reviewed then rebuilt on Ubuntu, Apple inspection-only.
+- Optimize-audit loops 1-4 (Optimize -> Dynamic -> Static) per platform (results in platform guides): Windows/Android build-verified, Linux reviewed then rebuilt on Ubuntu, Apple inspection-only.
 - No-browser hardening: guidance screens/link dialogs when WebView engine or external opener missing; never auto-installs.
 
 ### Verification state
