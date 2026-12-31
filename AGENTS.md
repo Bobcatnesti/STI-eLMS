@@ -1,36 +1,36 @@
-# AGENTS.md
+# Repository instructions
 
-One product, five native ports: `android/` (Java, primary), `windows/` (C#/.NET 8 WinForms + WebView2), `linux/` (C, GTK3 + WebKitGTK 4.1), `ios/`, `macos/` (SwiftUI + WKWebView). No shared runtime; parity is manual, so most behavior changes touch all five + docs.
+## Source of truth
 
-Read before editing: `ARCHITECTURE.md` (design, store format, settings keys), `MAINTENANCE.md` (toolchains, tests, CI, release), platform `PLATFORM_GUIDE.md` (build/install) + `DEVELOPMENT.md` (code map; shared Apple files: `ios/DEVELOPMENT.md`).
+Code and build configuration define behavior. Treat documentation as a compact index of contracts and non-obvious constraints; verify implementation before changing it. Do not copy an old doc claim forward without checking its source.
 
-## Hard rules
+Read [ARCHITECTURE.md](ARCHITECTURE.md) for shared contracts, [MAINTENANCE.md](MAINTENANCE.md) for CI/checks, and the relevant platform DEVELOPMENT.md before editing.
 
-- One eLMS session per account: never run concurrent logins/crawls/browser ops (including parallel subagents); eLMS kicks the other session.
-- `DebugLog`, `NetworkMonitor`, `OfflineStore`, `Settings`, `SiteCrawler` `.swift` are byte-identical in `ios/` and `macos/`: edit one, copy, verify empty `git diff --no-index ios/STIeLMSCache/X.swift macos/STIeLMSCache/X.swift`.
-- Offline index TSV is a cross-platform wire format: `url \t file \t mime \t time \t size [\t keepClass [\t encoding]]`. `encoding` optional; old six-column lines must parse; `size` = uncompressed bytes. Check every platform's store and docs before changing a reader/writer.
-- Settings keys identical on all platforms (`ARCHITECTURE.md` table). Adding/renaming a cache category touches all five, the docs table and per-platform menus.
-- Push to `main` = release: any non-Markdown push runs `.github/workflows/build-release.yml` and publishes `v0.1.<run_number>`. Docs-only skipped (`paths-ignore: '**.md'`).
-- `auto_crawl` defaults off on every platform; keep it.
-- `.env` (root, git-ignored) holds the local test account: never print, edit, commit or compile into an app.
-- Docs follow code: platform code -> its `DEVELOPMENT.md` (shared Apple files -> `ios/DEVELOPMENT.md`); build/usage/user-facing behavior -> `PLATFORM_GUIDE.md`; shared settings/format/limits/release steps -> `ARCHITECTURE.md` + `MAINTENANCE.md`.
-- Subagents: prefer a fresh one (full task + context in prompt) over continuing one.
+## Invariants
 
-## Build and test
+- The five ports are independent implementations. Keep shared behavior and setting names aligned.
+- Only one active STI eLMS session per account is reliable; the site may invalidate another login. Do not run concurrent authenticated browser/crawler sessions.
+- Crawl only HTTPS STI hosts. Re-scope session cookies on every redirect; never forward them to an external host.
+- The offline index is a cross-platform format: URL, payload filename, MIME type, timestamp, uncompressed size, optional keep class, optional encoding. Preserve legacy five/six-column readers when extending it.
+- The five files DebugLog.swift, NetworkMonitor.swift, OfflineStore.swift, Settings.swift and SiteCrawler.swift must remain byte-identical between ios/ and macos/. Edit one, copy it to the sibling, then compare.
+- Keep the 16 cache setting keys aligned across all ports. A new category affects crawler classification, retention, UI, tests and docs.
+- auto_crawl defaults off. Do not change the default without an explicit product decision.
+- The account-switch path currently demotes old cache entries; it does not isolate or encrypt them. Never describe demotion as secure deletion or account isolation.
+- The offline store has no application-level encryption. The WebView profile is separate and must be assessed independently.
+- Never print, edit, commit or compile credentials from the root .env. Use only a local manual-test account.
+- Never commit generated output: Gradle build/, XcodeGen projects/build/, bin/, obj/, out/ or test scratch files.
 
-| Platform | Build | Tests |
+## Checks
+
+| Platform | Build | Automated check |
 | --- | --- | --- |
-| Android | `cd android`; `.\gradlew assembleDebug` (JDK 17+, SDK via `local.properties`) | `powershell -ExecutionPolicy Bypass -File .\tools\storecheck\run.ps1` (desktop JVM, real `OfflineStore.java` + stubs) |
-| Windows | `dotnet build windows/STIeLMSCache.Win -c Release` | `dotnet run --project windows/STIeLMSCache.Win/tests/StoreCheck -c Release` (links real store/settings sources) |
-| Linux | `cd linux && make` | `make check` (stress seeds, gzip fallback, threads, Xvfb GUI smoke) |
-| iOS/macOS | `cd ios|macos`, `xcodegen generate`, Xcode | none |
+| Android | cd android && ./gradlew assembleDebug assembleRelease | pwsh -File android/tools/storecheck/run.ps1 |
+| Windows | dotnet build windows/STIeLMSCache.Win -c Release | dotnet run --project windows/STIeLMSCache.Win/tests/StoreCheck -c Release |
+| Linux | make -C linux | make -C linux check |
+| iOS / macOS | XcodeGen + xcodebuild on macOS | CI compile only; no test targets |
 
-- Linux needs GTK3, WebKitGTK 4.1, libsoup 3, libzstd dev; Apple needs macOS, Xcode 15+, XcodeGen. Neither builds on plain Windows: use Linux host / macOS runner.
-- Before push run CI-covered checks: Windows StoreCheck, `make check`, Android store check. Apple: CI `xcodebuild` is the only compile check, so Swift is validated only after push.
-- CI injects every version from the run number (`v0.1.<run_number>`; details: `MAINTENANCE.md`); in-repo values are local defaults. Update checkers compare against them.
+CI is the final compile check for Apple. Do not report an unrun build, test or device check as passed.
 
-## Layout
+## Workflow
 
-- `packaging/`: `.deb`, MSI/setup, Flatpak scripts. `scripts/`: helpers (`make-icons.ps1`). `assets/`: logo, trained `elms-dict.zstd`.
-- Never edit/commit generated output (`out/`, `bin/`, `obj/`, Gradle build dirs, XcodeGen projects).
-- CI Android APK is universal (four ABIs); release APK is intentionally debug-key signed for testing.
+A push to main that changes non-Markdown files runs the release workflow. A successful main build publishes a release; pull requests build without publishing. Markdown-only pushes are skipped by the push trigger. Review the workflow before changing those rules.

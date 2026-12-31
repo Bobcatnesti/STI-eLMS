@@ -1,40 +1,29 @@
 # STI eLMS
 
-Unofficial native wrappers for **https://elms.sti.edu/** (NeoLMS + Microsoft Entra ID SSO) that persist login and cache to minimize data use. The site has no service worker, so each app adds its own crawler and offline store.
+Native clients for STI's NeoLMS at https://elms.sti.edu/. Five platform implementations share a storage and behavior contract; there is no shared runtime. Android is the primary port.
 
-- Persistent session; network-first with cached fallback; cache-first and data-saver (no images) modes.
-- Priority crawler with per-type toggles, sizes and limit; compressed, deduplicated store.
-- Crawls require login, stop on logout/session expiry, optional Wi-Fi-only pause.
-- Store: content-hash dedupe, 30-day-TTL entries evicted first, per-account demotion; zstd + trained eLMS dictionary (raw deflate on Apple).
-- eLMS/Microsoft login hosts stay in-app; other links open in the system browser (copy/open dialog if nothing can).
-- Debug log viewable and savable in app.
-- Update notifications from GitHub releases (manual install).
-- Background crawl: Android service, Windows tray, Linux threads, iOS/macOS foreground only. Downloads handled on all platforms.
-- Transparent offline serving: Android/Windows only; Linux/Apple best-effort.
-- Not a general browser, VPN/proxy or credential store (passwords go to the site's own login).
-
-## Platforms
-
-| Platform | Stack | Status |
+| Platform | Implementation | CI artifacts |
 | --- | --- | --- |
-| [Android](android/PLATFORM_GUIDE.md) (primary) | Java WebView, Gradle, minSdk 21 | universal APK, phone-tested |
-| [Windows](windows/PLATFORM_GUIDE.md) | .NET 8 WinForms + WebView2 | MSI + EXE (x64/x86/ARM64) |
-| [Linux](linux/PLATFORM_GUIDE.md) | C, GTK3 + WebKitGTK 4.1 | binary + `.deb`, Flatpak (x86-64/ARM64) |
-| [iOS](ios/PLATFORM_GUIDE.md) | SwiftUI + WKWebView, XcodeGen | unsigned IPA + simulator zip (CI) |
-| [macOS](macos/PLATFORM_GUIDE.md) | SwiftUI + WKWebView, XcodeGen | universal DMG (CI) |
+| Android | Java, Android WebView | Universal APK |
+| Windows | .NET 8 WinForms, WebView2 | Per-architecture ZIP, MSI and setup EXE |
+| Debian / Ubuntu | C, GTK3, WebKitGTK 4.1 | x86-64 / ARM64 binary and DEB |
+| Flatpak | Linux port, GNOME Platform 46 | x86-64 / ARM64 Flatpak |
+| iOS | SwiftUI, WKWebView | Unsigned IPA and universal simulator app |
+| macOS | SwiftUI, WKWebView | Universal DMG |
 
-Build/install/usage: platform links above.
+## Behavior
 
-## Releases
+- The embedded WebView owns the persistent STI / Microsoft Entra session. The app does not collect or store passwords.
+- A session-aware crawler caches STI content in a local, deduplicating store. Cache categories, retention priorities and size limits are configurable.
+- Android and Windows intercept GET requests and can serve cached resources directly. WebKitGTK and WKWebView cannot provide equivalent HTTPS interception; their offline fallback is limited to a cached main document.
+- Release checks notify about GitHub releases. Installation is manual.
 
-Each non-Markdown push to `main` publishes `v0.1.<run_number>` when all builds pass: universal Android APK; Windows EXE/MSI/ZIP (x64, x86, ARM64); Linux raw binaries + `.deb`, Flatpak (x86-64, ARM64); iOS universal simulator zip + unsigned ARM64 IPA; universal macOS DMG; `SHA256SUMS`. [Details](MAINTENANCE.md#ci-and-releases).
+## Documentation
 
-## Docs
+- [Architecture](ARCHITECTURE.md): cross-platform contracts, cache format and limitations.
+- [Maintenance](MAINTENANCE.md): toolchains, CI, tests and change checklist.
+- [Agent rules](AGENTS.md): repository invariants and required checks.
+- [Open work](FIX.md): verified defects and security work.
+- Platform code/build guides: [Android](android/DEVELOPMENT.md), [Windows](windows/DEVELOPMENT.md), [Linux](linux/DEVELOPMENT.md), [iOS](ios/DEVELOPMENT.md), [macOS](macos/DEVELOPMENT.md).
 
-- [ARCHITECTURE.md](ARCHITECTURE.md): design, data flow, store format, settings.
-- [MAINTENANCE.md](MAINTENANCE.md): toolchains, CI, tasks, troubleshooting, limitations, audits.
-- [AGENTS.md](AGENTS.md): repo rules, build/test.
-- [FIX.md](FIX.md): planned fixes and known bugs.
-- Code guides: [Android](android/DEVELOPMENT.md), [Windows](windows/DEVELOPMENT.md), [Linux](linux/DEVELOPMENT.md), [iOS](ios/DEVELOPMENT.md), [macOS](macos/DEVELOPMENT.md).
-
-`.env` (root, git-ignored): manual-test account only; credentials are never compiled in.
+A root .env file may be used for manual testing. It is git-ignored; never print, commit or embed its credentials.
