@@ -1,3 +1,5 @@
+[← Back to README](../README.md)
+
 # Linux code guide
 
 C, GTK3, WebKitGTK 4.1, libsoup 3, GLib, zlib, zstd. App id `ph.sti.elmscache`, binary `sti-elms`, one `GtkApplicationWindow` (toolbar, WebView, offline bar, status line). Build/usage: [PLATFORM_GUIDE.md](PLATFORM_GUIDE.md). Shared design/store format: [../ARCHITECTURE.md](../ARCHITECTURE.md).

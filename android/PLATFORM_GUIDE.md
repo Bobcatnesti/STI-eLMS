@@ -1,3 +1,5 @@
+[← Back to README](../README.md)
+
 # Android (primary)
 
 Native WebView wrapper, package `ph.sti.elmscache`, minSdk 21 (Android 5.0), targetSdk 34, compileSdk 35; only third-party runtime dep: zstd-jni. `allowBackup` off (cache and prefs excluded from Auto Backup). Internals: [DEVELOPMENT.md](DEVELOPMENT.md).

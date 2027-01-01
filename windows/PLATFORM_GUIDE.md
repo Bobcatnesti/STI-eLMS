@@ -1,3 +1,5 @@
+[← Back to README](../README.md)
+
 # Windows
 
 .NET 8 WinForms + WebView2, persistent Chromium profile. Project: `STIeLMSCache.Win/STIeLMSCache.Win.csproj`. Needs .NET 8 SDK and WebView2 Runtime (preinstalled on Win 10/11). Internals: [DEVELOPMENT.md](DEVELOPMENT.md).

@@ -1,3 +1,5 @@
+[← Back to README](../README.md)
+
 # macOS
 
 SwiftUI + WKWebView sibling of iOS. Target macOS 12, bundle `ph.sti.elmscache`. Needs macOS, Xcode 15+, XcodeGen; not buildable on Windows. Internals: [DEVELOPMENT.md](DEVELOPMENT.md). Shared sources, defaults, offline behavior: see [iOS guide](../ios/PLATFORM_GUIDE.md).

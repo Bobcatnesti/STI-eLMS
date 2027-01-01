@@ -1,3 +1,5 @@
+[← Back to README](../README.md)
+
 # Windows code guide
 
 .NET 8 WinForms (`STIeLMS.exe`) + WebView2 on <https://elms.sti.edu/>: persistent Chromium profile, request interception (cache-first, data saver, offline), background crawler, TTL/keep-class/size-limited store, MSI + setup exe. No toolbar; system menu (`Alt+Space`), mirrored in tray. Build/usage: [PLATFORM_GUIDE.md](PLATFORM_GUIDE.md). Shared design/store format: [../ARCHITECTURE.md](../ARCHITECTURE.md).

@@ -1,3 +1,5 @@
+[← Back to README](../README.md)
+
 # Linux
 
 C, GTK3 + WebKitGTK 4.1 wrapper for <https://elms.sti.edu/>; persistent profile, offline crawler, same cache controls as Android/Windows. Builds on Linux only. Internals: [DEVELOPMENT.md](DEVELOPMENT.md).

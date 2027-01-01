@@ -1,3 +1,5 @@
+[← Back to README](../README.md)
+
 # macOS code guide
 
 Delta over [iOS code guide](../ios/DEVELOPMENT.md), which documents the five shared files (`SiteCrawler`, `OfflineStore`, `Settings`, `NetworkMonitor`, `DebugLog`; byte-identical, no framework/symlink: fix both) and common WebView/session behavior. Build/usage: [PLATFORM_GUIDE.md](PLATFORM_GUIDE.md).

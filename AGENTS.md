@@ -1,3 +1,5 @@
+[← Back to README](README.md)
+
 # AGENTS.md
 
 One product, five native ports: `android/` (Java, primary), `windows/` (C#/.NET 8 WinForms + WebView2), `linux/` (C, GTK3 + WebKitGTK 4.1), `ios/`, `macos/` (SwiftUI + WKWebView). No shared runtime; parity is manual, so most behavior changes touch all five + docs.

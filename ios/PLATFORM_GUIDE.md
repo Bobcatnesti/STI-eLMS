@@ -1,3 +1,5 @@
+[← Back to README](../README.md)
+
 # iOS
 
 SwiftUI + WKWebView wrapper, offline crawler, cache controls. Target iOS 15, bundle `ph.sti.elmscache`. Needs macOS, Xcode 15+, XcodeGen (`brew install xcodegen`); not buildable on Windows. Internals: [DEVELOPMENT.md](DEVELOPMENT.md).

@@ -1,3 +1,5 @@
+[← Back to README](../README.md)
+
 # Android code guide
 
 Primary target. Single-Activity Java app (`ph.sti.elmscache`), `WebView` on `https://elms.sti.edu/`, Entra ID login in-app (session in WebView cookie jar). No layout XML, no Kotlin; UI built in Java. Sole third-party runtime dep: zstd-jni. Build/usage: [PLATFORM_GUIDE.md](PLATFORM_GUIDE.md). Shared design/store format: [../ARCHITECTURE.md](../ARCHITECTURE.md).

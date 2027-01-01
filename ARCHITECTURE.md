@@ -1,3 +1,5 @@
+[← Back to README](README.md)
+
 # Architecture
 
 Shared design of all five ports. Per-file detail: `<platform>/DEVELOPMENT.md`.

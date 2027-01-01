@@ -1,3 +1,5 @@
+[← Back to README](README.md)
+
 # FIX
 
 Open work. Status: planned, no code changed. Bugs found by code reading; none reproduced. Low-priority TODOs: `grep -rn TODO`.
