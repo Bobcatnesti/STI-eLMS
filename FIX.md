@@ -194,3 +194,24 @@ Existing releases have unencrypted offline cache files, a TSV index and persiste
 - Update `ARCHITECTURE.md`, platform guides and maintenance documentation with the actual guarantees and remaining WebView-profile limitations.
 
 **Definition of done:** all app-managed offline payloads and their metadata are authenticated-encrypted at rest; keys are protected by platform facilities or an explicit Linux fallback; account partitions are isolated; migration is recoverable; WebView profile limitations are documented; and all five platforms pass their relevant tests. Do not describe the whole application as fully encrypted until the WebView session/profile storage has also been audited and its protection boundary is clearly documented.
+
+## 5. Per-account cache expiry
+
+Hard age limit per eLMS account; needs the account partitions in 4.7.
+
+- Each account sets its own max cache age (e.g. 1 week = delete after 7 days; example, not a default).
+- Separate from the 30-day eviction order and size quota: expired entries are deleted even with free space.
+- Age counts from last successful fetch/validation. Success renews it; failure does not.
+- Applies only to the owning account's partition; never touches another account's.
+- Purge payloads, index records and temp/derived files: before serving on account unlock, at startup, during normal maintenance; use background work where supported.
+- App closed or background blocked at the deadline: delete at next run. Never serve an entry once the app sees it expired.
+- Applies offline too: the age limit beats offline fallback.
+- Shortening the period deletes already over-age entries at the next cleanup. Show the period in that account's cache settings.
+
+Tests:
+
+- B set to 7 days: B's entries deleted after 7 days without quota pressure or manual clear.
+- A's entries and setting unchanged; repeat with A/B reversed.
+- Successful refresh renews age; failed refresh does not.
+- Expired entries not served, including offline; cleanup runs at startup/unlock and recovers after interruption.
+- Shortened period purges over-age entries; 30-day eviction order does not override it.
