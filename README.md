@@ -47,5 +47,3 @@ Only needed to change the code. Build steps: platform links above. Release pipel
 - [AGENTS.md](AGENTS.md): repo rules, build/test.
 - [FIX.md](FIX.md): planned fixes and known bugs.
 - Code guides: [Android](android/DEVELOPMENT.md), [Windows](windows/DEVELOPMENT.md), [Linux](linux/DEVELOPMENT.md), [iOS](ios/DEVELOPMENT.md), [macOS](macos/DEVELOPMENT.md).
-
-`.env` (root, git-ignored): manual-test account only; credentials are never compiled in.
