@@ -24,6 +24,7 @@ final class ReleaseUpdateChecker: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    // GitHub latest vs bundle tag; one local notification per tag.
     func check() {
         guard let url = URL(string: "https://api.github.com/repos/\(repository)/releases/latest") else { return }
         var request = URLRequest(url: url)

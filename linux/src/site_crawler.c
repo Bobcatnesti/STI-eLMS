@@ -100,6 +100,7 @@ static gboolean task_before(const CrawlTask *a, const CrawlTask *b) {
     return a->seq < b->seq;
 }
 
+/* Binary heap push (sift-up). */
 static void task_heap_push(TaskHeap *heap, CrawlTask task) {
     if (heap->size == heap->capacity) {
         heap->capacity = heap->capacity > 0 ? heap->capacity * 2 : 64;
@@ -119,6 +120,7 @@ static void task_heap_push(TaskHeap *heap, CrawlTask task) {
     }
 }
 
+/* Binary heap pop (sift-down); FALSE if empty. */
 static gboolean task_heap_pop(TaskHeap *heap, CrawlTask *out) {
     if (heap->size == 0) {
         return FALSE;
@@ -639,6 +641,7 @@ static gint keep_class_of(gint category) {
     }
 }
 
+/* MIME -> user toggle; HTML/XML/JSON gated by URL category. */
 static gboolean should_cache_category(gint category, const gchar *mime,
                                       const CrawlConfig *config) {
     if (strstr(mime, "html") != NULL || strstr(mime, "xml") != NULL
@@ -750,6 +753,7 @@ static void enqueue_locked(SiteCrawler *crawler, const gchar *raw_url) {
 
 /* ------------------------------------------------------------- extraction */
 
+/* Regex match -> resolve against base -> enqueue. */
 static void extract_links(SiteCrawler *crawler, GRegex *pattern, const gchar *text,
                           gsize text_length, const gchar *base) {
     GMatchInfo *info = NULL;
@@ -843,6 +847,7 @@ static void on_message_starting(SoupMessage *message, gpointer user_data) {
     apply_cookie_header(message, user_data);
 }
 
+/* Size-capped GET; detects session expiry/rate limit; rejects off-site redirects. */
 static FetchResult fetch_url(SiteCrawler *crawler, SoupSession *session,
                              const gchar *url) {
     FetchResult result = {0};
@@ -1060,6 +1065,7 @@ static void requeue_task(SiteCrawler *crawler, const CrawlTask *task, guint extr
     g_mutex_unlock(&crawler->lock);
 }
 
+/* Re-parse cached markup/CSS so resumed crawls reach deeper links. */
 static void walk_cached(SiteCrawler *crawler, const gchar *url) {
     gchar *mime = offline_store_mime_of(crawler->store, url);
     if (mime == NULL || (!is_markup(mime) && strstr(mime, "css") == NULL)) {
@@ -1086,6 +1092,7 @@ static void walk_cached(SiteCrawler *crawler, const gchar *url) {
     g_free(mime);
 }
 
+/* Pipeline: page cap -> cache hit -> network gate -> fetch -> store -> extract. */
 static void process_task(SiteCrawler *crawler, SoupSession *session,
                          const CrawlTask *task) {
     g_mutex_lock(&crawler->lock);
@@ -1220,6 +1227,7 @@ static void worker_done(SiteCrawler *crawler) {
     site_crawler_unref(crawler);
 }
 
+/* Worker thread entry: private SoupSession, drains queue. */
 static gpointer crawler_worker(gpointer data) {
     SiteCrawler *crawler = data;
     SoupSession *session = soup_session_new();
@@ -1242,6 +1250,7 @@ static gpointer crawler_worker(gpointer data) {
     return NULL;
 }
 
+/* Seeds queue and spawns workers; no-op while a previous generation is alive. */
 void site_crawler_start(SiteCrawler *crawler) {
     g_mutex_lock(&crawler->lock);
     if (crawler->running || crawler->workers_left > 0) {

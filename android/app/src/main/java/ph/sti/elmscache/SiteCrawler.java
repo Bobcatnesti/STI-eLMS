@@ -347,6 +347,7 @@ class SiteCrawler {
         worker.start();
     }
 
+    // Orchestrator: seeds queue, spawns 1-2 workers, blocks until drain/limit/stop; posts onFinished.
     private void run() {
         final BlockingQueue<Task> queue = new PriorityBlockingQueue<>();
         queueRef = queue;
@@ -423,6 +424,7 @@ class SiteCrawler {
         return new Task(url, categoryOf(url), sequence.incrementAndGet());
     }
 
+    // Consumer loop: priority dequeue -> pause/backoff gates -> fetch -> store -> link extraction.
     private void worker(BlockingQueue<Task> queue, Set<Long> seen,
                         AtomicInteger cached, AtomicInteger inFlight,
                         AtomicInteger processed, AtomicReference<String> stopReason) {
@@ -567,6 +569,7 @@ class SiteCrawler {
         boolean rateLimited;
     }
 
+    // Manual-redirect GET: per-hop cookie scoping, no HTTPS downgrade; streams binaries to disk.
     private Fetch fetch(String url, int keepClass) {
         Config config = config();
         Fetch result = new Fetch();
@@ -685,6 +688,7 @@ class SiteCrawler {
         return result;
     }
 
+    // MIME -> user toggle; HTML/XML/JSON gated by URL category.
     private boolean shouldCache(String url, String mime, Config config) {
         if (mime.contains("html") || mime.contains("xml") || mime.contains("json")) {
             switch (categoryOf(url)) {
@@ -749,6 +753,7 @@ class SiteCrawler {
     /** One log line per process: a crawl can hit many oversized pages. */
     private static final AtomicBoolean MARKUP_CAP_LOGGED = new AtomicBoolean();
 
+    // Bounded buffered read; null if over cap (OOM guard).
     private byte[] readAll(InputStream in, long limit, int initialCapacity) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream(initialCapacity);
         byte[] buffer = new byte[16 * 1024];

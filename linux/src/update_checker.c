@@ -17,6 +17,7 @@ static SoupSession *update_session;
 static guint update_timer;
 static gchar *last_notified_path;
 
+/* Numeric segment-wise version compare; non-digits ignored. */
 static gint compare_versions(const gchar *left, const gchar *right) {
     const gchar *a = left != NULL ? left : "";
     const gchar *b = right != NULL ? right : "";
@@ -80,6 +81,7 @@ static void show_update(const gchar *tag, const gchar *name, const gchar *url) {
     g_free(body);
 }
 
+/* Release JSON callback: notify once per newer tag, persist it. */
 static void on_release_response(GObject *source, GAsyncResult *result, gpointer user_data) {
     GError *error = NULL;
     GBytes *bytes = soup_session_send_and_read_finish(SOUP_SESSION(source), result, &error);

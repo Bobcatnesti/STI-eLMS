@@ -171,6 +171,7 @@ internal sealed class SiteCrawler
         Task.Run(RunAsync);
     }
 
+    // Seeds queue, awaits 1-2 workers, raises Finished.
     private async Task RunAsync()
     {
         Enqueue(_startUrl);
@@ -201,6 +202,7 @@ internal sealed class SiteCrawler
         }
     }
 
+    // Dequeue -> cache walk/network gate -> fetch -> store -> extract.
     private async Task WorkerAsync()
     {
         CancellationToken token = _cts.Token;
@@ -304,6 +306,7 @@ internal sealed class SiteCrawler
         }
     }
 
+    // Blocking priority dequeue; null = drained or stopped.
     private PendingItem? Take()
     {
         lock (_queueLock)
@@ -332,6 +335,7 @@ internal sealed class SiteCrawler
         }
     }
 
+    // Re-parse cached markup/CSS so resumed crawls reach deeper links.
     private void WalkCached(string url)
     {
         string? mime = _store.MimeOf(url);
@@ -356,6 +360,7 @@ internal sealed class SiteCrawler
         }
     }
 
+    // Scrapes /user/completed/ for finished-course IDs.
     private void LearnCompletedCourses(string url, string html)
     {
         if (!PathOf(url).Contains("/user/completed/"))
@@ -390,6 +395,7 @@ internal sealed class SiteCrawler
         public string? StopReason;
     }
 
+    // Manual redirects (per-hop cookie scoping), session/rate-limit detection, capped read.
     private async Task<FetchResult> FetchAsync(string url, CancellationToken token)
     {
         var result = new FetchResult();
@@ -535,6 +541,7 @@ internal sealed class SiteCrawler
         return buffer.ToArray();
     }
 
+    // MIME -> user toggle; HTML/XML/JSON gated by URL category.
     private bool ShouldCache(string url, string mime)
     {
         if (mime.Contains("html") || mime.Contains("xml") || mime.Contains("json"))
@@ -652,6 +659,7 @@ internal sealed class SiteCrawler
         }
     }
 
+    // Filter (http(s), *.sti.edu, no logout/destructive paths) -> hash dedupe -> priority queue.
     private void Enqueue(string url)
     {
         url = StripFragment(url);

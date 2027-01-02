@@ -43,6 +43,7 @@ final class NetworkMonitor: ObservableObject {
 
     var isWifiOrWiredNow: Bool { snapshot.wifiOrWired }
 
+    // Lock-guarded snapshot for worker threads; published UI state set on main.
     private func apply(_ path: NWPath) {
         let online = path.status == .satisfied
         let wifi = path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)

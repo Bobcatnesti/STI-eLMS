@@ -135,6 +135,7 @@ static gchar *format_size(gint64 bytes) {
     return g_strdup_printf("%" G_GINT64_FORMAT " KB", kb);
 }
 
+/* Allowlist: about:blank or http(s) on internal domains; else external. */
 static gboolean is_internal_uri(const gchar *uri_text) {
     if (uri_text == NULL) {
         return TRUE; /* nothing to hand to an external handler */
@@ -514,6 +515,7 @@ static gboolean cookies_have_session(GList *cookies) {
     return FALSE;
 }
 
+/* Async cookie-jar snapshot; launches pending crawl if a session exists. */
 static void on_cookies_fetched(GObject *source, GAsyncResult *result,
                                gpointer user_data) {
     GError *error = NULL;
@@ -609,6 +611,7 @@ static gboolean uri_is_logged_in_elms(const gchar *uri_text) {
     return ok;
 }
 
+/* Fail-closed auth gate ahead of crawl start. */
 static void on_login_checked(GObject *source, GAsyncResult *result, gpointer user_data) {
     LoginGate *gate = user_data;
     GError *error = NULL;
@@ -793,6 +796,7 @@ static void crawler_finished(const gchar *reason, gint cached, gpointer user_dat
     g_idle_add(on_finished_idle, info);
 }
 
+/* Preflight, seed-URL selection, fresh SiteCrawler spawn. */
 static void start_crawl_now(gboolean require_wifi) {
     if (site_crawler_is_running(app.crawler)) {
         set_status("Caching is already running");
@@ -1255,6 +1259,7 @@ static void build_menu(void) {
 
 /* --------------------------------------------------------------- webview */
 
+/* Internal/offline navigations stay in view; external -> system handler. */
 static gboolean on_decide_policy(WebKitWebView *view, WebKitPolicyDecision *decision,
                                  WebKitPolicyDecisionType type, gpointer user_data) {
     if (type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION &&
@@ -1443,6 +1448,7 @@ static gboolean is_cancelled_error(const GError *error) {
     return g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
 }
 
+/* Load failure -> cached copy, else offline bar. */
 static gboolean on_load_failed(WebKitWebView *view, WebKitLoadEvent load_event,
                                gchar *failing_uri, GError *error, gpointer user_data) {
     debug_log_w("load failed: %s (%s)", failing_uri != NULL ? failing_uri : "",
@@ -1622,6 +1628,7 @@ static void on_theme_message(WebKitUserContentManager *manager,
     probe_page_theme(app.web_view);
 }
 
+/* Post-load: logout/account-switch detection, auto-crawl, throttled cookie refresh, theme probe. */
 static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event,
                             gpointer user_data) {
     if (event != WEBKIT_LOAD_FINISHED) {
@@ -1743,6 +1750,7 @@ static void on_download_started(WebKitWebContext *context, WebKitDownload *downl
  * restarts the process) instead of leaving a silently dead view. */
 static gboolean engine_dialog_active;
 
+/* WebKit crash/OOM -> modal with reload option. */
 static void on_web_process_terminated(WebKitWebView *view,
                                       WebKitWebProcessTerminationReason reason,
                                       gpointer user_data) {

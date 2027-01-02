@@ -715,6 +715,7 @@ static gchar *read_fd(gint fd, gsize *out_length) {
     return buffer;
 }
 
+/* Plaintext payload for url, or NULL. */
 GBytes *offline_store_read(OfflineStore *store, const gchar *url) {
     /* The file is opened under the lock but read and decompressed outside it:
      * a multi-MB page must not stall the UI or the other crawler worker. The
@@ -958,6 +959,7 @@ static gboolean index_payload_locked(OfflineStore *store, const gchar *url,
     return g_hash_table_contains(store->index, url);
 }
 
+/* Compress-if-smaller -> content-addressed write (outside lock) -> index under lock. */
 gboolean offline_store_put(OfflineStore *store, const gchar *url, const gchar *mime,
                            GBytes *data, gint keep_class) {
     gsize length = g_bytes_get_size(data);
@@ -1075,6 +1077,7 @@ void offline_store_set_limit(OfflineStore *store, gint64 limit_bytes) {
     g_mutex_unlock(&store->lock);
 }
 
+/* Bulk keep_class reassign (account switch: old data evicts first). */
 void offline_store_demote_all(OfflineStore *store, gint keep_class) {
     g_mutex_lock(&store->lock);
     ensure_loaded_locked(store);
@@ -1105,6 +1108,7 @@ void offline_store_visit_entries(OfflineStore *store, OfflineStoreVisitFunc visi
     g_mutex_unlock(&store->lock);
 }
 
+/* Predicate-based purge; returns bytes freed. */
 gint64 offline_store_remove_matching(OfflineStore *store,
                                      OfflineStoreFilterFunc filter,
                                      gpointer user_data) {
@@ -1135,6 +1139,7 @@ gint64 offline_store_remove_matching(OfflineStore *store,
     return freed;
 }
 
+/* Wipes index, payloads and temp files. */
 void offline_store_clear(OfflineStore *store) {
     g_mutex_lock(&store->lock);
     ensure_loaded_locked(store);

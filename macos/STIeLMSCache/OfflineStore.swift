@@ -73,6 +73,7 @@ final class OfflineStore {
         return body()
     }
 
+    // Lazy one-shot index replay (last write wins), refcount rebuild, orphan GC.
     private func ensureLoaded() {
         if loaded { return }
         loaded = true
@@ -176,6 +177,7 @@ final class OfflineStore {
         withLock { index[url]?.mime }
     }
 
+    // Plaintext payload; nil = miss or undecodable encoding.
     func read(_ url: String) -> Data? {
         // Only the index lookup is guarded: reading and decompressing a
         // payload can be slow for a large page and must not block the UI or
@@ -375,6 +377,7 @@ final class OfflineStore {
         }
     }
 
+    // Atomic full rewrite of index TSV.
     private func compactIndex() {
         var text = ""
         for (url, entry) in index {

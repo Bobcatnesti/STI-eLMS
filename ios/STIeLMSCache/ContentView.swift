@@ -98,6 +98,7 @@ struct ContentView: View {
 
     // MARK: - Crawling
 
+    // Preflight (idle, online, logged in) -> cookie snapshot -> SiteCrawler.
     private func startCrawl() {
         if crawling || crawlPending {
             status = "Caching already running"
@@ -158,6 +159,7 @@ struct ContentView: View {
         }
     }
 
+    // URL-driven crawl lifecycle: logout stops, dashboard auto-starts.
     private func handleNavigation(_ url: URL?) {
         guard let url = url else { return }
         let absolute = url.absoluteString

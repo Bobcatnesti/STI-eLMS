@@ -44,6 +44,7 @@ public final class UpdateChecker {
 
     private UpdateChecker() {}
 
+    // Persisted periodic JobScheduler job (API 21+); survives reboot.
     public static void scheduleDaily(Context context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return;
         JobScheduler scheduler =
@@ -65,6 +66,7 @@ public final class UpdateChecker {
         check(context.getApplicationContext(), userInitiated, null);
     }
 
+    // Async GitHub latest-release query; one notification per tag, toast only if user-initiated.
     static void check(Context context, boolean userInitiated, Runnable completion) {
         Thread worker = new Thread(() -> {
             boolean connected = false;
@@ -136,6 +138,7 @@ public final class UpdateChecker {
         worker.start();
     }
 
+    // False when not posted (no permission), so the tag stays un-notified.
     private static boolean postUpdateNotification(Context context, String tag,
                                                   String releaseName, String releaseUrl) {
         if (Build.VERSION.SDK_INT >= 33

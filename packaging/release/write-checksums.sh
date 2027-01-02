@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Emits SHA256SUMS over release assets (sorted, self-excluded).
+
 output_dir="${1:-dist}"
 if [[ ! -d "$output_dir" ]]; then
   echo "Checksum output directory does not exist: $output_dir" >&2

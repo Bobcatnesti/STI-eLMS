@@ -183,6 +183,7 @@ public sealed class MainForm : Form
         _sysMenuIndex = GetMenuItemCount(sysMenu) - 1;
     }
 
+    // Hooks system-menu messages (app menu lives there).
     protected override void WndProc(ref Message m)
     {
         if (m.Msg == WmNcDestroy)
@@ -717,6 +718,7 @@ public sealed class MainForm : Form
 
     // ------------------------------------------------------------- crawling
 
+    // Re-entrancy-guarded preflight -> SiteCrawler; events marshaled to UI thread.
     private async void StartCrawl()
     {
         // The guard spans every await below: two quick starts (auto crawl
@@ -1148,6 +1150,7 @@ public sealed class MainForm : Form
         }
     }
 
+    // Interceptor: data-saver image stub (204) + offline/cache-first serving.
     private void OnWebResourceRequested(object? sender, CoreWebView2WebResourceRequestedEventArgs e)
     {
         try
@@ -1270,6 +1273,7 @@ public sealed class MainForm : Form
         }
     }
 
+    // Post-load: offline panel, theme, logout/account-switch detection, auto-crawl.
     private async System.Threading.Tasks.Task HandleNavigationCompletedAsync(CoreWebView2NavigationCompletedEventArgs e)
     {
         // A canceled navigation (redirect, stop, a newer navigation) is not

@@ -178,6 +178,7 @@ class OfflineStore {
         return maxTotalBytes - Math.min(maxTotalBytes / 20, 32L * 1024 * 1024);
     }
 
+    // Index TSV replay (last write wins) + two-way entry/payload reconciliation.
     private synchronized void load() {
         // A compaction interrupted between deleting and renaming (a filesystem
         // where renameTo refuses an existing target) leaves the new index as
@@ -271,6 +272,7 @@ class OfflineStore {
         return totalSize;
     }
 
+    // Cache hit -> WebResourceResponse streaming plaintext; null = miss.
     WebResourceResponse open(String url) {
         ensureLoaded();
         Entry entry = index.get(url);
@@ -358,6 +360,7 @@ class OfflineStore {
         return entry == null ? null : entry.mime;
     }
 
+    // Cache hit -> fully buffered plaintext; null = miss or I/O error.
     byte[] read(String url) {
         ensureLoaded();
         Entry entry = index.get(url);
@@ -644,6 +647,7 @@ class OfflineStore {
         return references;
     }
 
+    // Eviction order: TTL-expired -> keepClass -> oldest; ref-counted payload delete.
     private boolean evictIfNeeded(long targetBytes) {
         if (totalSize <= targetBytes) {
             return false;
@@ -714,6 +718,7 @@ class OfflineStore {
         return ENC_RAW;
     }
 
+    // Full index rewrite via .tmp + rename (crash-safe).
     private synchronized void compactIndex() {
         File temp = new File(dir, indexPath.getName() + ".tmp");
         try (PrintWriter writer = new PrintWriter(temp)) {

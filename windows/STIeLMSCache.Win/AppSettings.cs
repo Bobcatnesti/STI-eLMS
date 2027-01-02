@@ -12,6 +12,7 @@ internal static class AppSettings
     private static readonly Dictionary<string, string> Values = new();
     private static string _path = "";
 
+    // Loads key=value settings.conf.
     public static void Init()
     {
         try
@@ -42,6 +43,7 @@ internal static class AppSettings
         }
     }
 
+    // Atomic persist via temp-file swap.
     private static void Save()
     {
         lock (Lock)

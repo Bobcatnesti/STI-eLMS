@@ -6,6 +6,7 @@ static GMutex settings_lock;
 static GHashTable *settings_values; /* key -> value, both owned */
 static gchar *settings_path;
 
+/* Idempotent init: loads key=value settings.conf into a hash table. */
 void settings_init(const gchar *data_dir) {
     static gboolean initialized = FALSE;
     if (initialized) {

@@ -26,6 +26,7 @@ final class ReleaseUpdateChecker: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    // GitHub latest vs bundle tag; one local notification per tag; completion reports success.
     func check(completion: ((Bool) -> Void)? = nil) {
         guard let url = URL(string: "https://api.github.com/repos/\(repository)/releases/latest") else {
             completion?(false)
@@ -156,6 +157,7 @@ final class AppLifecycleDelegate: NSObject, UIApplicationDelegate {
         }
     }
 
+    // BGAppRefresh handler: reschedule, check, complete exactly once.
     private func handleAppRefresh(_ task: BGAppRefreshTask) {
         // Resubmit first so a completed or expired task does not stop future checks.
         scheduleAppRefresh()

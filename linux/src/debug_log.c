@@ -22,6 +22,7 @@ gboolean debug_log_is_enabled(void) {
     return g_atomic_int_get(&debug_enabled) != 0;
 }
 
+/* Bounded ring buffer + stderr mirror; no-op when disabled. */
 static void debug_add(const gchar *level, const gchar *message) {
     if (!debug_log_is_enabled()) {
         return;

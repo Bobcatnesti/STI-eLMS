@@ -248,6 +248,7 @@ final class SiteCrawler {
         }
     }
 
+    // Seeds queue, spawns 1-2 GCD workers; finish() on group completion.
     func start() {
         condition.lock()
         running = true
@@ -288,6 +289,7 @@ final class SiteCrawler {
 
     // MARK: - Queue
 
+    // Blocking priority dequeue; nil = drained or stopped.
     private func take() -> PendingItem? {
         condition.lock()
         defer { condition.unlock() }
@@ -309,6 +311,7 @@ final class SiteCrawler {
         return nil
     }
 
+    // Filter (http(s), *.sti.edu, no logout/destructive paths) -> hash dedupe -> priority queue.
     private func enqueue(_ rawUrl: String) {
         let url = Self.stripFragment(rawUrl)
         guard let parsed = URL(string: url),
@@ -380,6 +383,7 @@ final class SiteCrawler {
         return false
     }
 
+    // Scrapes /user/completed/ for course IDs (finished-course classification).
     private func learnCompletedCourses(_ url: String, _ html: String) {
         if !Self.pathOf(url).contains("/user/completed/") { return }
         let ns = html as NSString
@@ -543,6 +547,7 @@ final class SiteCrawler {
 
     // MARK: - Fetch
 
+    // Semaphore-blocked, cancellable GET; detects session expiry/rate limit; type/size filter.
     private func fetch(_ url: String, category: Int) -> FetchResult {
         var result = FetchResult()
         guard let requestUrl = URL(string: url) else { return result }
@@ -757,6 +762,7 @@ final class SiteCrawler {
             .lowercased() == "path"
     }
 
+    // MIME -> user toggle; HTML/XML/JSON gated by URL category.
     private func shouldCache(_ mime: String, category: Int, config: Config) -> Bool {
         if mime.contains("html") || mime.contains("xml") || mime.contains("json") {
             if category == Self.catEnrolled { return config.enrolled }

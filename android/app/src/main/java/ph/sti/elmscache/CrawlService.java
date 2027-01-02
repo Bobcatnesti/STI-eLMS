@@ -108,6 +108,7 @@ public class CrawlService extends Service {
         return null;
     }
 
+    // STOP action handler; else foregrounds and launches a singleton crawler.
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
@@ -203,6 +204,7 @@ public class CrawlService extends Service {
         return "Storage " + usedMb + " / " + limitMb + " MB \u00b7 est. " + estMb + " MB";
     }
 
+    // Progress notification: Stop action; Android 16 Live Update, else storage-usage bar.
     private Notification buildNotification(String text, String storage,
                                            boolean ongoing, boolean paused,
                                            int cached, int queued) {
@@ -304,6 +306,7 @@ public class CrawlService extends Service {
         }
     }
 
+    // ETA from mean throughput; deduped + throttled (1.5s).
     private void updateNotification(int cached, int queued, boolean paused, String note) {
         if (finished) {
             return; // a late onProgress after onFinished must not re-post

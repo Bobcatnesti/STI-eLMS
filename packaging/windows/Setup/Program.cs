@@ -9,6 +9,7 @@ namespace STIeLMSSetup;
 /// </summary>
 internal static class Program
 {
+    // Bootstrapper: extract embedded MSI to temp -> msiexec -> cleanup.
     [STAThread]
     private static int Main(string[] args)
     {

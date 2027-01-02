@@ -54,6 +54,7 @@ internal sealed class ReleaseUpdateChecker : IDisposable
             null, TimeSpan.Zero, TimeSpan.FromHours(12));
     }
 
+    // Non-reentrant GitHub poll; notifies once per tag (persisted).
     private async Task CheckAsync()
     {
         if (_disposed || Interlocked.Exchange(ref _checking, 1) != 0) return;
@@ -105,6 +106,7 @@ internal sealed class ReleaseUpdateChecker : IDisposable
         }
     }
 
+    // Numeric segment-wise version compare; non-digits ignored.
     private static int CompareVersions(string left, string right)
     {
         static long[] Parts(string value)

@@ -148,6 +148,7 @@ internal sealed class OfflineStore
         }
     }
 
+    // Lazy index replay + reconciliation against on-disk payloads.
     private void EnsureLoaded()
     {
         if (_loaded)
@@ -418,6 +419,7 @@ internal sealed class OfflineStore
         }
     }
 
+    // Plaintext payload or null; file I/O outside _lock.
     public byte[]? Read(string url)
     {
         EnsureLoaded();
@@ -478,6 +480,7 @@ internal sealed class OfflineStore
         }
     }
 
+    // Compress-if-smaller -> SHA-1 content-addressed write -> index + evict.
     public bool Put(string url, string mime, byte[] data, int keepClass)
     {
         EnsureLoaded();

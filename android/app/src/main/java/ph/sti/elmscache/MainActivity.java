@@ -194,6 +194,7 @@ public class MainActivity extends Activity {
             int startTop;
             boolean dragging;
 
+            // Draggable FAB: 6dp slop splits tap/drag; snaps to side edge, persists position.
             @Override
             public boolean onTouch(View v, MotionEvent event) {
                 FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) v.getLayoutParams();
@@ -339,6 +340,7 @@ public class MainActivity extends Activity {
                 return handleUrl(url);
             }
 
+            // Offline/cache-first: serve GETs from store; null = network passthrough.
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 if (!"GET".equalsIgnoreCase(request.getMethod())) {
@@ -462,6 +464,7 @@ public class MainActivity extends Activity {
                 progress.setVisibility(newProgress < 100 ? View.VISIBLE : View.GONE);
             }
 
+            // Auth popup bridge: forwards http(s) target to main WebView, then destroys popup.
             @Override
             public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
                 if (!isUserGesture || resultMsg == null) {
@@ -843,6 +846,7 @@ public class MainActivity extends Activity {
         enqueueDownload(url, contentDisposition, mimetype);
     }
 
+    // DownloadManager with session cookie + UA so authenticated files resolve.
     private void enqueueDownload(String url, String contentDisposition, String mimetype) {
         try {
             String fileName = URLUtil.guessFileName(url, contentDisposition, mimetype);
@@ -1526,6 +1530,7 @@ public class MainActivity extends Activity {
 
     private static final int REQ_NOTIF = 43;
 
+    // Preflight (idle, online, authenticated) -> start CrawlService.
     private void startCrawl(boolean manual) {
         if (CrawlService.isRunning()) {
             Toast.makeText(this, "Caching is already running", Toast.LENGTH_SHORT).show();
@@ -1575,6 +1580,7 @@ public class MainActivity extends Activity {
         cacheLabels.put(id, label);
     }
 
+    // MIME/URL path -> owning cache-category settings key.
     private static String cacheKeyFor(String url, String mime) {
         String m = mime == null ? "" : mime.toLowerCase(Locale.US);
         if (m.contains("html") || m.contains("xml") || m.contains("json")) {

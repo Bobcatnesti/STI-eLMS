@@ -6,6 +6,7 @@ namespace STIeLMSCache;
 
 internal static class Program
 {
+    // Single-instance mutex + global exception handlers.
     [STAThread]
     private static void Main()
     {

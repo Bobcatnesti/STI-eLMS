@@ -41,6 +41,7 @@ final class WebController: NSObject, ObservableObject {
     /// Consecutive WebContent process crashes; reset when a page finishes.
     private var webProcessTerminations = 0
 
+    // Persistent data store, desktop layout, theme-watcher script injection.
     override init() {
         configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .default() // persistent cookies/storage
@@ -395,6 +396,7 @@ final class WebController: NSObject, ObservableObject {
         }
     }
 
+    // RFC 6265 domain/path/secure/expiry filter -> Cookie header.
     private nonisolated static func cookieHeader(_ cookies: [HTTPCookie], for url: URL) -> String {
         guard let host = url.host?.lowercased() else { return "" }
         let requestPath = url.path.isEmpty ? "/" : url.path
@@ -598,6 +600,7 @@ extension WebController: WKNavigationDelegate {
         }
     }
 
+    // Post-load: clear offline state, sync theme, track last STI URL, detect account switch.
     nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         Task { @MainActor in
             self.isOffline = false
